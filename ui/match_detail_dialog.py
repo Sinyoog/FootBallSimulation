@@ -1298,6 +1298,28 @@ class MatchDetailDialog(QDialog):
         _went_et = bool(payload.get("went_extra_time"))
         add_half("⏱ 연장 전반", et1, skip_if_empty=not _went_et)
         add_half("⏱ 연장 후반", et2, skip_if_empty=not _went_et)
+        # [2026-12-01 신설, 신민용 요청] 승부차기 — 연장 후반 아래에 차는 순서대로(양 팀 번갈아)
+        # "번호  이름 (팀)  O 성공 / X 실축(선방)  [홈-원정 누적]". 킥 기록은 shootout.detail(payload["pso"]["kicks"]).
+        _pso_tl = payload.get("pso") if isinstance(payload.get("pso"), dict) else None
+        if _pso_tl and _pso_tl.get("kicks"):
+            _hn, _an = data.get("home_name", ""), data.get("away_name", "")
+            hdr = QLabel(f"⏱ 승부차기  ({_hn} {_pso_tl.get('home_goals', 0)} - {_pso_tl.get('away_goals', 0)} {_an})")
+            hdr.setStyleSheet("color:#66aaff;font-size:11px;font-weight:bold;padding-top:4px;")
+            hdr.setWordWrap(True)
+            iv.addWidget(hdr)
+            _sc = {"home": 0, "away": 0}
+            for _k in _pso_tl["kicks"]:
+                _side = _k.get("side")
+                _ok = _k.get("res") == "goal"
+                if _ok and _side in _sc:
+                    _sc[_side] += 1
+                _team = _hn if _side == "home" else _an
+                _mark = "O 성공" if _ok else ("X 실축(선방)" if _k.get("res") == "saved" else "X 실축")
+                row = QLabel(f"  {_k.get('n', '')}번  {_k.get('name') or '?'} ({_team})  {_mark}"
+                             f"   [{_sc['home']}-{_sc['away']}]")
+                row.setStyleSheet(f"color:{'#7fdc7f' if _ok else '#ff6666'};font-size:12px;")
+                row.setWordWrap(True)
+                iv.addWidget(row)
         iv.addStretch()
         scroll.setWidget(inner)
         root.addWidget(scroll, 1)

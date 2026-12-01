@@ -305,6 +305,13 @@ def plan_cont_goals(conn, year):
 def cont_goal_texts(conn, team_id, years):
     """{연도: 표시 문구} — 그 해 클럽 대항전 목표. 예: '16강 진출 (유럽 챔피언스리그)', 참가했는데 목표 구간 밖이면
     '목표 없음 (UEFA 유로파리그)'. 기록이 없는 해(미참가·추첨 전·목표 기능 이전 시즌)는 넣지 않는다 — 호출부가 '--'."""
+    return {y: (f"{txt} ({name})" if name else txt)
+            for y, (txt, name) in cont_goal_parts(conn, team_id, years).items()}
+
+
+def cont_goal_parts(conn, team_id, years):
+    """[2026-11-28] {연도: (목표 문구, 대회 이름)} — cont_goal_texts와 같은 조회를 두 칸으로 나눠 돌려준다.
+    플레이어 패널은 '클럽 대항전 : 16강 진출' 아래 줄에 대회 이름을 따로 보여준다(신민용 요청). 이름이 없으면 ''."""
     ys = sorted({int(y) for y in years})
     if not ys:
         return {}
@@ -322,8 +329,7 @@ def cont_goal_texts(conn, team_id, years):
                 name = (r[0] if r else "") or ""
             except Exception:
                 name = ""
-        txt = goal or "목표 없음"
-        out[int(y)] = f"{txt} ({name})" if name else txt
+        out[int(y)] = (goal or "목표 없음", name)
     return out
 
 

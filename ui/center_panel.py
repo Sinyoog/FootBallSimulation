@@ -93,6 +93,24 @@ def _card_text(icon, name, mid, bottom):
     return "\n".join(lines)
 
 
+
+def _add_team_detail_btn(lay, owner, team_id, team_name):
+    """[2026-12-01 신설, 신민용 요청] 판매추진·구단 매각·완전 이적 제안 카드에 "🏟 구단 상세 보기" 버튼 — 오퍼 카드의
+    "📊 최근 성적"처럼 세계 기록실 그 구단 상세를 연다(ui/world_browser_window.open_team_detail_window). 구단 id가
+    없거나 만들 수 없으면 아무것도 안 넣는다(제안 창 자체는 그대로 뜬다)."""
+    try:
+        from ui.world_browser_window import team_detail_button
+        btn = team_detail_button(owner, team_id, team_name or "")
+    except Exception as _e:
+        print(f"[구단 상세 보기] 버튼 생성 실패(건너뜀): {_e}")
+        btn = None
+    if btn is not None:
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 2, 0, 0)
+        row.addWidget(btn)
+        row.addStretch(1)
+        lay.addLayout(row)
+
 class _ProcessingOverlay(QWidget):
     """[2026-07 추가] 진행 버튼 클릭 시 무거운 처리(advance_days, 특히
     52→1주 시즌전환)가 도는 동안 화면 전체를 덮는 반투명 오버레이.
@@ -3555,6 +3573,7 @@ class CenterPanel(QWidget):
         cl.addWidget(QLabel(
             f"<span style='color:#bbb'>{proposal['league_name']} ({proposal['country']}, "
             f"{proposal['tier']}부)</span>"))
+        _add_team_detail_btn(cl, dlg, proposal.get("team_id"), proposal.get("team_name"))   # [2026-12-01]
         cl.addWidget(QLabel(""))
         cl.addWidget(QLabel(
             f"<span style='color:#bbb'>제시 연봉</span>  "
@@ -3657,6 +3676,7 @@ class CenterPanel(QWidget):
         cl.addWidget(QLabel(
             f"<span style='color:#bbb'>{hv.get('league_name', '')} ({hv.get('country', '')}, "
             f"{hv.get('tier', '?')}부)</span>"))
+        _add_team_detail_btn(cl, dlg, hv.get("team_id"), hv.get("team_name"))   # [2026-12-01]
         cl.addWidget(QLabel(""))
         _info = hv.get("_hv") or {}
         _ratio = _info.get("ratio")
@@ -3774,6 +3794,7 @@ class CenterPanel(QWidget):
         cl.addWidget(QLabel(
             f"<span style='color:#bbb'>{proposal['league_name']} ({proposal['country']}, "
             f"{proposal['tier']}부)</span>"))
+        _add_team_detail_btn(cl, dlg, proposal.get("team_id"), proposal.get("team_name"))   # [2026-12-01]
         cl.addWidget(QLabel(
             f"<span style='color:#888;font-size:11px'>이번 임대 시즌: 평균평점 "
             f"{proposal.get('rating', 0):.1f} · 출전 {int(round(proposal.get('play_ratio', 0)*100))}%</span>"))

@@ -478,7 +478,8 @@ class PlayerPanel(QWidget):
     def refresh(self):
         p = get_player()
         try:
-            from game_engine import get_field_pos as _gfp
+            # [2026-12-01] 메인 화면 포메이션과 같은 자리(get_lineup_field_pos 주석 참고)
+            from game_engine import get_lineup_field_pos as _gfp
             _cur_field_pos = _gfp(p) if p else "—"
         except Exception:
             _cur_field_pos = p.get("position", "—") if p else "—"
@@ -684,8 +685,9 @@ class PlayerPanel(QWidget):
         if not _hard:
             _amb_txt = p.get("club_ambition", "") if _has_team else "-"
             if _has_team:
-                self.info_lay.addWidget(_info_row("구단 목표", f"리그 : {_amb_txt or '-'}"))
-                self.info_lay.addWidget(_info_row("", f"클럽 대항전 : {_cont_txt}"))
+                # [2026-12-01 신민용 요청] 구단 목표 칸과 그 아래 칸을 하나로 합쳐 값 칸에 줄을 나눠 쓴다
+                # (리그 → 클럽 대항전 → 대회 이름). 라벨 칸 "구단 목표"는 두 줄 높이 가운데.
+                self.info_lay.addWidget(_club_goal_row(_amb_txt, _cont_txt))
             else:
                 self.info_lay.addWidget(_info_row("구단 목표", "-"))
 
@@ -719,8 +721,7 @@ class PlayerPanel(QWidget):
         if not _hard:
             _amb2_txt = p.get("club_ambition", "") if _has_team else "-"
             if _has_team:
-                self.season_top_lay.addWidget(_info_row("구단 목표", f"리그 : {_amb2_txt or '-'}"))
-                self.season_top_lay.addWidget(_info_row("", f"클럽 대항전 : {_cont_txt}"))
+                self.season_top_lay.addWidget(_club_goal_row(_amb2_txt, _cont_txt))   # [2026-12-01] 한 칸으로
             else:
                 self.season_top_lay.addWidget(_info_row("구단 목표", "-"))
 
@@ -986,6 +987,15 @@ def _info_row(key, val):
     h.addWidget(kl)
     h.addWidget(vl, 1)   # 값칸이 남는 폭을 모두 차지
     return w
+
+
+def _club_goal_row(league_goal, cont_txt):
+    """[2026-12-01 신설, 신민용 요청: "구단 목표랑 그 아래 상자를 연결한 후 클럽 대항전이 구단 목표 아래에 써지게"]
+    예전엔 "구단 목표 | 리그 : …" 줄과 라벨이 빈 "| 클럽 대항전 : …" 줄 두 개였다. 이제 한 상자 — 라벨 칸 "구단 목표"
+    하나(세로 가운데), 값 칸은 첫 줄 "리그 : …", 둘째 줄 "클럽 대항전 : …"(목표가 있으면 셋째 줄에 대회 이름).
+    값 칸은 줄바꿈되며 세로로 늘어나므로 칸이 모자라 잘리지 않는다. 대항전 목표는 7주차 추첨으로 참가가 확정된
+    뒤에 생기고, 그 전·미참가면 "--"."""
+    return _info_row("구단 목표", f"리그 : {league_goal or '-'}\n클럽 대항전 : {cont_txt or '--'}")
 
 
 class _SubSplitRow:

@@ -160,10 +160,12 @@ def _sim_one(conn, m, forced=None) -> None:
         hs, as_ = forced
         pw, pso = 0, ""
         if hs == as_:
-            winner_home, pso = _resolve_pso(h_ovr, a_ovr)
+            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                          sim=(_g2 or {}).get("sim"), comp="po", conn=conn)
             pw = m["home_team_id"] if winner_home else m["away_team_id"]
             if _g2 is not None:
-                _cm.note_pso(_g2, winner_home, pso)
+                _cm.note_pso(_g2, winner_home, pso, _pso_res)
         conn.execute(
             """UPDATE po_matches SET home_score=?, away_score=?,
                pso_winner=?, pso_score=? WHERE id=?""",
@@ -182,7 +184,9 @@ def _sim_one(conn, m, forced=None) -> None:
         # 그래서 이 경기들의 home_score_90/away_score_90은 -1(미기록)로
         # 남고, 정의상 90분 스코어 == 최종 스코어다(database.py
         # _ET_SCORE_COLS의 하위호환 규칙 (c) 항목).
-        winner_home, pso = _resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
+        winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                      comp="po", conn=conn)
         conn.execute(
             """UPDATE po_matches SET home_score=?, away_score=?,
                pso_winner=?, pso_score=? WHERE id=?""",
@@ -795,11 +799,14 @@ def simulate_my_po_match(week, p, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     if outcome == "draw":
         # 연장까지 갔는데도 동점이면 승부차기 — 위 전술엔진 경로에서는 이미
         # 연장 15+15를 치른 뒤의 동점이고, 폴백 경로에서는 예전처럼 정규시간
         # 무승부 즉시 승부차기다.
-        win_home, pso_score = _resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp="po")
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -911,6 +918,9 @@ def simulate_my_po_match(week, p, day=None):
     home_disp = my_team_name if is_home else opp_name
     away_disp = opp_name if is_home else my_team_name
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     # [2026-09 신설] 22명 라인업/평점·포제션·교체·정규시간 스코어를 경기
     # 상세에 같이 넘긴다 — 여태 이 4개를 안 넘겨서 승강 PO만 경기 상세에
     # 라인업+평점 섹션이 통째로 안 떴다(다른 대회는 전부 넘긴다).

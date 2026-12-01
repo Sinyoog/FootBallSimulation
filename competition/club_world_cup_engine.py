@@ -304,10 +304,13 @@ def _sim_one(conn, m, forced=None):
         pw, pso = 0, ""
         if hs == as_ and m["stage"] != "group":
             _hs_, _as_, _ = _match_strengths(conn, m, h_ovr, a_ovr)   # [2026-11] 승부차기도 경기 전력
-            winner_home, pso = _resolve_pso(_hs_, _as_, neutral=_neutral)
+            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], _hs_, _as_,
+                                                          sim=(_g2 or {}).get("sim"), comp="cwc",
+                                                          neutral=_neutral, conn=conn)
             pw = m["home_team_id"] if winner_home else m["away_team_id"]
             if _g2 is not None:
-                _cm.note_pso(_g2, winner_home, pso)
+                _cm.note_pso(_g2, winner_home, pso, _pso_res)
         conn.execute(
             """UPDATE cwc_matches SET home_score=?, away_score=?,
                pso_winner=?, pso_score=? WHERE id=?""",
@@ -321,7 +324,9 @@ def _sim_one(conn, m, forced=None):
     else:
         outcome = _match_outcome(h_str, a_str, neutral=_neutral)
     if outcome == "draw" and m["stage"] != "group":
-        winner_home, pso = _resolve_pso(h_str, a_str, neutral=_neutral)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
+        winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
+                                                      comp="cwc", neutral=_neutral, conn=conn)
         hs, as_ = (1, 1)   # 스코어는 동점으로 표기, 승자는 pso_winner로 별도 기록
         conn.execute(
             """UPDATE cwc_matches SET home_score=?, away_score=?,
@@ -1342,9 +1347,12 @@ def simulate_my_cwc_match(week, p, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     is_ko = (m["stage"] != "group")
     if outcome == "draw" and is_ko:
-        win_home, pso_score = _resolve_pso(h_ovr, a_ovr, neutral=_neutral_stage)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp="cwc", neutral=_neutral_stage)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -1472,6 +1480,9 @@ def simulate_my_cwc_match(week, p, day=None):
     home_disp = team_display(he["team_name"], he["country"])
     away_disp = team_display(ae["team_name"], ae["country"])
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
         hs, as_, my_result, goals, assists, saves, rating,

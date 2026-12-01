@@ -355,6 +355,45 @@ def get_field_pos(p=None):
         return primary
 
 
+def get_lineup_field_pos(p=None):
+    """[2026-12-01 신설, 신민용 리포트: "메인 화면도 CDM, 경기 내역도 CM 자리인데 왜 현 포지션이 LW로 뜨지?"]
+    플레이어 패널 "현 포지션"용 — 메인 화면 포메이션(ui/formation_widget, 리그팀 분기)과 같은 규칙으로 내 자리를
+    정한다: 실제 경기와 같은 선발 배치(team_plan.my_team_lineup — 팀 전체를 최적 배치)로 나를 고르면 그 자리,
+    고르지 않으면 이번 시즌 출전율이 과반(5경기 이상)일 때만 경기와 같은 "선발" 규칙, 그래도 아니면 벤치 —
+    벤치면 예전처럼 get_field_pos(호환 순위가 가장 좋은 슬롯). get_field_pos는 팀 동료를 보지 않고 혼자 가장
+    맞는 슬롯을 고르기 때문에(예: CAM·부포 CM이 CM 없는 포메이션에서 LW) 화면 배치와 달랐다. 실패하면 get_field_pos."""
+    if p is None:
+        p = get_player()
+    if not p:
+        return "CM"
+    team_id = p.get("current_team_id", 0)
+    if not team_id:
+        return get_field_pos(p)
+    try:
+        from constants import FORMATION_SLOTS
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT formation FROM teams WHERE id=?", (team_id,)).fetchone()
+        finally:
+            conn.close()
+        formation = (row["formation"] if row else None) or "4-4-2"
+        slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
+        _played = p.get("season_matches", 0) or 0
+        _total = (_played + (p.get("season_bench_matches_missed", 0) or 0)
+                  + (p.get("season_injury_matches_missed", 0) or 0)
+                  + (p.get("season_suspension_matches_missed", 0) or 0))
+        _actual_starter = _total >= 5 and (_played / _total) >= 0.5
+        from team_plan import my_team_lineup
+        _placed, _me_slot, _forced, _ = my_team_lineup(team_id, formation, p, "start")
+        if _forced and not _actual_starter:
+            _placed, _me_slot, _forced, _ = my_team_lineup(team_id, formation, p, "bench")
+        if _me_slot is not None and 0 <= _me_slot < len(slots):
+            return slots[_me_slot]
+    except Exception:
+        pass
+    return get_field_pos(p)
+
+
 
 # ═══════════════════════════════════════════
 # [국적 연혁] 출생국적 / 귀화 / 대표선택 이력 기록
@@ -10362,6 +10401,26 @@ def _execute_pending_join_transfer(p, year, week):
             "news", year, week)
 
 
+def _execute_offseason_pending_join(p, year):
+    """[2026-12-01 신설] 연도 전환(_end_of_season, 판매추진 예약 이적 바로 뒤·방출/계약 만료 판정 전)에 비시즌에
+    수락해 둔 예약 이적을 실행한다 — 다음 해 1주차부터 새 팀 소속. 연도 전환 때 남아 있는 예약은 국제 오프시즌
+    오퍼 구간(시즌 뒤)에 수락한 것뿐이다(프리시즌 1주 수락 → 2주, 겨울 25~26주 수락 → 27주에 이미 실행됨).
+    실행 규칙은 _execute_pending_join_transfer 그대로(복무 중이면 취소, 구단 거절 등으로 안 옮겨지면 무산 처리).
+    반환: 실제로 소속이 바뀌었으면 True."""
+    if not p or not (p.get("pending_join_transfer_json") or ""):
+        return False
+    _old_tid = p.get("current_team_id") or 0
+    # 로그 날짜는 실제 소속이 바뀌는 다음 해 1주(이동 주차 2·27주가 아니라 떠난 팀 보충은 아래에서 직접 한다)
+    _execute_pending_join_transfer(p, year + 1, 1)
+    _p_after = get_player() or {}
+    _new_tid = _p_after.get("current_team_id") or 0
+    if not _new_tid or _new_tid == _old_tid:
+        return False
+    # 떠난 팀 인원 보충(연도 전환 AI 이적시장은 이미 끝났다) — 판매추진 예약 이적과 같은 처리.
+    _top_up_left_team(_old_tid, year)
+    return True
+
+
 def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
     new_week = base_week + n_weeks
     new_year = p["current_year"]
@@ -12936,6 +12995,160 @@ def format_apps_with_starts(played, total, starts):
     return base if starts is None else f"{base}(선발 {starts})"
 
 
+# [2026-12-01 신설] 커리어 요약 상자용 — 클럽 대회 경기표(내 출전 칸 my_played가 있는 표). 선발 칸(my_started)이 없는
+# 표(3·4부컵·국내 슈퍼컵)는 출전·골·도움만 세고 선발은 "기록 없음"으로 센다.
+_MY_SUMMARY_CLUB_TABLES = ("cup_matches", "cl_matches", "el_matches", "ecl_matches", "sc_matches",
+                           "cwc_matches", "po_matches", "lower_cup_matches", "domestic_sc_matches")
+
+
+def my_career_summary_totals(p=None):
+    """[2026-12-01 신설, 신민용 요청: 커리어 창·은퇴 창 요약 상자 — "총 출전: 경기(선발) / 총 골: 전체 골(아래에 A매치와
+    클럽) / 총 어시: 골과 마찬가지로"] 지금까지의 내 기록을 모든 대회 합산으로 센다(진행 중인 시즌 포함).
+      · 클럽 = 리그(my_player.total_* — 리그 경기마다 바로 쌓인다) + 국내컵·클럽 대항전·슈퍼컵·클럽월드컵·승강 PO·
+        3·4부컵·국내 슈퍼컵(각 경기표에서 내가 뛴 경기).
+      · A매치 = 국가대표 경기 중 내가 뛴 경기(예선 포함) — 올림픽(U-23)은 A매치가 아니라 따로(oly_*).
+      · 총합 = 클럽 + A매치 + 올림픽.
+      · 선발: 리그는 커리어 줄의 리그 선발 수(끝난 줄) + 이번 시즌 리그 선발 수, 나머지는 경기표의 선발 칸.
+        선발 기록이 없는 경기(선발 기록 전 시즌의 리그 줄, 선발 칸이 없는 3·4부컵·국내 슈퍼컵, 칸이 빈 옛 경기)는
+        선발 수에서 빠지고 그 경기 수를 starts_unknown에 센다.
+    반환 dict: apps, starts, starts_unknown, goals, assists, club_apps, club_goals, club_assists,
+    amatch_apps, amatch_goals, amatch_assists, oly_apps, oly_goals, oly_assists."""
+    if p is None:
+        p = get_player()
+    out = {k: 0 for k in ("apps", "starts", "starts_unknown", "goals", "assists", "club_apps", "club_goals",
+                          "club_assists", "amatch_apps", "amatch_goals", "amatch_assists",
+                          "oly_apps", "oly_goals", "oly_assists")}
+    if not p:
+        return out
+    # 리그(실시간 누적)
+    out["club_apps"] = p.get("total_matches", 0) or 0
+    out["club_goals"] = p.get("total_goals", 0) or 0
+    out["club_assists"] = p.get("total_assists", 0) or 0
+    conn = get_conn()
+    try:
+        try:
+            r = conn.execute(
+                "SELECT COALESCE(SUM(league_starts),0), "
+                "COALESCE(SUM(CASE WHEN league_starts IS NULL THEN COALESCE(matches,0) ELSE 0 END),0) "
+                "FROM career_entries WHERE end_year>0").fetchone()
+            out["starts"] += r[0] or 0
+            out["starts_unknown"] += r[1] or 0
+        except Exception:
+            pass
+        out["starts"] += p.get("season_league_starts", 0) or 0
+        for tbl in _MY_SUMMARY_CLUB_TABLES:
+            try:
+                cols = {c[1] for c in conn.execute(f"PRAGMA table_info({tbl})")}
+            except Exception:
+                continue
+            if "my_played" not in cols:
+                continue
+            _st = ("COALESCE(SUM(my_started),0), COALESCE(SUM(CASE WHEN my_started IS NULL THEN 1 ELSE 0 END),0)"
+                   if "my_started" in cols else "0, COUNT(*)")
+            try:
+                r = conn.execute(
+                    f"SELECT COUNT(*), COALESCE(SUM(my_goals),0), COALESCE(SUM(my_assists),0), {_st} "
+                    f"FROM {tbl} WHERE my_played=1").fetchone()
+            except Exception:
+                continue
+            out["club_apps"] += r[0] or 0
+            out["club_goals"] += r[1] or 0
+            out["club_assists"] += r[2] or 0
+            out["starts"] += r[3] or 0
+            out["starts_unknown"] += r[4] or 0
+        try:
+            from competition.olympics import olympic_tournament_ids
+            oly = olympic_tournament_ids(conn)
+        except Exception:
+            oly = set()
+        try:
+            for tid, n, g, a, s, su in conn.execute(
+                    "SELECT tournament_id, COUNT(*), COALESCE(SUM(my_goals),0), COALESCE(SUM(my_assists),0), "
+                    "COALESCE(SUM(my_started),0), COALESCE(SUM(CASE WHEN my_started IS NULL THEN 1 ELSE 0 END),0) "
+                    "FROM intl_matches WHERE is_my=1 AND my_played=1 GROUP BY tournament_id").fetchall():
+                pre = "oly" if tid in oly else "amatch"
+                out[f"{pre}_apps"] += n or 0
+                out[f"{pre}_goals"] += g or 0
+                out[f"{pre}_assists"] += a or 0
+                out["starts"] += s or 0
+                out["starts_unknown"] += su or 0
+        except Exception:
+            pass
+    finally:
+        conn.close()
+    for k in ("apps", "goals", "assists"):
+        out[k] = out[f"club_{k}"] + out[f"amatch_{k}"] + out[f"oly_{k}"]
+    return out
+
+
+def my_career_summary_items(p=None):
+    """[2026-12-01 신설, 신민용 요청] 커리어 창(지금까지 커리어)·은퇴 창 요약 상자 목록 — 두 창이 같은 내용을 쓴다
+    (두 창은 서로 import하지 않는 원칙이라 화면 그리기는 각 창이, 내용은 여기서). 순서:
+      총 출전(경기 + 선발) | 총 골(아래 A매치·클럽) | 총 어시(같은 방식) | 총 시즌 | 자산 | 누적 수입 | 경고·레드카드(한 상자 좌·우)
+    GK는 골·어시 자리에 예전처럼 총 선방·총 실점, 수비수는 맨 앞에 무실점을 두고 총 골·총 어시.
+    반환: [{"key", "value", "sub", "tip"}] — 마지막 경고·레드카드 상자는 {"key": "cards", "yellow", "red"}."""
+    if p is None:
+        p = get_player()
+    if not p:
+        return []
+    t = my_career_summary_totals(p)
+    items = []
+    _st_tip = ""
+    if t["starts_unknown"]:
+        _st_tip = (f"선발 기록이 없는 {t['starts_unknown']}경기(선발 기록 전 시즌의 리그, 3·4부컵·국내 슈퍼컵 등)는 "
+                   "선발 수에서 빠집니다.")
+    items.append({"key": "총 출전", "value": f"{t['apps']}경기", "sub": f"(선발 {t['starts']})",
+                  "tip": ("리그 + 국내컵 + 클럽 대항전 + 슈퍼컵 + 클럽월드컵 + 승강 PO + 3·4부컵 + 국내 슈퍼컵 + "
+                          "국가대표(예선·올림픽 포함) 합산" + (f"\n{_st_tip}" if _st_tip else ""))})
+
+    def _split(kind, unit):
+        s = f"A매치 {t['amatch_' + kind]}{unit} · 클럽 {t['club_' + kind]}{unit}"
+        if t["oly_" + kind]:
+            s += f" · 올림픽 {t['oly_' + kind]}{unit}"
+        return s
+    _gt_tip = "클럽 = 리그 + 모든 클럽 대회, A매치 = 국가대표(예선 포함, U-23 올림픽 제외)"
+    from constants import position_group
+    _grp = position_group(p.get("position", ""))
+    if _grp == "GK":
+        items.append({"key": "총 선방", "value": f"{p.get('total_saves', 0)}선방", "sub": "", "tip": "리그"})
+        items.append({"key": "총 실점", "value": f"{p.get('total_goals_against', 0)}실점", "sub": "", "tip": "리그"})
+    else:
+        if _grp == "DEF":
+            conn = get_conn()
+            try:
+                _cs = conn.execute("SELECT COALESCE(SUM(clean_sheets),0) FROM career_entries").fetchone()[0] or 0
+            except Exception:
+                _cs = 0
+            finally:
+                conn.close()
+            items.append({"key": "무실점", "value": f"{_cs}경기", "sub": "", "tip": ""})
+        items.append({"key": "총 골", "value": f"{t['goals']}골", "sub": _split("goals", "골"), "tip": _gt_tip})
+        items.append({"key": "총 어시", "value": f"{t['assists']}A", "sub": _split("assists", ""), "tip": _gt_tip})
+    # [2026-12-01 신설] 승부차기(shootout_totals — 일반 골과 별개, 모든 대회 합산). GK는 선방이 먼저.
+    try:
+        import shootout as _so
+        _pc = get_conn()
+        try:
+            _pt = _so.player_totals(_pc, _so.MY_PLAYER_ID)
+        finally:
+            _pc.close()
+    except Exception:
+        _pt = {"taken": 0, "goals": 0, "missed": 0, "gk_faced": 0, "gk_saves": 0}
+    _pso_tip = "모든 대회 승부차기 합산(일반 골·선방과 별개). 실축 = 선방당함 + 골문 밖·골대"
+    if _grp == "GK":
+        items.append({"key": "승부차기", "value": f"{_pt['gk_saves']}선방",
+                      "sub": f"상대 킥 {_pt['gk_faced']} · 직접 {_pt['goals']}/{_pt['taken']} 성공", "tip": _pso_tip})
+    else:
+        items.append({"key": "승부차기", "value": f"{_pt['goals']}/{_pt['taken']} 성공",
+                      "sub": f"실축 {_pt['missed']}", "tip": _pso_tip})
+    items.append({"key": "총 시즌", "value": f"{p.get('total_seasons', 0)}시즌", "sub": "", "tip": ""})
+    items.append({"key": "자산", "value": fmt_money(p.get("total_assets", 0)), "sub": "", "tip": ""})
+    items.append({"key": "누적 수입", "value": fmt_money(p.get("total_earnings", 0)), "sub": "", "tip": ""})
+    items.append({"key": "cards", "yellow": p.get("total_yellow_all", 0) or 0,
+                  "red": p.get("total_red_cards_all", 0) or 0})
+    return items
+
+
 def get_club_and_total_extras_for_period(team_id, nationality, start_year, end_year):
     """[2026-07 신설, 신민용 요청: "팀 이력에 리그만 뜨니 헷갈린다 — 그
     기간의 클럽대회 전체(컵+챔스+클럽월드컵)랑 전체(국가대표까지 포함)를
@@ -13772,6 +13985,80 @@ def get_my_ballon_rank_rows(min_rank=2):
     return [{"year": r["year"], "award_type": f"발롱도르 {r['rank']}위",
              "league_name": r["team_name"] or "", "detail": f"{r['year']} 발롱도르 {r['rank']}위",
              "ballon_rank": r["rank"], "is_ballon_rank": True} for r in rows]
+
+
+def my_nat_retirement_rows(p=None):
+    """[2026-12-01 신설, 신민용 요청] 내 국가대표 은퇴·은퇴 취소 이력(nat_retirement_log) — 한 건마다
+    {"year", "week", "action"("은퇴"/"은퇴 취소"), "result"("국가대표 은퇴"/"국가대표 은퇴 취소"), "country", "position",
+    "age"}. country = 그때 대표로 뛰던 나라(그 해까지 마지막으로 뽑힌 대회의 나라 → 대표 확정 국적 → 주 국적),
+    position = 그 해까지 국가대표에서 마지막으로 실제로 뛴 자리(없으면 그 해 클럽 포지션 → 주포)."""
+    if p is None:
+        p = get_player()
+    if not p:
+        return []
+    conn = get_conn()
+    try:
+        try:
+            evs = conn.execute("SELECT year, week, action FROM nat_retirement_log ORDER BY id ASC").fetchall()
+        except Exception:
+            return []
+        out = []
+        for ev in evs:
+            y, wk, act = ev["year"], ev["week"], ev["action"] or ""
+            country = ""
+            try:
+                r = conn.execute("SELECT my_nat FROM intl_tournaments WHERE my_selected=1 AND COALESCE(my_nat,'')!='' "
+                                 "AND year<=? ORDER BY year DESC, id DESC LIMIT 1", (y,)).fetchone()
+                country = (r[0] if r else "") or ""
+            except Exception:
+                pass
+            country = country or (p.get("intl_committed") or "") or (p.get("nationality") or "")
+            pos = ""
+            try:
+                r = conn.execute(
+                    "SELECT m.my_position FROM intl_matches m JOIN intl_tournaments t ON t.id=m.tournament_id "
+                    "WHERE m.is_my=1 AND m.my_played=1 AND COALESCE(m.my_position,'')!='' AND t.year<=? "
+                    "ORDER BY t.year DESC, m.id DESC LIMIT 1", (y,)).fetchone()
+                pos = (r[0] if r else "") or ""
+            except Exception:
+                pass
+            if not pos:
+                try:
+                    r = conn.execute("SELECT position FROM my_player_position_history WHERE year<=? "
+                                     "ORDER BY year DESC LIMIT 1", (y,)).fetchone()
+                    pos = (r[0] if r else "") or ""
+                except Exception:
+                    pass
+            pos = pos or (p.get("position") or "")
+            _by = p.get("birth_year")
+            out.append({"year": y, "week": wk, "action": act,
+                        "result": "국가대표 은퇴 취소" if act == "은퇴 취소" else "국가대표 은퇴",
+                        "country": country, "position": pos,
+                        "age": (y - _by) if (_by and y) else None})
+        return out
+    finally:
+        conn.close()
+
+
+def merge_nat_retirement_trophy_rows(trophies, p=None):
+    """[2026-12-01 신설, 신민용 요청: "국가대표 은퇴가 뜨면 성적에 기간: 그 연도 | 팀/국가: 본인 국가 | 대회: 국가대표 |
+    결과: 국가대표 은퇴, 은퇴 취소면 결과: 국가대표 은퇴 취소"] 커리어 창·은퇴 창 '성적' 표 목록(get_my_trophies에서
+    개인 수상을 뺀 것)에 국가대표 은퇴 이력을 같은 모양의 줄로 끼워 넣는다 — trophy_log에 쓰지 않는다(우승 횟수 등
+    trophy_log를 세는 다른 곳에 섞이지 않게). 성적 목록은 적힌 순서(=시간순)이고 주차가 없어, 그 해 성적 줄 뒤
+    (다음 해 줄 앞)에 넣는다. 줄 표식: "_nat_retire": True, tier 0, competition "국가대표", league_name = 결과."""
+    rows = my_nat_retirement_rows(p)
+    if not rows:
+        return list(trophies or [])
+    pend = [{"year": r["year"], "team_name": r["country"], "competition": "국가대표", "league_name": r["result"],
+             "tier": 0, "_nat_retire": True, "_nat_action": r["action"]} for r in rows]
+    out = []
+    for t in trophies or []:
+        ty = t.get("year") or 0
+        while pend and (pend[0]["year"] or 0) < ty:
+            out.append(pend.pop(0))
+        out.append(t)
+    out.extend(pend)
+    return out
 
 
 def merge_ballon_rank_rows(awards):
@@ -22454,6 +22741,220 @@ def _recalc_field_pos_after_offseason(p):
         pass
 
 
+# ═══════════════════════════════════════════
+# [2026-12-01 분리, 신민용 리포트: "신급 재능 OVR 100으로 돌렸는데 40세에도 100 — 고강도 훈련 때문인지 노화가 덜 오는 건지"]
+# 내 선수 노화(연말 _end_of_season 3단계)를 함수로 뺐다 — 계산 순서·전역 난수 사용은 예전 그대로이고, 바뀐 것은 반올림 하나:
+#   능력치는 정수라 예전엔 round(현재 − 감소량)이었는데, 스탯 하나당 감소량이 0.5 미만이면 반올림으로 통째로 0이 됐다.
+#   신급 ST 기준 스탯 하나당 기대 감소량은 29~31세 신체 0.37·기술 0.19·멘탈 0.12, 38~40세에도 기술 0.49·멘탈 0.31이라
+#   기술·멘탈 능력치(그리고 같은 방식으로 깎는 _max 천장·talent_cap)는 사실상 늙지 않았다 — 노화 표(AGING_DECLINE)가
+#   정한 낙폭이 실제로는 적용되지 않은 것. 이제 감소량을 확률적으로 반올림한다(0.37이면 37% 확률로 1, 아니면 0 —
+#   기대값이 표와 같다). 스탯과 그 _max는 같은 정수 감소량을 쓴다(예전 round(cur−d)·round(max−d)와 같은 관계).
+#   반올림 난수는 전역 random이 아니라 (출생 연도·나이·이름)으로 고정한 지역 난수라 경기·이적 등 다른 난수 흐름은
+#   예전과 같다. MY_AGING_STOCHASTIC_ROUND = False면 예전과 100% 같다.
+# ═══════════════════════════════════════════
+MY_AGING_STOCHASTIC_ROUND = True
+
+
+def _aging_round(x, rng):
+    """감소량 x(≥0)를 정수로 — 내림 + 소수 부분 확률로 1 더함(기대값 = x)."""
+    if x <= 0:
+        return 0
+    n = int(x)
+    return n + (1 if rng.random() < (x - n) else 0)
+
+
+def _cap_cum_drop(decline_tbl, new_age, trait_fx):
+    """[2026-12-01] 그해 talent_cap 정수 감소량 — 29세부터 그 나이까지 표 누적 낙폭(신체 특징 노화 배수 반영)의 반올림
+    차이. 몇 년을 이어 붙여도 합이 round(누적)과 같다(난수 없음)."""
+    def _drop_at(a):
+        d = 0.0
+        for a0, a1, v in decline_tbl:
+            if a0 <= a <= a1:
+                d = v
+                break
+        if d <= 0 and decline_tbl and a > decline_tbl[-1][1]:
+            d = decline_tbl[-1][2]
+        if d > 0 and "aging_decline_mult" in trait_fx:
+            d = round(d * trait_fx["aging_decline_mult"], 2)
+        return d
+    def _cum(a):
+        return sum(_drop_at(k) for k in range(29, a + 1))
+    return max(0, int(round(_cum(new_age))) - int(round(_cum(new_age - 1))))
+
+
+def _god_phys_cap(new_age, p):
+    """[2026-12-01 신민용 확정 — 신급 노쇠는 "전성기 최고 능력치 대비"] 신급 신체 능력치 나이별 상한
+    (constants.AGING_PHYSICAL_AGE_CAP_GOD)은 절대값(35~37세 95, 38~40세 92 …)이라 전성기 105 신급은 100 신급보다 신체가
+    5 더 깎였다(예: 35세에 105 → 95). MY_AGING_GOD_REL_CAP이면 상한을 그 선수 전성기 OVR(peak_ovr)만큼 옮긴다 —
+    전성기 100 기준 표 그대로, 105면 +5, 102면 +2(−10~+10 범위). 끄면 예전 절대값."""
+    cap = get_physical_age_cap_god(new_age)
+    if cap is None:
+        return None
+    import constants as _C_gp
+    if getattr(_C_gp, "MY_AGING_GOD_REL_CAP", False):
+        _pk = p.get("peak_ovr") or p.get("ovr") or 100
+        cap += max(-10, min(10, int(_pk) - 100))
+    return cap
+
+
+def _my_aging_updates(p, new_age):
+    """내 선수의 연말 노화 결과 {칸: 새 값}(talent_cap·능력치·능력치 _max) — 위 주석 참고."""
+    # 29세부터 노화. 28세 이하는 낙폭 0.
+    stat_updates = {}
+    if new_age >= 29:
+        _rng = random.Random(f"my_aging:{p.get('birth_year')}:{new_age}:{p.get('name')}")
+        from constants import (AGING_DECLINE, AGING_DECLINE_WC_TOP, AGING_WC_TOP_OVR,
+                               AGING_GROUP_WEIGHT, AGING_LIMITED_LATE_MENTAL,
+                               AGING_POS_MULT, AGING_STAT_FLOOR, get_physical_age_cap,
+                               get_physical_age_cap_god,
+                               PHYSICAL_STATS, TECHNICAL_STATS, MENTAL_STATS)
+        tier = p.get("talent_tier", "pro")
+        # 구버전 호환: 예전 키를 새 키로 변환
+        _tier_compat = {"normal": "pro", "limited": "semipro",
+                        "gifted": "worldclass", "mid": "elite"}
+        tier = _tier_compat.get(tier, tier)
+        pos  = p.get("position", "CM")
+
+        # [티어별 나이구간 연간 OVR 낙폭] 선택.
+        #   worldclass 중 전성기 천장(talent_cap) 98+ 는 더 완만한 wc_top 곡선.
+        #   [2026-08 버그수정] 예전엔 god/superstar/amateur/untalented가
+        #   AGING_DECLINE에 키가 없어 매번 "pro"로 조용히 폴백됐다 — 이제
+        #   9단계 전부 키가 있어 이 fallback(AGING_DECLINE["pro"])은
+        #   사실상 발동 안 하지만, 혹시 모를 talent_tier 오타/구버전 세이브
+        #   대비 안전장치로 남겨둔다.
+        if tier == "worldclass" and p.get("talent_cap", p.get("ovr", 0)) >= AGING_WC_TOP_OVR:
+            decline_tbl = AGING_DECLINE_WC_TOP
+        else:
+            decline_tbl = AGING_DECLINE.get(tier, AGING_DECLINE["pro"])
+        # [2026-12-01] A안 모양(constants.MY_AGING_CURVE_A 주석) — 같은 등급 구분(wc_top 포함), 나이별로 매년 가속.
+        import constants as _C_ag
+        if getattr(_C_ag, "MY_AGING_CURVE_A", False):
+            _key_a = ("wc_top" if decline_tbl is AGING_DECLINE_WC_TOP
+                      else (tier if tier in _C_ag.AGING_BASE_A else "pro"))
+            decline_tbl = _C_ag.aging_decline_table_a(_key_a)
+
+        # 이번 나이의 '연간 OVR 낙폭(D)' 조회.
+        annual_drop = 0.0
+        for a0, a1, d in decline_tbl:
+            if a0 <= new_age <= a1:
+                annual_drop = d
+                break
+        # [2026-08 신설, 신민용 리포트: "46세부터 노화가 완전히 멈춘다"]
+        # 위 테이블을 아무리 늘려놔도 "언젠가 그 나이도 넘는" 케이스가
+        # 또 나올 수 있다(은퇴 강제가 없는 내 선수는 이론상 60세, 70세도
+        # 가능) — 테이블에 정의된 마지막 구간을 넘는 나이는 그 구간 값을
+        # 계속 적용해서, 어떤 나이에서도 annual_drop이 우연히 0이 되는
+        # 경로 자체를 구조적으로 봉쇄한다(테이블을 몇 살까지 정의했든
+        # 자동으로 커버됨 — 나중에 또 상한을 깜빡 잊어도 안전).
+        if annual_drop <= 0 and decline_tbl and new_age > decline_tbl[-1][1]:
+            annual_drop = decline_tbl[-1][2]
+
+        # [2026-09 신설, 신민용 확정] 신체특징 "동안/노화저항" —
+        # aging_decline_mult만큼 연간 낙폭 자체를 완화한다(talent_cap/스탯
+        # 낙폭 둘 다 이 annual_drop을 그대로 쓰므로 한 곳만 고치면 충분).
+        _trait_fx_aging = PHYSICAL_TRAIT_EFFECTS.get(p.get("physical_trait", ""), {})
+        if annual_drop > 0 and "aging_decline_mult" in _trait_fx_aging:
+            annual_drop = round(annual_drop * _trait_fx_aging["aging_decline_mult"], 2)
+
+        if annual_drop > 0:
+            # [2026-09 신설, 신민용 지적: "노화는 숨겨진 한계 스탯(재능
+            # 상한)까지 내려야 하는데 지금은 안 그런다 — 재능이 프로인
+            # 애가 고강도를 풀로 해도 100을 못 찍는 것처럼, 신급이 나이
+            # 먹고 고강도를 풀로 조져도 그 나이의 한계 안에서만 올라와야
+            # 하는데, 지금은 노화로 깎인 스탯이 고강도 훈련으로 그대로
+            # 다시 올라온다"] 위(스탯별 _max)는 이미 annual_drop만큼
+            # 깎이는데, 정작 고강도/집중훈련의 "돌파 천장"(_apply_training
+            # 의 break_cap = talent_cap+12 등, line ~2806/2837)은 캐릭터
+            # 생성 시점에 딱 한 번 정해진 원본 p["talent_cap"]을 매번
+            # 그대로 읽어써서 나이와 무관하게 고정돼 있었다 — 그래서
+            # _max가 아무리 깎여도 고강도 훈련이 그 원본 talent_cap
+            # 근처까지 다시 뚫어버릴 수 있었다(노화가 사실상 무의미해짐).
+            # talent_cap 자체도 매 시즌 같은 annual_drop(연간 OVR 낙폭)만큼
+            # 깎아서, "이 나이대에 도달 가능한 진짜 한계"가 시간이 갈수록
+            # 실제로 낮아지게 한다 — 스탯별 share/pos_mult로 다시 쪼개지
+            # 않는다(talent_cap은 스탯 하나가 아니라 선수 전체의 OVR급
+            # 상한이라, 그 낙폭을 그대로 적용하는 게 스탯별 _max 낙폭들의
+            # 평균과 정확히 맞아떨어진다).
+            _old_talent_cap = p.get("talent_cap", 88)
+            # [2026-12-01] talent_cap은 누적 표를 그대로 따라간다(그해 정수 감소 = round(누적) − round(작년까지 누적)) —
+            # 신급처럼 연 0.3~0.5씩 깎이는 등급은 해마다 확률 반올림하면 몇 년씩 안 깎이거나 몰려 깎여, 훈련으로 상한까지
+            # 끌어올리는 선수의 실제 OVR이 표에서 ±2씩 벗어났다(신급 OVR = 이 상한).
+            _new_talent_cap = (max(AGING_STAT_FLOOR, _old_talent_cap - _cap_cum_drop(decline_tbl, new_age, _trait_fx_aging))
+                               if MY_AGING_STOCHASTIC_ROUND
+                               else max(AGING_STAT_FLOOR, round(_old_talent_cap - annual_drop)))
+            if _new_talent_cap < _old_talent_cap:
+                stat_updates["talent_cap"] = _new_talent_cap
+
+            pos_mult = AGING_POS_MULT.get(pos, 1.0)
+
+            # 계열 비중 정규화: 전체 스탯에 평균 1.0이 되도록.
+            def _group_of(s):
+                if s in PHYSICAL_STATS:  return "physical"
+                if s in TECHNICAL_STATS: return "technical"
+                return "mental"
+
+            # ordinary/semipro 노년(41세+)은 멘탈도 일부 깎는다.
+            gw = dict(AGING_GROUP_WEIGHT)
+            if tier in ("ordinary", "semipro") and new_age >= AGING_LIMITED_LATE_MENTAL["age"]:
+                gw["mental"] = AGING_LIMITED_LATE_MENTAL["weight"]
+
+            avg_w = sum(gw[_group_of(s)] for s in ALL_STATS) / len(ALL_STATS)
+            if avg_w <= 0:
+                avg_w = 1.0
+
+            for stat in ALL_STATS:
+                share = gw[_group_of(stat)] / avg_w      # 멘탈=0 → 안 깎임
+                if share <= 0:
+                    continue
+                # 이번 시즌 이 스탯의 감소량 = D × 계열비중 × 포지션배수 × 랜덤(0.85~1.15)
+                drop = annual_drop * share * pos_mult * random.uniform(0.85, 1.15)
+                if drop <= 0:
+                    continue
+
+                # (a) 현재 스탯 직접 감소 — 훈련으로 다 메우지 못하게(핵심).
+                cur = p.get(stat, 40)
+                # [2026-12-01] 확률적 반올림 — 정수 스탯에서 0.5 미만 감소가 통째로 사라지던 문제(함수 주석)
+                d_int = _aging_round(drop, _rng) if MY_AGING_STOCHASTIC_ROUND else None
+                new_cur = (max(AGING_STAT_FLOOR, cur - d_int) if d_int is not None
+                           else max(AGING_STAT_FLOOR, round(cur - drop)))
+
+                # [2026-08 신설] 신체 스탯(stamina/speed/jump/strength)만
+                # 나이별 절대 상한을 추가로 적용 — god/worldclass 등급이
+                # GK처럼 포지션 배수가 낮은 경우, 자연 하락만으로는 40대에도
+                # 신체 스탯이 80 가까이 남는 비현실적 케이스가 있었다(상세
+                # 사유는 constants.AGING_PHYSICAL_AGE_CAP 주석 참고).
+                # 기술/멘탈 스탯은 대상이 아니라 그대로 둔다.
+                # [2026-08 v3.5 수정, 신민용 확정: "신급은 40대에도 OVR90
+                # 이상"] god 등급만 훨씬 완만한 전용 상한(get_physical_
+                # age_cap_god)을 쓴다 — 일반 상한을 그대로 쓰면 아무리
+                # AGING_DECLINE["god"]을 완화해도 신체 계열이 여기 막혀
+                # 목표 OVR이 안 나온다(실측 확인, constants.py 주석 참고).
+                if stat in PHYSICAL_STATS:
+                    _phys_cap = (_god_phys_cap(new_age, p) if tier == "god"
+                                 else get_physical_age_cap(new_age))
+                    if _phys_cap is not None and new_cur > _phys_cap:
+                        new_cur = max(AGING_STAT_FLOOR, _phys_cap)
+
+                if new_cur < cur:
+                    stat_updates[stat] = new_cur
+
+                # (b) 천장(_max)도 같은 양만큼 끌어내림(현재값이 다시 차오르는 것 방지).
+                #     단 천장은 현재값 밑으론 안 내려가게(논리 일관).
+                mk = f"{stat}_max"
+                old_mx = p.get(mk, 80)
+                new_mx = (max(AGING_STAT_FLOOR, new_cur, old_mx - d_int) if d_int is not None
+                          else max(AGING_STAT_FLOOR, new_cur, round(old_mx - drop)))
+                if stat in PHYSICAL_STATS:
+                    _phys_cap = (_god_phys_cap(new_age, p) if tier == "god"
+                                 else get_physical_age_cap(new_age))
+                    if _phys_cap is not None and new_mx > _phys_cap:
+                        new_mx = max(AGING_STAT_FLOOR, new_cur, _phys_cap)
+                if new_mx < old_mx:
+                    stat_updates[mk] = new_mx
+
+    return stat_updates
+
+
 def _end_of_season(p, year, progress_cb=None):
     # 커리어 기록은 37~40주차 진입 시 이미 저장됨 → 여기선 생략
 
@@ -22752,141 +23253,8 @@ def _end_of_season(p, year, progress_cb=None):
     new_age = p["age"] + 1
     stat_updates: dict = {"age": new_age, "total_seasons": p.get("total_seasons",0)+1}
 
-    # 29세부터 노화. 28세 이하는 낙폭 0.
-    if new_age >= 29:
-        from constants import (AGING_DECLINE, AGING_DECLINE_WC_TOP, AGING_WC_TOP_OVR,
-                               AGING_GROUP_WEIGHT, AGING_LIMITED_LATE_MENTAL,
-                               AGING_POS_MULT, AGING_STAT_FLOOR, get_physical_age_cap,
-                               get_physical_age_cap_god,
-                               PHYSICAL_STATS, TECHNICAL_STATS, MENTAL_STATS)
-        tier = p.get("talent_tier", "pro")
-        # 구버전 호환: 예전 키를 새 키로 변환
-        _tier_compat = {"normal": "pro", "limited": "semipro",
-                        "gifted": "worldclass", "mid": "elite"}
-        tier = _tier_compat.get(tier, tier)
-        pos  = p.get("position", "CM")
-
-        # [티어별 나이구간 연간 OVR 낙폭] 선택.
-        #   worldclass 중 전성기 천장(talent_cap) 98+ 는 더 완만한 wc_top 곡선.
-        #   [2026-08 버그수정] 예전엔 god/superstar/amateur/untalented가
-        #   AGING_DECLINE에 키가 없어 매번 "pro"로 조용히 폴백됐다 — 이제
-        #   9단계 전부 키가 있어 이 fallback(AGING_DECLINE["pro"])은
-        #   사실상 발동 안 하지만, 혹시 모를 talent_tier 오타/구버전 세이브
-        #   대비 안전장치로 남겨둔다.
-        if tier == "worldclass" and p.get("talent_cap", p.get("ovr", 0)) >= AGING_WC_TOP_OVR:
-            decline_tbl = AGING_DECLINE_WC_TOP
-        else:
-            decline_tbl = AGING_DECLINE.get(tier, AGING_DECLINE["pro"])
-
-        # 이번 나이의 '연간 OVR 낙폭(D)' 조회.
-        annual_drop = 0.0
-        for a0, a1, d in decline_tbl:
-            if a0 <= new_age <= a1:
-                annual_drop = d
-                break
-        # [2026-08 신설, 신민용 리포트: "46세부터 노화가 완전히 멈춘다"]
-        # 위 테이블을 아무리 늘려놔도 "언젠가 그 나이도 넘는" 케이스가
-        # 또 나올 수 있다(은퇴 강제가 없는 내 선수는 이론상 60세, 70세도
-        # 가능) — 테이블에 정의된 마지막 구간을 넘는 나이는 그 구간 값을
-        # 계속 적용해서, 어떤 나이에서도 annual_drop이 우연히 0이 되는
-        # 경로 자체를 구조적으로 봉쇄한다(테이블을 몇 살까지 정의했든
-        # 자동으로 커버됨 — 나중에 또 상한을 깜빡 잊어도 안전).
-        if annual_drop <= 0 and decline_tbl and new_age > decline_tbl[-1][1]:
-            annual_drop = decline_tbl[-1][2]
-
-        # [2026-09 신설, 신민용 확정] 신체특징 "동안/노화저항" —
-        # aging_decline_mult만큼 연간 낙폭 자체를 완화한다(talent_cap/스탯
-        # 낙폭 둘 다 이 annual_drop을 그대로 쓰므로 한 곳만 고치면 충분).
-        _trait_fx_aging = PHYSICAL_TRAIT_EFFECTS.get(p.get("physical_trait", ""), {})
-        if annual_drop > 0 and "aging_decline_mult" in _trait_fx_aging:
-            annual_drop = round(annual_drop * _trait_fx_aging["aging_decline_mult"], 2)
-
-        if annual_drop > 0:
-            # [2026-09 신설, 신민용 지적: "노화는 숨겨진 한계 스탯(재능
-            # 상한)까지 내려야 하는데 지금은 안 그런다 — 재능이 프로인
-            # 애가 고강도를 풀로 해도 100을 못 찍는 것처럼, 신급이 나이
-            # 먹고 고강도를 풀로 조져도 그 나이의 한계 안에서만 올라와야
-            # 하는데, 지금은 노화로 깎인 스탯이 고강도 훈련으로 그대로
-            # 다시 올라온다"] 위(스탯별 _max)는 이미 annual_drop만큼
-            # 깎이는데, 정작 고강도/집중훈련의 "돌파 천장"(_apply_training
-            # 의 break_cap = talent_cap+12 등, line ~2806/2837)은 캐릭터
-            # 생성 시점에 딱 한 번 정해진 원본 p["talent_cap"]을 매번
-            # 그대로 읽어써서 나이와 무관하게 고정돼 있었다 — 그래서
-            # _max가 아무리 깎여도 고강도 훈련이 그 원본 talent_cap
-            # 근처까지 다시 뚫어버릴 수 있었다(노화가 사실상 무의미해짐).
-            # talent_cap 자체도 매 시즌 같은 annual_drop(연간 OVR 낙폭)만큼
-            # 깎아서, "이 나이대에 도달 가능한 진짜 한계"가 시간이 갈수록
-            # 실제로 낮아지게 한다 — 스탯별 share/pos_mult로 다시 쪼개지
-            # 않는다(talent_cap은 스탯 하나가 아니라 선수 전체의 OVR급
-            # 상한이라, 그 낙폭을 그대로 적용하는 게 스탯별 _max 낙폭들의
-            # 평균과 정확히 맞아떨어진다).
-            _old_talent_cap = p.get("talent_cap", 88)
-            _new_talent_cap = max(AGING_STAT_FLOOR, round(_old_talent_cap - annual_drop))
-            if _new_talent_cap < _old_talent_cap:
-                stat_updates["talent_cap"] = _new_talent_cap
-
-            pos_mult = AGING_POS_MULT.get(pos, 1.0)
-
-            # 계열 비중 정규화: 전체 스탯에 평균 1.0이 되도록.
-            def _group_of(s):
-                if s in PHYSICAL_STATS:  return "physical"
-                if s in TECHNICAL_STATS: return "technical"
-                return "mental"
-
-            # ordinary/semipro 노년(41세+)은 멘탈도 일부 깎는다.
-            gw = dict(AGING_GROUP_WEIGHT)
-            if tier in ("ordinary", "semipro") and new_age >= AGING_LIMITED_LATE_MENTAL["age"]:
-                gw["mental"] = AGING_LIMITED_LATE_MENTAL["weight"]
-
-            avg_w = sum(gw[_group_of(s)] for s in ALL_STATS) / len(ALL_STATS)
-            if avg_w <= 0:
-                avg_w = 1.0
-
-            for stat in ALL_STATS:
-                share = gw[_group_of(stat)] / avg_w      # 멘탈=0 → 안 깎임
-                if share <= 0:
-                    continue
-                # 이번 시즌 이 스탯의 감소량 = D × 계열비중 × 포지션배수 × 랜덤(0.85~1.15)
-                drop = annual_drop * share * pos_mult * random.uniform(0.85, 1.15)
-                if drop <= 0:
-                    continue
-
-                # (a) 현재 스탯 직접 감소 — 훈련으로 다 메우지 못하게(핵심).
-                cur = p.get(stat, 40)
-                new_cur = max(AGING_STAT_FLOOR, round(cur - drop))
-
-                # [2026-08 신설] 신체 스탯(stamina/speed/jump/strength)만
-                # 나이별 절대 상한을 추가로 적용 — god/worldclass 등급이
-                # GK처럼 포지션 배수가 낮은 경우, 자연 하락만으로는 40대에도
-                # 신체 스탯이 80 가까이 남는 비현실적 케이스가 있었다(상세
-                # 사유는 constants.AGING_PHYSICAL_AGE_CAP 주석 참고).
-                # 기술/멘탈 스탯은 대상이 아니라 그대로 둔다.
-                # [2026-08 v3.5 수정, 신민용 확정: "신급은 40대에도 OVR90
-                # 이상"] god 등급만 훨씬 완만한 전용 상한(get_physical_
-                # age_cap_god)을 쓴다 — 일반 상한을 그대로 쓰면 아무리
-                # AGING_DECLINE["god"]을 완화해도 신체 계열이 여기 막혀
-                # 목표 OVR이 안 나온다(실측 확인, constants.py 주석 참고).
-                if stat in PHYSICAL_STATS:
-                    _phys_cap = (get_physical_age_cap_god(new_age) if tier == "god"
-                                 else get_physical_age_cap(new_age))
-                    if _phys_cap is not None and new_cur > _phys_cap:
-                        new_cur = max(AGING_STAT_FLOOR, _phys_cap)
-
-                if new_cur < cur:
-                    stat_updates[stat] = new_cur
-
-                # (b) 천장(_max)도 같은 양만큼 끌어내림(현재값이 다시 차오르는 것 방지).
-                #     단 천장은 현재값 밑으론 안 내려가게(논리 일관).
-                mk = f"{stat}_max"
-                old_mx = p.get(mk, 80)
-                new_mx = max(AGING_STAT_FLOOR, new_cur, round(old_mx - drop))
-                if stat in PHYSICAL_STATS:
-                    _phys_cap = (get_physical_age_cap_god(new_age) if tier == "god"
-                                 else get_physical_age_cap(new_age))
-                    if _phys_cap is not None and new_mx > _phys_cap:
-                        new_mx = max(AGING_STAT_FLOOR, new_cur, _phys_cap)
-                if new_mx < old_mx:
-                    stat_updates[mk] = new_mx
+    # 29세부터 노화. 28세 이하는 낙폭 0. [2026-12-01] 계산은 _my_aging_updates로 분리(내용 동일 + 반올림 수정 — 그 함수 주석).
+    stat_updates.update(_my_aging_updates(p, new_age))
 
     # 4. 시즌 통계 초기화
     # [2026-08 신설] award_*(시즌 중 이적해도 리셋 안 되는 시상용 누적치)는
@@ -23058,20 +23426,32 @@ def _end_of_season(p, year, progress_cb=None):
     _execute_pending_sale_transfer(p, year)
     p = get_player() or p   # 이적으로 소속이 바뀌었을 수 있으니 다시 최신화
 
+    # [2026-12-01 신설, 신민용 리포트: "계약 1년 남은 상태에서 시즌 뒤 50주차 비시즌에 오퍼가 와서 수락하면 —
+    # 그 사이 계약이 끝나 이적료가 있는데도 이적료 없이 입단할 수 있다"] 비시즌(국제 오프시즌 오퍼 구간)에 수락한
+    # 이적은 예전엔 다음 해 2주(MY_PRESEASON_MOVE_WEEK)에 실행됐다 — 그 전에 바로 아래 계약 만료 판정이 먼저 돌아
+    # 원 소속 계약이 끝나면(재계약 거절·방출) 무소속으로 옮겨 가 이적료가 사라졌다. 이제 판매추진 예약 이적과 같은
+    # 자리(연도 전환, 방출·계약 만료 판정 전)에서 실행해 다음 해 1주차부터 새 팀 소속이다. 막 옮긴 팀에서 지난
+    # 시즌(원 소속팀) 기록으로 방출·계약 만료·조기 재계약을 판정하지 않도록 이번 해엔 그 판정을 건너뛴다.
+    _ye_joined = _execute_offseason_pending_join(p, year)
+    p = get_player() or p
+
     # [2026-11-18 신설] 유스 계약 유지 나이(산하팀 소속 내 선수) — 방출 판정보다 먼저.
     if _my_youth_age_exit(p, year):
         p = get_player() or p
 
-    _check_forced_release(p, year,
-                           prior_season_matches=_prior_season_matches,
-                           prior_season_rating_sum=_prior_season_rating_sum,
-                           prior_season_rating_cnt=_prior_season_rating_cnt)
+    if not _ye_joined:
+        _check_forced_release(p, year,
+                               prior_season_matches=_prior_season_matches,
+                               prior_season_rating_sum=_prior_season_rating_sum,
+                               prior_season_rating_cnt=_prior_season_rating_cnt)
 
     # 7. (구) 연말 국제대회 일괄 시뮬 → 시즌 중 17~24주 실경기 방식으로 대체됨 (intl_engine)
 
     # 8. 계약 만료 체크
     p2 = get_player()
-    if p2 and p2.get("current_team_id"):
+    # [2026-12-01] 연도 전환에서 방금 새 팀으로 옮겼으면(_ye_joined) 새 계약이라 만료·조기 재계약 판정 대상이 아니고,
+    # 근속도 join_team이 1시즌차로 막 정했다.
+    if p2 and p2.get("current_team_id") and not _ye_joined:
         end_yr  = p2.get("contract_end_year", 0)
         if end_yr and year >= end_yr:
             # 팀의 재계약 의사 결정
@@ -28613,6 +28993,10 @@ def contract_extra_months(reserved: bool, week: int = None) -> int:
     else:
         if week <= SEASON_PHASES["preseason1"][1]:
             return 0
+        # [2026-12-01] 52주(연도 전환) 체결 — 비시즌 수락 이적·판매추진 예약 이적이 연도 전환에서 실행될 때. 계약은
+        # 다음 시즌부터 N년(올해+N 만료)이라 더 붙는 개월이 없다(예전엔 "3년 1개월"로 떴다).
+        if week >= 52:
+            return 0
         exec_week = week
     return max(1, int(round((52 - exec_week + 1) * 12 / 52)))
 
@@ -30234,6 +30618,9 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
         # 떠난 경로: 계약이 아직 남았는데 옮기면 '이적', 만료됐으면 '계약만료'
         prev_end = p.get("contract_end_year", 0)
         exit_t = "계약만료" if (prev_end and prev_end <= cur_year) else "이적"
+        # [2026-12-01] 계약 마지막 해 시즌 뒤에 수락한 유료 이적(연도 전환 때 실행)은 이적료를 받고 떠나는 것 — '이적'.
+        if exit_t == "계약만료" and (_agreed_transfer_fee(transfer_type, offer) or 0) > 0:
+            exit_t = "이적"
         # [2026-08 신설, 3단계: 판매추진 예약이적] 판매추진으로 확정된
         # 이적은 별도 exit_type("판매추진")으로 구분한다.
         # [2026-11-29] 할인 적용된 판매금액은 예전엔 여기서 떠나는 팀 행을 닫을 때 넘겼지만, 그 갱신에는

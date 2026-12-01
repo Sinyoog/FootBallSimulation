@@ -44,6 +44,20 @@ QComboBox QAbstractItemView {
 }
 """
 
+class _NoWheelComboBox(QComboBox):
+    """[2026-12-01 신설, 신민용 리포트: "오퍼창에서 휠로 아래로 내릴 때 확대되거나 축소될 때가 있다"] 카드마다 있는
+    "희망 기간" 콤보는 Qt 기본대로 마우스 휠을 먹어서, 휠로 카드 목록을 내리다 커서가 콤보 위를 지나가면 희망 기간이
+    바뀌고(_on_years_target_changed) 카드 전체를 다시 그린 뒤 창 크기 맞춤(_fit_width)이 창을 키우고 가운데로 다시
+    옮겼다. 휠은 받지 않고 부모(스크롤 영역)로 넘겨 목록만 내려가게 한다 — 값은 클릭해서 고른다."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class OfferWindow(QDialog):
     def __init__(self, offers: list, lang="ko", parent=None, title="📋 이적 오퍼",
                  force_select=False, grid=False, apply_slots=0,
@@ -604,7 +618,7 @@ class OfferWindow(QDialog):
         """계약 N년의 만료 연도 — game_engine.join_team 규칙과 같다(그 해 시즌이 끝날 때 만료).
           무소속(즉시 입단): 프리시즌(1~3주) 체결이면 올해가 1년차 → 올해+N-1, 그 뒤면 올해+N.
           소속팀 있음(예약 이적): 2주 이동이면 올해+N-1, 27주 이동이면 올해+N, 시즌 뒤(45주~)에
-          수락하면 다음 해 2주 이동 → 다음 해+N-1 = 올해+N."""
+          수락하면 연도 전환 때 이동(다음 해 1주차부터 새 팀, 2026-12-01) → 다음 해+N-1 = 올해+N."""
         week, year = self._game_week_year()
         if not year:
             return None
@@ -902,7 +916,7 @@ class OfferWindow(QDialog):
 
         # 희망 기간(콤보) — [2026-10] 병역 미필 + 해외 구단 → 30세 시즌까지만.
         h4 = QHBoxLayout(); h4.setSpacing(6)
-        target_combo = QComboBox()
+        target_combo = _NoWheelComboBox()   # [2026-12-01] 휠로 값이 바뀌지 않게(위 클래스 주석)
         target_combo.setObjectName("yearsCombo")
         _ymax = CONTRACT_YEARS_MAX
         try:

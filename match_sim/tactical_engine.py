@@ -1971,6 +1971,14 @@ def simulate_tactical_match(home_lineup, away_lineup, home_boost=0.0, away_boost
             _run_phase(REG_MINUTES + ET_HALF_MINUTES + 1,
                        REG_MINUTES + ET_HALF_MINUTES * 2, is_extra=True)
 
+    # [2026-12-01] 승부차기 명단(shootout.py) — 종료 시점 그라운드 선수(교체돼 나간·퇴장 선수 제외)와 자리.
+    # 결과에 키만 더할 뿐 경기 진행·난수와 무관하다.
+    _pso_keys = ("setpiece", "shooting", "confidence", "concentration", "positioning", "jump")
+    _on_pitch = {_sk: [dict({k: _a["player"].get(k) for k in _pso_keys}, id=_a["player"].get("id"),
+                            name=_a["player"].get("name") or "", slot=_a.get("slot") or "")
+                       for _a in _sv["appear"].values()
+                       if _a.get("off") is None and not _a.get("sent_off") and _a.get("player")]
+                 for _sk, _sv in _sides.items()}
     # 아직 경기장에 남아 있는 선수들의 출전 종료 시각을 확정.
     for _sv in _sides.values():
         for _ap in _sv["appear"].values():
@@ -2044,6 +2052,7 @@ def simulate_tactical_match(home_lineup, away_lineup, home_boost=0.0, away_boost
         "home_score_90": home_score_90, "away_score_90": away_score_90,
         "went_extra_time": went_extra_time,
         "home_subs": _sides["home"]["subs"], "away_subs": _sides["away"]["subs"],
+        "home_on_pitch": _on_pitch.get("home"), "away_on_pitch": _on_pitch.get("away"),
         "total_minutes": total_minutes,
         "home_stats": home_stats, "away_stats": away_stats,
         "home_stats_detail": home_detail, "away_stats_detail": away_detail,
@@ -2402,6 +2411,11 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
     return sim
 
 
+# [2026-12-01 신민용 확정] 국가대표 내 경기에서 한 선수가 팀 골을 독식하지 않게(chain_engine.SCORER_CONC_* — 2골 이상 앞설 때만).
+# False면 예전과 완전히 같다.
+INTL_SCORER_CONC = True
+
+
 def simulate_my_intl_match(home_lineup, away_lineup, home_formation, away_formation,
                            home_bench=None, away_bench=None, extra_time=False, me=None,
                            home_prem_scale=1.0, away_prem_scale=1.0, seed=None):
@@ -2441,7 +2455,8 @@ def simulate_my_intl_match(home_lineup, away_lineup, home_formation, away_format
                                home_formation=home_formation, away_formation=away_formation,
                                home_bench=home_bench, away_bench=away_bench,
                                extra_time=extra_time, player_mods=pmods,
-                               home_prem_scale=home_prem_scale, away_prem_scale=away_prem_scale)
+                               home_prem_scale=home_prem_scale, away_prem_scale=away_prem_scale,
+                               scorer_conc=INTL_SCORER_CONC)   # [2026-12-01] 국대 개인 득점 독점 완화
     sim["me"] = _me_summary(sim, me, my_side)
     return sim
 

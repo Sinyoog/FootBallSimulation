@@ -5540,6 +5540,10 @@ def _record_rows_from_picks(conn, picks):
         part = ai_ids[k:k + 500]
         ph = ",".join("?" * len(part))
         active.update(r[0] for r in conn.execute(f"SELECT id FROM ai_players WHERE id IN ({ph})", part))
+    # [2026-12-01 신민용 요청: "단일 시즌 최다 등 그 당시 최다를 표시할 때는 주포가 아니라 그 당시 포지션으로"]
+    # 연도가 붙은 줄(단일 시즌 표 — 덧붙일 칸에 "year")은 그 해 포지션으로 바꾼다. A매치 단일 대회 줄("_tid")은
+    # 그 대회에서 맡은 자리. 그 해 기록이 없으면(아카이브 이전 시즌 등) 예전처럼 주포.
+    pos_at = _record_positions_at(conn, picks)
     out = {}
     for key, lst in picks.items():
         rows = []
@@ -5555,8 +5559,87 @@ def _record_rows_from_picks(conn, picks):
                    "team_name": d.get("team_name") or "", "retired": retired}
             if extra:
                 row.update(extra)
+                _pk = _record_pos_key(pid, extra)
+                if _pk is not None and pos_at.get(_pk):
+                    row["position"] = pos_at[_pk]
+                    row["position_at"] = True
+            row.pop("_tid", None)
             rows.append(row)
         out[key] = rows
+    return out
+
+
+def _record_pos_key(pid, extra):
+    """기록 줄의 "그 당시 포지션" 조회 키 — A매치 단일 대회 줄이면 ("t", 선수, 대회), 연도 줄이면 ("y", 선수, 연도),
+    그 외(통산 표)는 None."""
+    if not extra:
+        return None
+    if extra.get("_tid") is not None:
+        return ("t", pid, extra["_tid"])
+    if extra.get("year") is not None:
+        return ("y", pid, extra["year"])
+    return None
+
+
+def _record_positions_at(conn, picks):
+    """[2026-12-01] 단일 시즌·단일 대회 기록 줄의 그 당시 포지션 {조회 키: 포지션}.
+      · 연도 줄: AI = hist.ai_player_position_history(그 해 시즌 전환 때 찍은 실제 슬롯), 내 선수 =
+        my_player_position_history.
+      · A매치 단일 대회 줄: AI = intl_squad.slot(주전 자리) → 없으면 소집 당시 포지션, 내 선수 = 그 대회에서
+        마지막으로 실제로 뛴 자리(intl_matches.my_position).
+    못 찾은 줄은 키가 없다(호출부가 주포를 그대로 쓴다)."""
+    keys = set()
+    for lst in picks.values():
+        for _r, pid, _v, extra in lst:
+            k = _record_pos_key(pid, extra)
+            if k is not None:
+                keys.add(k)
+    if not keys:
+        return {}
+    out = {}
+    ai_years = sorted({(p, y) for t, p, y in keys if t == "y" and p != MY_PLAYER_ID})
+    for k in range(0, len(ai_years), 400):
+        part = ai_years[k:k + 400]
+        cond = " OR ".join("(player_id=? AND year=?)" for _ in part)
+        params = [v for pair in part for v in pair]
+        try:
+            for pid, y, pos in conn.execute(
+                    f"SELECT player_id, year, position FROM hist.ai_player_position_history WHERE {cond}", params):
+                if pos:
+                    out[("y", pid, y)] = pos
+        except Exception:
+            break
+    my_years = sorted({y for t, p, y in keys if t == "y" and p == MY_PLAYER_ID})
+    if my_years:
+        try:
+            ph = ",".join("?" * len(my_years))
+            for y, pos in conn.execute(
+                    f"SELECT year, position FROM my_player_position_history WHERE year IN ({ph})", my_years):
+                if pos:
+                    out[("y", MY_PLAYER_ID, y)] = pos
+        except Exception:
+            pass
+    ai_t = sorted({(p, t_) for t, p, t_ in keys if t == "t" and p != MY_PLAYER_ID})
+    for k in range(0, len(ai_t), 400):
+        part = ai_t[k:k + 400]
+        cond = " OR ".join("(player_id=? AND tournament_id=?)" for _ in part)
+        params = [v for pair in part for v in pair]
+        try:
+            for pid, tid, slot, pos in conn.execute(
+                    f"SELECT player_id, tournament_id, slot, position FROM intl_squad WHERE {cond}", params):
+                if slot or pos:
+                    out[("t", pid, tid)] = slot or pos
+        except Exception:
+            break
+    my_t = sorted({t_ for t, p, t_ in keys if t == "t" and p == MY_PLAYER_ID})
+    for tid in my_t:
+        try:
+            r = conn.execute("SELECT my_position FROM intl_matches WHERE tournament_id=? AND is_my=1 AND my_played=1 "
+                             "AND COALESCE(my_position,'')!='' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+            if r and r[0]:
+                out[("t", MY_PLAYER_ID, tid)] = r[0]
+        except Exception:
+            pass
     return out
 
 
@@ -6120,8 +6203,17 @@ def get_world_alltime_records(top_n=RECORD_TOP_N):
                     for k, t in {"caps": caps, "goals": goals, "assists": assists, "all_goals": tg,
                                  "all_assists": ta, "club_goals": cg, "club_assists": ca}.items()}
         out = _record_rows_from_picks(conn, _world_rec_cached(conn, "alltime", top_n, build))
+        # [2026-12-01 신설] 역대 승부차기 성공·선방(shootout_totals — 모든 대회, 일반 골·선방과 별개). 통산은 경기마다
+        # 바로 쌓이므로 시즌 캐시 밖에서 매번 읽는다(선수 한 줄씩이라 가볍다).
+        try:
+            import shootout as _so
+            _pt = _so.world_totals(conn)
+            out.update(_record_rank_lists(conn, {"pso_goals": _pt["goals"], "pso_saves": _pt["saves"]}, top_n))
+        except Exception:
+            out.setdefault("pso_goals", []); out.setdefault("pso_saves", [])
         # [2026-11-27 신민용 요청] 전체·클럽 표도 선수 줄 아래 커리어 기간(첫 시즌~마지막 시즌, 현역은 "~현재") | 연수
-        _attach_career_periods(conn, {k: out[k] for k in ("all_goals", "all_assists", "club_goals", "club_assists")})
+        _attach_career_periods(conn, {k: out[k] for k in ("all_goals", "all_assists", "club_goals", "club_assists",
+                                                          "pso_goals", "pso_saves")})
         # [2026-11-23] A매치 세 표만 선수 줄 아래 국가대표 활동 기간(모든 나라 대표 소집 합산)
         _attach_intl_periods(conn, {k: out[k] for k in ("caps", "goals", "assists")}, None)
         return out
@@ -6433,7 +6525,8 @@ def _world_season_ex_picks(conn, top_n):
     tv, meta = _amatch_tournament_values(conn)
     for key, ci in (("season_amatch_goals", 0), ("season_amatch_assists", 1)):
         ent = [(p, meta[t][0], v[ci], t) for (p, t), v in tv.items() if t in meta]
-        picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1], "year_label": _amatch_record_label(*meta[e[3]])})
+        picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1], "year_label": _amatch_record_label(*meta[e[3]]),
+                                                         "_tid": e[3]})   # [2026-12-01] 그 대회 자리
     pending = not _RL.season_ready(conn)
     if pending:
         picks["season_all_goals"] = picks["season_all_assists"] = []
@@ -6660,7 +6753,8 @@ def get_intl_cup_records(kind="world", top_n=RECORD_TOP_N):
             picks[key] = [(r_, pid, v, _x(pid)) for r_, pid, v in _record_rank_pick(tot, top_n)]
         for key, ci in (("season_goals", 3), ("season_assists", 4)):
             ent = [(e[0], e[1], e[ci], e[2], e[5]) for e in single if e[ci] > 0]
-            picks[key] = _season_cut(ent, top_n, lambda e: dict({"year": e[1]}, **({"nationality": e[4]} if e[4] else {})))
+            picks[key] = _season_cut(ent, top_n, lambda e: dict({"year": e[1], "_tid": e[3]},   # [2026-12-01] 그 대회 자리
+                                                                **({"nationality": e[4]} if e[4] else {})))
         return _record_rows_from_picks(conn, picks)
     finally:
         conn.close()
@@ -8661,6 +8755,23 @@ def get_player_intl_records(player_id, limit=100000):
     # 출전 - | 결과: 국가대표 은퇴" 한 줄(ai_nt_career — 클럽 은퇴 뒤에도 남는다). 포지션은 마지막으로 출전한
     # 대회에서 맡은 자리. 내 선수는 대상이 아니다(은퇴 경로가 따로 있음).
     nt_ret_row = None
+    # [2026-12-01 신설, 신민용 요청: "선수 검색에서 플레이어 선수의 국가대표 출전 기록에도 AI처럼 연도 | 국가대표 | 내 국적 |
+    # 내 포지션 | 결과: 국가대표 은퇴"] 내 선수는 은퇴를 버튼으로 하고 취소도 할 수 있어 이력(nat_retirement_log)마다
+    # 한 줄 — 결과는 "국가대표 은퇴" / "국가대표 은퇴 취소". AI 줄과 같은 키(nt_retired — 출전 칸 "-").
+    my_nt_rows = []
+    if player_id == MY_PLAYER_ID:
+        try:
+            from game_engine import my_nat_retirement_rows
+            for _k, _ev in enumerate(my_nat_retirement_rows()):
+                my_nt_rows.append({"id": 10 ** 12 + _k, "year": _ev["year"], "kind": "nt_retire",
+                                   "name": "국가대표", "country": _ev["country"], "result": _ev["result"],
+                                   "record": "", "appearances": None, "position": _ev["position"] or None,
+                                   "total_games": 0, "nt_retired": True, "nt_retired_age": _ev["age"],
+                                   "nt_unretire": _ev["action"] == "은퇴 취소",
+                                   "rating": 0, "goals": 0, "assists": 0, "clean_sheets": 0,
+                                   "saves": 0, "goals_conceded": 0})
+        except Exception:
+            my_nt_rows = []
     if player_id != MY_PLAYER_ID:
         try:
             _nr = c.execute("SELECT country, last_position, retired_year, retired_age FROM ai_nt_career "
@@ -8676,7 +8787,9 @@ def get_player_intl_records(player_id, limit=100000):
             nt_ret_row = None
     conn.close()
     if not squad_rows and not cut_rows:
-        return [nt_ret_row] if nt_ret_row else []
+        _only = ([nt_ret_row] if nt_ret_row else []) + my_nt_rows
+        _only.sort(key=lambda x: (x["year"], x["id"]), reverse=True)
+        return _only
 
     # [2026-09 신설, 신민용 리포트: "국가 검색 대회 포메이션에선 LW에 있는데
     # 선수 검색에선 CM으로 뜬다"] s.slot(그 대회에서 실제로 맡은 자리)이
@@ -8775,6 +8888,7 @@ def get_player_intl_records(player_id, limit=100000):
                     "saves": 0, "goals_conceded": 0})
     if nt_ret_row:
         out.append(nt_ret_row)   # id 10**12 — 내림차순 정렬에서 그 해 맨 위(그 해 대회가 끝난 뒤 결정)
+    out.extend(my_nt_rows)       # [2026-12-01] 내 선수 은퇴·은퇴 취소 — 같은 해 대회 줄보다 위
     out.sort(key=lambda x: (x["year"], x["id"]), reverse=True)
     return out
 

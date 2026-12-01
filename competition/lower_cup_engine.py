@@ -753,11 +753,13 @@ def _sim_ai_lower_cup_match(c, m, forced=None):
         hs = as_ = random.choice([0, 1, 1, 2])
     pso_winner, pso_score = 0, ""
     if hs == as_:
-        winner_home, score = _resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+        winner_home, score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                        sim=(_g2 or {}).get("sim"), comp="lower_cup")
         pso_winner = m["home_team_id"] if winner_home else m["away_team_id"]
         pso_score = score
         if _g2 is not None:
-            _cm.note_pso(_g2, winner_home, score)
+            _cm.note_pso(_g2, winner_home, score, _pso_res)
     c.execute("""UPDATE lower_cup_matches SET home_score=?, away_score=?,
                  pso_winner=?, pso_score=? WHERE id=?""",
               (hs, as_, pso_winner, pso_score, m["id"]))
@@ -1189,8 +1191,11 @@ def simulate_my_lower_cup_match(week, p, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, allow_extreme=True, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     if outcome == "draw":
-        win_home, pso_score = _resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp="lower_cup")
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -1313,6 +1318,9 @@ def simulate_my_lower_cup_match(week, p, day=None):
     home_disp = he["team_name"]
     away_disp = ae["team_name"]
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
         hs, as_, my_result, goals, assists, saves, rating,

@@ -3651,6 +3651,9 @@ def init_db(load=True):
         tournament_id INTEGER, country TEXT, flag TEXT, grade TEXT,
         ovr REAL, grp TEXT, pot INTEGER, alive INTEGER DEFAULT 1,
         is_my INTEGER DEFAULT 0, continent TEXT DEFAULT '')""")
+    # [2026-12-01] 승부차기 선수별 통산(shootout.py — 커리어·세계 기록실)
+    import shootout as _so_schema
+    _so_schema.create_schema(c)
     c.execute(f"""CREATE TABLE IF NOT EXISTS intl_matches(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tournament_id INTEGER, stage TEXT, grp TEXT DEFAULT '',
@@ -8536,6 +8539,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "ai_nt_career",
               "cl_tournaments","cl_entries","cl_matches","cl_history",
               "goal_events",
+              "shootout_totals",   # [2026-12-01] 승부차기 선수별 통산(player_id가 새 게임에서 재사용된다)
               # [2026-08 버그수정, 신민용 리포트: "새 게임 시작하면 챔스는 새로
               # 시작하는데 세계 축구 기록실의 역대 유로파/컨퍼런스는 안 지워진다"]
               # el_*(유로파급)/ecl_*(컨퍼런스급)는 cl_*와 완전히 동일한 구조로

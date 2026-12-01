@@ -1041,8 +1041,14 @@ def _single_match(conn, year, stage, home, away):
     h, a = _team_strength(conn, home), _team_strength(conn, away)
     res = match_outcome(h, a, neutral=True)
     pso = ""
+    _pso_res = None
     if res == "draw":
-        res = resolve_pso(h, a, neutral=True)
+        # [2026-12-01] 승부차기 공통 시스템(킥별). 예전엔 resolve_pso가 돌려주는 (승자가 홈인가, 점수) 묶음을
+        # 그대로 res에 넣어 아래 res == "home"이 늘 거짓 — 군 리그 PO 승부차기는 언제나 원정 팀이 이겼다(버그).
+        import shootout as _so
+        _wh, _pso_s, _pso_res = _so.resolve_club(home, away, h, a, comp="military", neutral=True, conn=conn,
+                                                 year=year)
+        res = "home" if _wh else "away"
         pso = res
     winner = home if res == "home" else away
     # 스코어(기록실 PO 패널 표시용) — 결과(승/무/패)는 위 공식이 정하고, 숫자만 만든다.
@@ -1051,6 +1057,8 @@ def _single_match(conn, year, stage, home, away):
         g = rng.choice((0, 0, 1, 1, 1, 2))
         hs = as_ = g
         w_p, l_p = rng.choice(((4, 3), (5, 4), (3, 2), (5, 3), (4, 2)))
+        if _pso_res:   # 실제 승부차기 점수(이 표는 홈-원정 순서로 적는다)
+            w_p, l_p = max(_pso_res["home_goals"], _pso_res["away_goals"]), min(_pso_res["home_goals"], _pso_res["away_goals"])
         pso_score = f"{w_p}-{l_p}" if winner == home else f"{l_p}-{w_p}"
     else:
         wg = rng.choice((1, 1, 2, 2, 2, 3, 3, 4))

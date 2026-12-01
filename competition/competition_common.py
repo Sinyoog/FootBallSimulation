@@ -1530,10 +1530,13 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                             cont_ai_strength(m["away_team_id"], _pw_f, conn))
             else:
                 _ph, _pa = he["ovr"], ae["ovr"]
-            win_home, pso_score = resolve_pso(_ph, _pa, neutral=(m["stage"] in cfg.neutral_stages))
+            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            win_home, pso_score, _pso_res = _so.resolve_club(
+                m["home_team_id"], m["away_team_id"], _ph, _pa, sim=(_g2 or {}).get("sim"),
+                comp=cfg.match_table, neutral=(m["stage"] in cfg.neutral_stages), conn=conn)
             pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
             if _g2 is not None:
-                _cm.note_pso(_g2, win_home, pso_score)
+                _cm.note_pso(_g2, win_home, pso_score, _pso_res)
     else:
         _neutral = m["stage"] in cfg.neutral_stages
         _pw = CONT_AI_PRESTIGE_WEIGHT.get(cfg.match_table) if CONT_AI_LEAGUE_FORMULA else None
@@ -1546,14 +1549,18 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
             h_str, a_str = he["ovr"], ae["ovr"]
             outcome = match_outcome(h_str, a_str, neutral=_neutral, h_mgr=_hm, a_mgr=_am)
         if outcome == "draw" and is_ko and _leg == 0:
-            win_home, pso_score = resolve_pso(h_str, a_str, neutral=_neutral)
+            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
+            win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
+                                                             comp=cfg.match_table, neutral=_neutral, conn=conn)
             pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
         _gm = cont_comp_goal_mult(t, cfg.match_table)   # [2026-10-30] 대항전 득점환경(정의부 주석)
         hs, as_ = (_gen_score(outcome, h_str - a_str, goal_mult=_gm, top=(h_str, a_str)) if _gm != 1.0
                    else _gen_score(outcome, h_str - a_str, top=(h_str, a_str)))
         if _leg == 2 and needs_decider(2, hs, as_, _agg):
             # [2026-11-13] 2차전 합산 동점 → 승부차기(AI 확률표 경로는 예전 단판처럼 연장 구간 없이 바로)
-            win_home, pso_score = resolve_pso(h_str, a_str, neutral=_neutral)
+            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
+                                                             comp=cfg.match_table, neutral=_neutral, conn=conn)
             pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     # [2026-10 버그수정] 경기마다 날짜가 미리 정해진 대회(슈퍼컵 sc_matches.day)는 그 날을 그대로 둔다 —
@@ -2388,9 +2395,12 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     is_ko = (m["stage"] != "league")
     if is_ko and needs_decider(_leg, hs, as_, _agg):   # [2026-11-13] 2차전은 합산 동점일 때
-        win_home, pso_score = resolve_pso(h_ovr, a_ovr, neutral=_neutral_stage)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp=cfg.match_table, neutral=_neutral_stage)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -2527,6 +2537,9 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
     home_disp = f"{he['flag']}{he['team_name']}({he.get('country','?')})"
     away_disp = f"{ae['flag']}{ae['team_name']}({ae.get('country','?')})"
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
         hs, as_, my_result, goals, assists, saves, rating,

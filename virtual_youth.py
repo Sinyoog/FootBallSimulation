@@ -471,7 +471,9 @@ _KEEP_TABLES = (("intl_squad", "player_id"), ("ai_nt_career", "player_id"), ("ol
                 ("oly_military_benefit", "player_id"), ("goal_events", "player_id"),
                 ("hist.season_individual_awards", "player_id"), ("hist.ai_player_season_stats_by_comp", "player_id"),
                 ("real_match_stats", "player_id"), ("ai_transfer_log", "player_id"),
-                ("managers", "from_player_id"), ("injury_history", "player_id"))
+                ("managers", "from_player_id"), ("injury_history", "player_id"),
+                # [2026-12-01] 승부차기 통산(세계 기록실 역대 승부차기 표가 이 선수를 가리킨다)
+                ("shootout_totals", "player_id"))
 # 완전 삭제 때 같이 지우는 참조(기준 문서 2·3장)
 _DEL_TABLES = (("ai_player_custom_names", "player_id"), ("ai_player_sub_positions", "player_id"),
                # [2026-11-25 SUB_POS_V2] 새 부포 표·생성 판정 완료 표(V2를 켠 적 없는 세이브엔 표가 없어 무동작)

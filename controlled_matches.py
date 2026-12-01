@@ -127,8 +127,9 @@ def sim_target_match(hid, aid, *, home_adv, extra_time=False, comp_name="", kind
     return {"hs": hs, "as": as_, "detail_id": did, "sim": sim}
 
 
-def note_pso(res, winner_home, pso_score):
-    """연장 후 동점 → 호출부가 정한 승부차기 결과를 관전 기록에 덧붙인다."""
+def note_pso(res, winner_home, pso_score, pso_res=None):
+    """연장 후 동점 → 호출부가 정한 승부차기 결과를 관전 기록에 덧붙인다.
+    pso_res: [2026-12-01] shootout.resolve_* 의 킥 기록(있으면 경기 상세에 킥별 결과도)."""
     if not res or not res.get("detail_id"):
         return
     try:
@@ -140,6 +141,9 @@ def note_pso(res, winner_home, pso_score):
             pl = json.loads(row[0] or "{}")
             focus_home = (row[1] == row[2])
             pl["pso"] = {"won": bool(winner_home) == focus_home, "score": pso_score}
+            if pso_res:
+                import shootout as _so
+                pl["pso"].update(_so.detail(pso_res))
             conn.execute("UPDATE spectator_match_details SET detail_json=? WHERE id=?",
                          (json.dumps(pl, ensure_ascii=False), res["detail_id"]))
             conn.commit()

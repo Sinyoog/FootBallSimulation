@@ -1134,10 +1134,12 @@ def _sim_ai_match(t, m, conn=None, reason="injury", batch=None, forced=None):
         outcome = _match_outcome(he["ovr"], ae["ovr"], _hm, _am, neutral=_neutral)
     pso_winner, pso_score = 0, ""
     if outcome == "draw":
-        win_home, pso_score = _resolve_pso(he["ovr"], ae["ovr"])
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 엔진 경기는 종료 시점 선수, 아니면 고정 주전
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], he["ovr"], ae["ovr"],
+                                                         sim=(_g2 or {}).get("sim"), comp="cup", conn=conn)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
         if _g2 is not None:
-            _cm.note_pso(_g2, win_home, pso_score)
+            _cm.note_pso(_g2, win_home, pso_score, _pso_res)
     # [2026-09 수정, 신민용 요청: "국내컵 하위리그 vs 명문팀 이변매치업도
     # 역사적 대량득점(예: FA컵 이변경기 대참사)이 가능해야 한다"]
     # allow_extreme=True로 game_engine._gen_score의 극초압도 구간(adv>=80)을
@@ -1337,8 +1339,11 @@ def simulate_my_cup_match(week, p, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, allow_extreme=True, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     if outcome == "draw":
-        win_home, pso_score = _resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp="cup")
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -1474,6 +1479,9 @@ def simulate_my_cup_match(week, p, day=None):
     home_disp = he["team_name"]
     away_disp = ae["team_name"]
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
         hs, as_, my_result, goals, assists, saves, rating,

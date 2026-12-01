@@ -15186,7 +15186,9 @@ class WorldBrowserWindow(QDialog):
         # [2026-11-27] 연도 칸은 행에 "year_label"이 있으면 그 글자(A매치 단일 대회 "2002 월드컵"),
         # team_label = 그 뒤 팀 칸(리그·클럽 대항전 단일 시즌 — 행의 "team_at", 그 시즌 그 기록을 낸 팀).
         # [2026-11-27] count_label = 값 바로 뒤 횟수 칸(월드컵 기록 "참여 횟수" — 행의 "count", "N회").
-        cols = (["순위", "이름", "주포"] + (["국적"] if show_nat else []) + ([value_label] if value_label else [])
+        # [2026-12-01 신민용 요청] 단일 시즌·단일 대회 표(year_label)는 주포가 아니라 그 당시 포지션 — 칸 이름도 "포지션".
+        _pos_hdr = "포지션" if year_label else "주포"
+        cols = (["순위", "이름", _pos_hdr] + (["국적"] if show_nat else []) + ([value_label] if value_label else [])
                 + ([count_label] if count_label else [])
                 + ([year_label] if year_label else []) + ([team_label] if team_label else []))
         # [2026-11-23 신설, 신민용 확정] 행에 "period"가 있으면(국가 A매치·세계 A매치·클럽 기록 표) 선수 줄 아래에
@@ -15415,7 +15417,11 @@ class WorldBrowserWindow(QDialog):
                    (("season_goals", "단일 시즌 최다 득점", "득점",
                      {"all": "season_all_goals", "amatch": "season_amatch_goals", "club": "season_goals"}),
                     ("season_assists", "단일 시즌 최다 도움", "도움",
-                     {"all": "season_all_assists", "amatch": "season_amatch_assists", "club": "season_assists"})))
+                     {"all": "season_all_assists", "amatch": "season_amatch_assists", "club": "season_assists"})),
+                   # [2026-12-01 신설] 역대 승부차기 — 모든 대회(클럽·국가대표), 일반 골·선방과 별개
+                   (("pso_goals", "역대 승부차기 성공", "성공", None),
+                    ("pso_saves", "역대 승부차기 선방", "선방", None)))
+    _PSO_RECORD_KEYS = ("pso_goals", "pso_saves")
     _SEASON_RECORD_KEYS = ("season_goals", "season_assists")
 
     def _build_ia_alltime_records_page(self):
@@ -15468,7 +15474,8 @@ class WorldBrowserWindow(QDialog):
         _empty = ("단일 시즌 기록을 처음 한 번 모으는 중입니다 — 잠시 뒤 다시 열어 주세요" if _pending
                   else "아직 기록이 없습니다")
         # [2026-11-27] 선수 아래 줄 — A매치 표는 대표팀 활동 기간, 역대 전체·클럽 표는 커리어 기간
-        _tip = ("국가대표 활동 기간(최초 소집~마지막 소집 — 최종 명단에 든 대회, 안 뛴 소집 포함, U-23 올림픽 제외)"
+        _tip = ("커리어 기간(첫 시즌~마지막 시즌, 현역이면 ~현재) | 연수 = 뛴 시즌 수" if key in self._PSO_RECORD_KEYS else
+                "국가대표 활동 기간(최초 소집~마지막 소집 — 최종 명단에 든 대회, 안 뛴 소집 포함, U-23 올림픽 제외)"
                 if (not keymap or mode == "amatch") else
                 "커리어 기간(첫 시즌~마지막 시즌, 현역이면 ~현재) | 연수 = 뛴 시즌 수")
         # [2026-11-29 신민용 요청] 단일 시즌 전체·클럽 표는 기록 년도 뒤에 그 당시 클럽(행의 "team_at") —
@@ -21160,3 +21167,47 @@ def _sub_at(d, i):
     if lst is None:
         lst = [(d.get("sub_position"), None)] if d.get("sub_position") else []
     return lst[i] if i < len(lst) else (None, None)
+
+def open_team_detail_window(owner, team_id, team_name=""):
+    """[2026-12-01 신설, 신민용 요청: "구단 매각 제안이나 임대 제안이 뜰 때 구단 상세 보기 — 오퍼 카드에서 누르면 세계
+    축구 기록실 그 구단 기록으로 가는 버튼처럼"] OfferWindow._open_team_info와 같은 동작을 다른 창(판매추진·구단 매각·
+    완전 이적·임대 제안)에서도 쓰게 한 함수 — 세계 기록실을 팀 검색 탭의 그 구단 상세로 별도 비모달 창으로 띄운다.
+    owner(제안 창)를 부모로 둬서 모달 제안 창이 떠 있어도 이 창을 조작할 수 있다(제안 창을 닫으면 같이 닫힌다).
+    같은 owner에서 같은 구단 창이 이미 열려 있으면 새로 만들지 않고 앞으로 가져온다."""
+    if not team_id:
+        return None
+    wins = owner.__dict__.setdefault("_team_detail_wins", [])
+    for w in list(wins):
+        try:
+            if getattr(w, "_info_team_id", None) == team_id:
+                w.raise_(); w.activateWindow()
+                return w
+        except RuntimeError:
+            wins.remove(w)
+    win = WorldBrowserWindow(owner)
+    win._info_team_id = team_id
+    win.tabs.setCurrentIndex(1)          # "🏟 팀 검색" 탭
+    win._show_team_detail(team_id, team_name or "")
+    wins.append(win)
+
+    def _cleanup(*_a, w=win):
+        if w in wins:
+            wins.remove(w)
+    win.finished.connect(_cleanup)
+    win.show()
+    win.raise_(); win.activateWindow()
+    return win
+
+
+def team_detail_button(owner, team_id, team_name="", text="🏟 구단 상세 보기"):
+    """[2026-12-01] 제안 카드에 넣는 "구단 상세 보기" 버튼(누르면 open_team_detail_window). 구단 id가 없으면 None."""
+    if not team_id:
+        return None
+    btn = QPushButton(text)
+    btn.setObjectName("infoBtn")
+    btn.setStyleSheet("QPushButton{background:transparent;color:#88aadd;border:1px solid #445566;"
+                      "border-radius:4px;padding:3px 10px;font-size:11px;}"
+                      "QPushButton:hover{background:#2a3a4a;}")
+    btn.setToolTip("세계 축구 기록실에서 이 구단의 연도별 성적·기록을 봅니다")
+    btn.clicked.connect(lambda _=False: open_team_detail_window(owner, team_id, team_name))
+    return btn

@@ -143,6 +143,47 @@ _PERSONAL_AWARD_KEYWORDS = (
 )
 
 
+def _retire_summary_box(it):
+    """[2026-12-01 신설] 은퇴 창 통계 상자 하나 — career_window._career_summary_box와 같은 모양(가운데 정렬, 배경 없음 —
+    바깥 statBox 안). 두 파일은 서로 import하지 않는 원칙이라 따로 둔다."""
+    sw = QFrame()
+    sl = QVBoxLayout(sw)
+    sl.setContentsMargins(4, 4, 4, 4)
+    sl.setSpacing(1)
+    _c = Qt.AlignmentFlag.AlignCenter
+    if it.get("key") == "cards":
+        row = QHBoxLayout()
+        row.setSpacing(10)
+        for lab, val in (("🟨경고", it.get("yellow", 0)), ("🟥레드카드", it.get("red", 0))):
+            col = QVBoxLayout()
+            col.setSpacing(1)
+            kl = QLabel(lab); kl.setAlignment(_c); kl.setStyleSheet("color:#888;font-size:11px;")
+            vl = QLabel(f"{val}회"); vl.setAlignment(_c)
+            vl.setStyleSheet("color:#00cc44;font-size:15px;font-weight:bold;")
+            col.addWidget(kl); col.addWidget(vl)
+            row.addLayout(col)
+        sl.addLayout(row)
+        sw.setToolTip("전 대회 합산 경고 / 퇴장 횟수")
+        return sw
+    kl = QLabel(it.get("key", "")); kl.setAlignment(_c); kl.setStyleSheet("color:#888;font-size:11px;")
+    _v = it.get("value", "")
+    if it.get("key") == "총 출전" and it.get("sub"):
+        vl = QLabel(f"{_v}<span style='font-size:11px;font-weight:normal;color:#9ad9a9'> {it['sub']}</span>")
+        vl.setTextFormat(Qt.TextFormat.RichText)
+    else:
+        vl = QLabel(_v)
+    vl.setAlignment(_c)
+    vl.setStyleSheet("color:#00cc44;font-size:15px;font-weight:bold;")
+    sl.addWidget(kl)
+    sl.addWidget(vl)
+    if it.get("sub") and it.get("key") != "총 출전":
+        sub = QLabel(it["sub"]); sub.setAlignment(_c); sub.setStyleSheet("color:#8a8a8a;font-size:10px;")
+        sl.addWidget(sub)
+    if it.get("tip"):
+        sw.setToolTip(it["tip"])
+    return sw
+
+
 def _is_personal_award(trophy):
     """trophy_log 한 행이 '개인 수상'인지 판별 (우승 집계에서 제외 용도)."""
     comp = (trophy.get("competition") or "")
@@ -334,29 +375,13 @@ class RetireWindow(QDialog):
         # 통계 박스
         box = QFrame(); box.setObjectName("statBox")
         bl  = QHBoxLayout(box); bl.setContentsMargins(12,10,12,10); bl.setSpacing(6)
-        pos = p.get("position","")
-        from constants import position_group
-        _grp = position_group(pos)
-        if _grp == "GK":
-            ts = p.get("total_saves", 0)
-            tga = p.get("total_goals_against", 0)
-            tot_shots = ts + tga
-            sr = f"{round(ts/tot_shots*100,1)}%" if tot_shots else "0%"
-            stat2 = ("선방", f"{ts}회  {sr}")
-            stat3 = ("실점", f"{tga}골")
-        elif _grp == "DEF":
-            # 수비수: 무실점 경기 수(커리어 합산)를 핵심 지표로
-            try:
-                _cs = sum(e.get("clean_sheets",0) for e in
-                          [dict(r) for r in get_conn().execute(
-                              "SELECT clean_sheets FROM career_entries").fetchall()])
-            except Exception:
-                _cs = 0
-            stat2 = ("무실점", f"{_cs}경기")
-            stat3 = ("공격P", f"{p.get('total_goals',0)}골 {p.get('total_assists',0)}A")
-        else:
-            stat2 = ("골", f"{p.get('total_goals',0)}")
-            stat3 = ("어시", f"{p.get('total_assists',0)}")
+        # [2026-12-01 재구성, 신민용 요청] 커리어 창과 같은 요약 — 총 출전(경기·선발) | 총 골(아래 A매치·클럽) |
+        # 총 어시 | 총 시즌 | 자산 | 누적 수입 | 경고·레드카드(한 상자 좌·우). 내용은 game_engine.my_career_summary_items.
+        # 은퇴 창에만 있던 최고 이적료·통산 부상·총 결장은 그 뒤에 그대로.
+        from game_engine import my_career_summary_items
+        _items = my_career_summary_items(p)
+        _cards = [it for it in _items if it.get("key") == "cards"]
+        _items = [it for it in _items if it.get("key") != "cards"]
         # [2026-07 신설] 최고 이적료 — career_entries.transfer_fee 중 최댓값.
         # 이적료가 아예 없었으면(전부 0, FA/유스승격만) 카드 자체를 생략한다.
         try:
@@ -366,27 +391,9 @@ class RetireWindow(QDialog):
                            default=0)
         except Exception:
             _max_fee = 0
-        stats = [
-            ("출전", f"{p.get('total_matches',0)}경기"),
-            stat2, stat3,
-            ("시즌", f"{p.get('total_seasons',0)}"),
-            ("총자산", fmt_money(p.get('total_assets',0))),
-            ("누적수입", fmt_money(p.get('total_earnings',0))),  # 이슈10
-        ]
+        stats = []
         if _max_fee > 0:
             stats.append(("최고이적료", fmt_money(_max_fee)))
-        # [2026-08 신설, 옐로카드 시스템] 통산 옐로카드가 있으면 레드카드
-        # 박스 앞에 함께 보여준다(전 대회 합산 — 리그만의 수치는 아래
-        # 팀 이력 표의 "🟨" 컬럼 참고).
-        _tyc = p.get("total_yellow_all", 0)
-        if _tyc > 0:
-            stats.append(("🟨경고", f"{_tyc}회"))
-        # [2026-08 신설, 신민용 요청: "커리어에 레드카드 기록 추가"]
-        # 통산 레드카드가 한 번이라도 있으면 통계 박스에 함께 보여준다
-        # (전 대회 합산 — 리그만의 수치는 아래 팀 이력 표의 "🟥" 컬럼 참고).
-        _trc = p.get("total_red_cards_all", 0)
-        if _trc > 0:
-            stats.append(("🟥레드카드", f"{_trc}회"))
         # [2026-08 신설, 부상 시스템 확장 — 은퇴 기록] 통산 부상 횟수/총
         # 결장일 — GPT 권고대로 "전체 이력을 그대로 복붙"하지 않고 요약
         # 수치만 통계박스에, 상세 목록은 아래 별도 섹션으로 분리.
@@ -396,14 +403,12 @@ class RetireWindow(QDialog):
             _inj_days_total = sum(r["actual_days"] or 0 for r in _inj_rows_for_stats)
             stats.append(("🩹통산부상", f"{len(_inj_rows_for_stats)}회"))
             stats.append(("총결장", f"{_inj_days_total}일"))
+        for it in _items:
+            bl.addWidget(_retire_summary_box(it))
+        for it in _cards:
+            bl.addWidget(_retire_summary_box(it))
         for k, v in stats:
-            sw = QFrame(); sl = QVBoxLayout(sw); sl.setContentsMargins(4,4,4,4)
-            kl = QLabel(k); kl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            kl.setStyleSheet("color:#888;font-size:11px;")
-            vl = QLabel(v); vl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            vl.setStyleSheet("color:#00cc44;font-size:15px;font-weight:bold;")
-            sl.addWidget(kl); sl.addWidget(vl)
-            bl.addWidget(sw)
+            bl.addWidget(_retire_summary_box({"key": k, "value": v}))
         lay.addWidget(box)
 
         # DB 데이터
@@ -416,6 +421,9 @@ class RetireWindow(QDialog):
         from game_engine import get_my_trophies
         all_trophies = get_my_trophies()
         trophies = [t for t in all_trophies if not _is_personal_award(t)]
+        # [2026-12-01 신민용 요청] 국가대표 은퇴·은퇴 취소도 성적 표에 한 줄씩(커리어 창과 같다)
+        from game_engine import merge_nat_retirement_trophy_rows
+        trophies = merge_nat_retirement_trophy_rows(trophies, p)
         try:
             awards = [dict(r) for r in c.execute(
                 "SELECT * FROM awards WHERE is_mine=1 ORDER BY year").fetchall()]
@@ -1145,7 +1153,11 @@ class RetireWindow(QDialog):
             tname  = t.get("team_name","")
             lname  = t.get("league_name","")
 
-            if tier_t and tier_t > 0 and not _is_personal_award(t):
+            if t.get("_nat_retire"):
+                # [2026-12-01] 국가대표 은퇴 / 은퇴 취소
+                team_str, comp_str, result = tname, "국가대표", lname
+                color = "#66cc88" if t.get("_nat_action") == "은퇴 취소" else "#ff8844"
+            elif tier_t and tier_t > 0 and not _is_personal_award(t):
                 # 리그 우승: 팀 (국가) / 리그 (N부) / 우승
                 country  = self._country_of_league(lname)
                 team_str = f"{tname} ({country})" if country else tname

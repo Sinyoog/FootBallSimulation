@@ -87,6 +87,19 @@ class LoanDialog(QDialog):
         cl.setSpacing(4)
         cl.addWidget(QLabel(f"<b style='color:#fff;font-size:14px'>{o.get('flag', '')} {o['team_name']}</b>"))
         cl.addWidget(QLabel(f"<span style='color:#bbb'>{o['league_name']} ({o['country']}, {o['tier']}부)</span>"))
+        # [2026-12-01 신민용 요청] 임대 제안에도 "구단 상세 보기"(세계 기록실 그 구단 상세)
+        try:
+            from ui.world_browser_window import team_detail_button
+            _tb = team_detail_button(self, o.get("team_id"), o.get("team_name") or "")
+        except Exception as _e:
+            print(f"[구단 상세 보기] 버튼 생성 실패(건너뜀): {_e}")
+            _tb = None
+        if _tb is not None:
+            _tr = QHBoxLayout()
+            _tr.setContentsMargins(0, 2, 0, 0)
+            _tr.addWidget(_tb)
+            _tr.addStretch(1)
+            cl.addLayout(_tr)
         avg_txt = "" if is_hard_mode() else f" · 팀 평균 OVR {o.get('team_avg', 0):.0f}"
         cl.addWidget(QLabel(f"<span style='color:#bbb'>예상 역할</span> <b style='color:#00cc66'>{o.get('role', '')}</b>"
                             f"<span style='color:#888;font-size:11px'>{avg_txt}</span>"))

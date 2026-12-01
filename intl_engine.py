@@ -6620,6 +6620,36 @@ def preview_intl_lineup(tournament_id, country, pool):
         return r["ovr"] - abs(r.get("age", 27) - 27) * 0.3
 
     id_to_row = {r["id"]: r for r in pool}
+    # [2026-12-01 버그수정, 신민용 리포트: "ST 78이 있는데, 원래 OVR 83이지만 ST로 가서 75가 된 선수를 주포로 쓴다 —
+    # 옳지 않은 포지션으로 갔을 때 감소하는 OVR을 안 보는 것 같다"] 실제 경기(v4 — _pick_intl_starters /
+    # _intl_tactical_lineup)는 주전·자리를 "OVR × 자리 적합도"(intl_squad_v4.best_xi, 경기 엔진과 같은
+    # formation_logic._slot_value — 부포 −1·거리 단계 감점)로 정하는데, 이 미리보기(메인 화면 국대 포메이션)만 예전
+    # 그리디(_greedy_fill_slots — OVR−나이 점수 순으로 호환 순위 자리를 먼저 차지, 감점 없음)로 골라서, OVR이 높은
+    # 다른 포지션 선수가 감점된 채 ST에 서고 진짜 ST는 벤치로 가는 화면이 나왔다(빨간 깎인 OVR). v4가 켜져 있으면
+    # 경기와 같은 결과를 보여준다 — 주전이 이미 저장된 대회는 저장된 주전·자리 그대로(_intl_tactical_lineup과 같은
+    # 매핑), 아직 첫 경기 전이면 같은 best_xi 계산을 DB에 쓰지 않고 미리 계산한다. 실패하면 예전 그리디.
+    if _v4_on():
+        try:
+            target_n = min(11, len(pool))
+            stored = [r for r in pool if r.get("starter")]
+            if len(stored) >= target_n and all((r.get("slot") or "") for r in stored):
+                _by_slot = {}
+                for r in stored:
+                    _by_slot.setdefault(r.get("slot") or "", []).append(r)
+                lineup = []
+                for s in slot_order:
+                    lst = _by_slot.get(s) or []
+                    lineup.append(id_to_row.get(lst.pop(0)["id"]) if lst else None)
+                if sum(1 for x in lineup if x is not None) >= target_n:
+                    return formation, lineup
+            import intl_squad_v4 as _v4
+            _sp = [c for c in _v4_pool_with_scores(tournament_id, country, pool) if c["id"] != -1]
+            _asg, _m = _v4.best_xi(list(slot_order), _sp)
+            lineup = [id_to_row.get(c["id"]) if (c is not None) else None for _s, c in _asg]
+            if sum(1 for x in lineup if x is not None) >= target_n:
+                return formation, lineup
+        except Exception as _pe:
+            print(f"[국대 미리보기] v4 배치 실패 — 예전 그리디로 표시: {_pe!r}")
     placed = _greedy_fill_slots([dict(r, ovr=_score(r)) for r in pool], slot_order)
     return formation, [id_to_row[p["id"]] if p is not None else None for p in placed]
 
@@ -7087,7 +7117,9 @@ def _sim_ai_match(t, m, my_played=False, conn=None, reason="injury", batch=None)
                              h_mgr=_hm, a_mgr=_am)
     pso_winner, pso_score = "", ""
     if knockout and outcome == "draw":
-        win_home, pso_score = _resolve_pso(he["ovr"], ae["ovr"], neutral=_neutral)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 공식 경기는 고정 주전 11명
+        win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], he["ovr"], ae["ovr"],
+                                                        neutral=_neutral, year=t.get("year"))
         pso_winner = m["home"] if win_home else m["away"]
     # [버그수정 2026-07] diff 누락 — 예전엔 항상 diff=0(박빙 취급)이라 강팀이
     # 약팀을 만나도 승패(outcome)만 전력차를 반영하고 스코어차는 전력차와
@@ -7126,7 +7158,9 @@ def _sim_ai_match(t, m, my_played=False, conn=None, reason="injury", batch=None)
             outcome = "draw" if hs == as_ else ("home" if hs > as_ else "away")
             pso_winner, pso_score = "", ""
             if knockout and outcome == "draw":
-                win_home, pso_score = _resolve_pso(he["ovr"], ae["ovr"], neutral=_neutral)
+                import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수
+                win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], he["ovr"], ae["ovr"],
+                                                                sim=_csim, neutral=_neutral, year=t.get("year"))
                 pso_winner = m["home"] if win_home else m["away"]
             _cov_ids = _intl_participant_ids(_cpr)
             try:
@@ -7569,8 +7603,11 @@ def simulate_my_match(week, p, day=None):
             hs, as_ = _gen_intl_score(outcome, _intl_effective_diff(h_ovr, a_ovr), top=(h_ovr, a_ovr))   # [2026-10 F2]
 
     pso_winner, pso_score = "", ""
+    _pso_res = None
     if knockout and outcome == "draw":
-        win_home, pso_score = _resolve_pso(h_ovr, a_ovr, neutral=_neutral_k)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], h_ovr, a_ovr,
+                                                        sim=_chain, neutral=_neutral_k, year=t.get("year"))
         pso_winner = m["home"] if win_home else m["away"]
 
     # [2026-11 국대 체인 이식] _played = 이 경기에 실제로 경기장에 들어갔는가(선발·교체). 캡·A매치 골/도움·
@@ -7785,6 +7822,9 @@ def simulate_my_match(week, p, day=None):
     home_disp = f"{he['flag']}{m['home']}"
     away_disp = f"{ae['flag']}{m['away']}"
     pso = {"won": pso_winner == nat, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
         hs, as_, my_result, goals, assists, saves, rating,
@@ -8377,7 +8417,10 @@ def _finalize_qual_po(t):
             _outcome = _match_outcome(home["ovr"], away["ovr"], True)
             _pso_w, _pso_s = "", ""
             if _outcome == "draw":
-                _win_home, _pso_s = _resolve_pso(home["ovr"], away["ovr"])
+                import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+                _win_home, _pso_s, _pso_res = _so.resolve_nat(tid, home["country"], away["country"],
+                                                              home["ovr"], away["ovr"], neutral=False,
+                                                              year=t.get("year"))
                 _hs, _as = 1, 1
                 _pso_w = home["country"] if _win_home else away["country"]
             else:

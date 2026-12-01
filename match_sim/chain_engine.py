@@ -603,12 +603,44 @@ def _build_tab(ents, role_w, aff_table, gk_lane_c=0.0):
     return tab
 
 
+# [2026-12-01 신설, 신민용 확정 — 국가대표 개인 득점 독점 완화] 예선에서 신급 ST가 6경기 22~25골(팀 골의 60~75%,
+# 한 경기 7골)을 혼자 넣었다. 대승 자체(독일 vs 약체 7-0·10-0)는 그대로 두고, 한 선수 독식만 줄인다.
+# 지금은 국가대표 내 경기(tactical_engine.simulate_my_intl_match)에서만 켠다(scorer_conc) — 클럽 경기·AI끼리 경기는
+# 동결한 스타 캐리 기준선 그대로(아래는 그 경기들엔 안 걸린다).
+# 기준(신민용 확정): 캐리력 = 팀을 이기게 만드는 능력. 개인 득점 감소는 허용, 팀 승률·승점 감소는 허용 안 함.
+# 그래서 아래 ①~③은 우리 팀이 SCORER_CONC_LEAD(2)골 이상 앞설 때만 건다 — 동점·1골 차 접전에선 스타가 예전과
+# 똑같이 해결한다(처음엔 항상 걸었더니 동전력 승률 80.9%→72.2%로 캐리가 줄어 바꿨다).
+#   ① 마무리 분산: 이미 골을 넣은 선수가 다시 슈팅할 차례(필드 플레이 — PK·직접 프리킥 제외)가 오면 아래 확률로만
+#      그대로 찬다. 아니면 박스 안 다른 공격 자원(같은 팀, 이번 경기 골이 그 선수보다 적은 사람)이 마무리하고 그 선수는
+#      도움 후보가 된다 — 슈팅 기회는 그대로, 마무리하는 사람만 바뀐다. 3·4·5골도 여전히 가능.
+#   ② 주포 우위 슈팅 가산(STAR_FIN_DOM) 끔 — 국가대표는 전력차가 커서(예선 10~30) 클럽 값이면 늘 최대치가 걸렸다.
+#   ③ 스타가 볼을 잡았을 때 슈팅·드리블·창의 패스 가산(e^STAR_SHARE_POW) × SCORER_CONC_SHARE_K.
+#   실력(슈팅·패스 품질)은 그대로라 신급은 여전히 슈팅당 골이 동료의 2.3배다.
+# 검증(신급 104 ST, 끔 → 켬):
+#   · 실제 내 국대 45경기 × 10회: 내 경기당 골 3.12→1.70(도움 0.55→0.80), 팀 골 중 비중 66%→45%,
+#     한 경기 3골+ 62%→17%·4골+ 42%→3.3%·5골+ 24%→0.2%, 예선 6경기 환산 23.4→11.7골.
+#   · 승률·승점(독일 vs 같은 대회 77개국 × 25회, 신급을 8개 나라에 넣고 월드컵 본선 31개국 × 20회): 모든 전력차
+#     구간에서 끔과 같다 — 동전력 승률 81%/89%, 상대가 0~5 강함 68.1%→68.8%, 5~10 강함 40.5%→40.3%.
+#   · 대승 유지: 독일 vs 전력차 20~30 7골+ 20.5%(AI 공식 22.5%), 30+ 45%(AI 27.5%), 최다 10골.
+#   · 클럽 경로(scorer_conc=False)는 수정 전 엔진과 540경기 비트 단위 동일.
+SCORER_CONC_KEEP = {1: 0.15, 2: 0.10, 3: 0.06, 4: 0.04}   # {이미 넣은 골: 이번 슈팅을 본인이 찰 확률}
+SCORER_CONC_KEEP_MIN = 0.03                               # 5골 이상
+SCORER_CONC_FIN_DOM = 0.0                                 # ② (클럽 = STAR_FIN_DOM 1.0)
+SCORER_CONC_SHARE_K = 0.15                                # ③ (클럽 = 1.0)
+SCORER_CONC_LEAD = 2                                      # ①~③을 거는 최소 리드(골)
+
+
+_PSO_KEYS = ("setpiece", "shooting", "confidence", "concentration", "positioning", "jump")
+
+
 class _ChainMatch:
+    scorer_conc = False    # [2026-12-01] 위 SCORER_CONC_* — simulate_chain_match(scorer_conc=True)일 때만
     def __init__(self, home_lineup, away_lineup, home_boost, away_boost, home_boost_position,
                  away_boost_position, home_adv, seed, home_formation, away_formation, home_bench,
                  away_bench, extra_time, agg_home, agg_away, home_style, away_style, player_mods=None,
                  home_str_add=0.0, away_str_add=0.0, mgr_diff=0.0, home_mgr_add=0.0, away_mgr_add=0.0,
-                 home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0):
+                 home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0, scorer_conc=False):
+        self.scorer_conc = bool(scorer_conc)       # [2026-12-01] 위 SCORER_CONC_* — 국가대표 내 경기만
         self.goal_mult = float(goal_mult or 1.0)   # [2026-11 득점 환경] shot()의 xG 배율
         # 시드가 없으면 전역 random에서 시드를 하나 뽑는다 — 게임 전체 난수 흐름(세이브 재현성)과 이어지게.
         self.rng = random.Random(seed) if seed is not None else random.Random(random.getrandbits(64))
@@ -1268,8 +1300,12 @@ class _ChainMatch:
                       "drib": 1.0 / (1.0 + 0.2 * ease)}.get(a, 1.0)
             if self.car is not None and self.car.el_s > 0:     # [등급별 캐리] 스타가 볼을 잡으면
                 _se = self.car.el_s ** STAR_SHARE_POW
+                _fdom = STAR_FIN_DOM
+                if self.scorer_conc and A.score - self.other(A).score >= SCORER_CONC_LEAD:   # [2026-12-01] ②③
+                    _se *= SCORER_CONC_SHARE_K
+                    _fdom = SCORER_CONC_FIN_DOM
                 if self.car.pos in STAR_FIN_POS:     # [강팀 주포] 우리가 강할수록 슈팅을 더 고른다
-                    _se *= 1.0 + STAR_FIN_DOM * min(1.0, max(0.0, A.tmean - self.other(A).tmean) / STAR_FIN_DOM_GAP)
+                    _se *= 1.0 + _fdom * min(1.0, max(0.0, A.tmean - self.other(A).tmean) / STAR_FIN_DOM_GAP)
                 if a == "shot" and z >= A3:
                     w *= 1.0 + STAR_SHOT * STAR_SHOT_POS.get(self.car.pos, 0.1) * _se
                 elif a == "drib":
@@ -1738,6 +1774,22 @@ class _ChainMatch:
 
     def shot(self, A, D, shooter, ctx, kind="open"):
         r = self.rng
+        if (self.scorer_conc and kind not in ("pk", "fk") and ctx not in ("pk", "fk")
+                and A.score - D.score >= SCORER_CONC_LEAD):
+            # [2026-12-01] 개인 득점 독점 완화(SCORER_CONC_KEEP 주석) — 슈팅 기회는 그대로, 마무리만 동료에게.
+            _g_done = _pstat(A.ps, shooter.p)["goals"]
+            _keep = (SCORER_CONC_KEEP[_g_done] if _g_done in SCORER_CONC_KEEP
+                     else (SCORER_CONC_KEEP_MIN if _g_done > max(SCORER_CONC_KEEP) else 1.0))
+            if _keep < 1.0 and r.random() >= _keep:
+                # 마무리할 동료는 박스 공격 선택표에서 뽑되, 이번 경기 골이 이 선수보다 적은 사람만 —
+                # 그래야 한 선수에게 몰린 골이 나뉘고(다른 선수의 슈팅이 오히려 그 선수에게 가지 않게) 끝난다.
+                for _try in range(4):
+                    _alt = self.pick_att(A, BOX, self.lane, exclude=shooter)
+                    if (_alt is not None and _alt is not shooter and getattr(_alt, "role", "") != "GK"
+                            and _pstat(A.ps, _alt.p)["goals"] < _g_done):
+                        self.assist_cand = shooter
+                        shooter = _alt
+                        break
         self.tick(r.uniform(*T_ACT["shot"]))
         z = M3 if ctx == "far" else (A3 if ctx in ("long", "fk") else BOX)
         self.zone = z
@@ -1888,6 +1940,14 @@ class _ChainMatch:
 
     def finish(self, hs90, as90, went_et, total):
         H, A = self.H, self.A
+        # [2026-12-01] 승부차기 명단(shootout.py) — 종료 시점 그라운드 선수(교체돼 나간·퇴장 선수 제외)와 자리,
+        # 킥·GK 능력에 쓰는 능력치만. 결과에 키만 더할 뿐 경기 진행·난수와 무관하다.
+        on_pitch = {}
+        for sd in (H, A):
+            _lb = sd.labels()
+            on_pitch[sd.name] = [dict({k: q.get(k) for k in _PSO_KEYS}, id=q.get("id"), name=q.get("name") or "",
+                                      slot=(_lb[i] if i < len(_lb) else (q.get("position") or "")))
+                                 for i, q in enumerate(sd.cur) if q is not None]
         end_min = max(float(total), max((x["min"] for x in self.plog), default=0.0))
         for sd in (H, A):
             for ap in sd.appear.values():
@@ -1939,6 +1999,7 @@ class _ChainMatch:
             "home_score_90": hs90, "away_score_90": as90,
             "went_extra_time": went_et,
             "home_subs": H.subs, "away_subs": A.subs,
+            "home_on_pitch": on_pitch.get("home"), "away_on_pitch": on_pitch.get("away"),
             "total_minutes": total,
             "home_stats": H.stats, "away_stats": A.stats,
             "home_stats_detail": H.detail, "away_stats_detail": A.detail,
@@ -1961,8 +2022,9 @@ def simulate_chain_match(home_lineup, away_lineup, home_boost=0.0, away_boost=0.
                          extra_time=False, agg_home=0, agg_away=0,
                          home_style=None, away_style=None, player_mods=None,
                          home_str_add=0.0, away_str_add=0.0, mgr_diff=0.0, home_mgr_add=0.0, away_mgr_add=0.0,
-                         home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0):
+                         home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0, scorer_conc=False):
     """tactical_engine.simulate_tactical_match과 같은 인자·같은 반환 키(+ time_info).
+    scorer_conc: [2026-12-01] 개인 득점 독점 완화(SCORER_CONC_*) — 국가대표 내 경기에서만 True. False면 예전과 같다.
     goal_mult: [2026-11 득점 환경] 그 대회 AI끼리 경기가 쓰는 득점 배율(리그 = 국가 득점 배율) —
       슈팅 xG에 곱한다(아래 _ChainMatch.shot). 1.0이면 예전과 비트 단위로 같다.
     home_prem_scale/away_prem_scale: [2026-11 스타 프리미엄 v2] 팀 프리미엄 기본 전력 감쇠 배율
@@ -1977,5 +2039,5 @@ def simulate_chain_match(home_lineup, away_lineup, home_boost=0.0, away_boost=0.
                     away_boost_position, home_adv, seed, home_formation, away_formation, home_bench,
                     away_bench, extra_time, agg_home, agg_away, home_style, away_style, player_mods,
                     home_str_add, away_str_add, mgr_diff, home_mgr_add, away_mgr_add,
-                    home_prem_scale, away_prem_scale, goal_mult)
+                    home_prem_scale, away_prem_scale, goal_mult, scorer_conc=scorer_conc)
     return m.run()

@@ -909,10 +909,13 @@ def _sim_ai_match(t, m, conn=None, p=None, forced=None):
         outcome = _neutral_match_outcome(he["ovr"], ae["ovr"])
     pso_winner, pso_score = 0, ""
     if outcome == "draw":
-        win_home, pso_score = _neutral_resolve_pso(he["ovr"], ae["ovr"])
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], he["ovr"], ae["ovr"],
+                                                         sim=(_g2 or {}).get("sim"), comp="dsc", neutral=True,
+                                                         conn=conn)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
         if _g2 is not None:
-            _cm.note_pso(_g2, win_home, pso_score)
+            _cm.note_pso(_g2, win_home, pso_score, _pso_res)
     hs, as_ = forced if forced is not None else _gen_score(outcome, he["ovr"] - ae["ovr"], top=(he["ovr"], ae["ovr"]))
 
     _own = conn is None
@@ -1072,8 +1075,11 @@ def simulate_my_domestic_sc_match(week, p, day=None):
         hs, as_ = _gen_score(outcome, h_ovr - a_ovr, top=(h_ovr, a_ovr))
 
     pso_winner, pso_score = 0, ""
+    _pso_res = None
     if outcome == "draw":
-        win_home, pso_score = _neutral_resolve_pso(h_ovr, a_ovr)
+        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
+                                                         sim=_chain, comp="dsc", neutral=True)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
 
     _chain_done = False
@@ -1194,6 +1200,9 @@ def simulate_my_domestic_sc_match(week, p, day=None):
     home_disp = he["team_name"]
     away_disp = ae["team_name"]
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
+    if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
+        import shootout as _so
+        pso.update(_so.detail(_pso_res))
     # [2026-09 신설] 22명 라인업/평점·포제션·교체·정규시간 스코어를 경기
     # 상세에 같이 넘긴다 — 여태 이 4개를 안 넘겨서 국내 슈퍼컵만 경기
     # 상세에 라인업+평점 섹션이 통째로 안 떴다(다른 대회는 전부 넘긴다).
