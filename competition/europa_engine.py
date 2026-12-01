@@ -211,3 +211,8 @@ def process_el_week(week):
                     EL_ROUND_WEEKS, _cl._STAGE_ORDER,
                     _finalize_league_phase, _finalize_playoff,
                     _advance_round, _finish_tournament)
+
+def get_my_pending_el_stage(week, day=None, p=None, st=None):
+    """[2026-11-30 버그수정] 다음 라운드 1차전이 아직 안 만들어졌을 때 "(미정)" 표시 — competition_common.get_my_pending_ko_match."""
+    from competition.competition_common import get_my_pending_ko_match
+    return get_my_pending_ko_match(EUROPA_CFG, week, day=day, p=p, st=st)

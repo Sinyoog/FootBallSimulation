@@ -40,6 +40,11 @@
 #   {"type": "winner", "match": "<이 템플릿 안의 다른 match id>"}
 #       그 경기의 승자. 반드시 "이전에 정의된" match를 가리켜야 한다
 #       (미래 참조/자기참조 금지 — Validator가 검사).
+#
+# match에 "seeded_home": True가 있으면 home/away 선언 순서와 무관하게, 두 팀이
+# 다 정해진 뒤 시드가 높은(리그 순위가 좋은 = standing offset이 작은) 팀이 홈이다.
+# 같은 쪽(lower끼리 / upper끼리) 경기에만 쓸 수 있다 — boundary 경기는 항상
+# 위 리그(upper) 팀 홈이라 home/away 선언으로 이미 고정돼 있다.
 
 
 def resolve_standing_rank(side: str, offset: int, team_count: int, auto_count: int, po_slots: int) -> int:
@@ -108,9 +113,14 @@ PLAYOFF_RULES = {
                 "away": {"type": "standing", "side": "lower", "offset": 2},
             },
             {
+                # [2026-11 신민용 확정] 하위리그 결승은 "순위가 높은 쪽 홈" — 3·5위가 올라오면
+                # 3위 홈, 4·6위가 올라오면 4위 홈. 아래 home/away는 "어느 경기 승자가 오는가"만
+                # 뜻하고, 실제 홈은 두 승자가 다 정해진 뒤 시드(리그 순위)로 정한다
+                # (promotion_playoff_engine.process_po_week — seeded_home).
                 "id": "LF",
                 "home": {"type": "winner", "match": "SF1"},
                 "away": {"type": "winner", "match": "SF2"},
+                "seeded_home": True,
             },
             {
                 "id": "F",
@@ -290,6 +300,20 @@ def validate_playoff_rule(rule_id: str, rule: dict) -> None:
             raise PlayoffRuleError(
                 f"[{rule_id}] match {mid!r}는 아무 데도 참조되지 않는 마지막 경기인데 같은 쪽끼리의 경기라 "
                 f"승강을 결정짓지 않습니다 — 마지막 경기는 반드시 upper vs lower(boundary)여야 합니다.")
+
+    # seeded_home은 같은 쪽 경기에만 — boundary(승강 결정)는 항상 위 리그 팀 홈이다.
+    for mid in order:
+        if by_id[mid].get("seeded_home") and origin[mid] == "boundary":
+            raise PlayoffRuleError(
+                f"[{rule_id}] match {mid!r}: seeded_home은 같은 쪽(위/아래) 경기에만 쓸 수 있습니다 — "
+                f"boundary 경기는 위 리그 팀 홈으로 고정입니다.")
+        if origin[mid] == "boundary":
+            _h = by_id[mid]["home"]
+            _h_side = _h["side"] if _h["type"] == "standing" else origin.get(_h["match"])
+            if _h_side != "upper":
+                raise PlayoffRuleError(
+                    f"[{rule_id}] match {mid!r}: 최종 승강전(boundary)의 home은 위 리그(upper) 팀이어야 합니다 "
+                    f"(위 리그 팀 홈 이점 — 신민용 확정).")
 
     boundary_matches = [mid for mid in order if origin[mid] == "boundary"]
 

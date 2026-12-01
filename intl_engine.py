@@ -9081,7 +9081,10 @@ def _award_intl_awards(t):
             awards.append((best11_name, f"{year} {t['name']} {label}"))
         elif not _already_won_young:
             awards.append((young_name, f"{year} {t['name']} {label}"))
-    if (my_pos in GK_POS and my_cs >= 2
+    # [2026-11-29 신민용 확정] 월드컵·대륙컵·지역컵의 골든글러브는 시즌 종료 세계기록실 명단(v3.2, golden_glove.py)으로
+    # 정한다(game_engine._my_intl_list_awards, 시즌 중 은퇴는 _settle_my_intl_best11_early) — 여기 클린시트 최다 즉석
+    # 판정은 그 밖의 대회 종류에서만 쓴다.
+    if (t["kind"] not in _MY_XI_FROM_LIST_INTL_KINDS and my_pos in GK_POS and my_cs >= 2
             and _gk_quality_ok(my_row["sv"], my_row["gc"], n_games, n_games, min_play_ratio=0.0)):
         gk_group = [x for x in pool if x["position"] in GK_POS]
         best_gk = max(gk_group, key=lambda x: x["cs"]) if gk_group else None

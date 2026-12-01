@@ -487,6 +487,103 @@ def _team_ever_player_ids(conn, team_ids):
     return out
 
 
+# [2026-11-27 신설, 신민용 요청: "선수 검색 국가(소속리그) 안 외국인 표시 옆에 유스 — 켜면 유스 출신만, 팀 기준 경력
+# 포함해서"] 유스 출신 = 경력(지금 소속 + 이적 기록 — 현역·은퇴 모두)에 유스팀(모구단이 있는 팀 — B·C 같은 산하팀과
+# U-21 등 가상 유스팀)이 있는 선수. 판정은 "팀 기준: 경력 포함" 토글과 상관없이 늘 경력으로 본다(유스 출신은 대개 지금은
+# 유스팀에 없다). 팀을 하나 고르면 그 팀의 유스(그 팀이 유스팀이면 그 팀 자신 + 그 아래 유스팀, 1군이면 그 아래 유스팀
+# 전부) 출신만 — 예: 레알 마드리드 + 유스 = 레알 마드리드 유스(카스티야·C·유스) 출신. 팀 필터 자체(지금 소속/경력)는 그대로.
+def _youth_team_set_sql(conn, team_id=None):
+    """유스 출신 판정에 쓸 유스팀 id 목록 SQL(정수 목록 또는 서브쿼리)."""
+    if not team_id:
+        return "SELECT id FROM teams WHERE parent_team_id IS NOT NULL"
+    par = {}
+    for tid, pid in conn.execute("SELECT id, parent_team_id FROM teams WHERE parent_team_id IS NOT NULL").fetchall():
+        par[tid] = pid
+    team_id = int(team_id)
+    ys = {team_id} if team_id in par else set()
+    frontier = {team_id}
+    for _ in range(4):   # 유스 사슬은 많아야 몇 단계
+        nxt = {t for t, p in par.items() if p in frontier} - ys
+        if not nxt:
+            break
+        ys |= nxt
+        frontier = nxt
+    return ",".join(str(int(t)) for t in sorted(ys)) or "-1"
+
+
+def _youth_origin_sql(conn, team_id, team_col, id_col):
+    """WHERE에 붙일 조건 — (지금/마지막 소속팀이 그 유스팀) 또는 (그 유스팀에서 나간 이적 기록이 있음 — 승격·이적·임대·
+    입대 등 유스팀을 떠나는 일은 전부 이적 기록에 from 팀으로 남는다). 유스팀으로 들어온 기록(to 쪽)은 따로 보지 않는다 —
+    들어온 선수는 아직 거기 있거나(지금 소속), 거기서 은퇴했거나(마지막 소속), 떠난 기록이 from 쪽에 남아 결과가 같다
+    (실측 0명 차이). to 쪽은 색인이 없어 보관 기록 전체를 훑어 40시즌 세이브에서 16초 걸렸다(from 쪽은 색인)."""
+    ys = _youth_team_set_sql(conn, team_id)
+    parts = [f"SELECT player_id FROM {tbl} WHERE from_team_id IN ({ys})"
+             for tbl in ("ai_transfer_log", "ai_transfer_log_archive")]
+    return f" AND ({team_col} IN ({ys}) OR {id_col} IN ({' UNION '.join(parts)}))"
+
+
+_YOUTH_ALUMNI_CACHE = {}
+
+
+def _youth_alumni(conn):
+    """[2026-11-27 성능] 팀을 안 고른 "유스" 필터용 — (유스팀에서 나간 이적 기록이 있는 선수 id 집합, 유스팀 id 집합).
+    이적 기록 두 표의 마지막 줄 번호·팀 수가 같으면 다시 만들지 않는다(세이브를 읽으면 비운다). 판정 규칙은
+    _youth_origin_sql과 같다(from 쪽 + 지금/마지막 소속은 호출부가 본다)."""
+    try:
+        key = (conn.execute("SELECT MAX(rowid) FROM ai_transfer_log").fetchone()[0],
+               conn.execute("SELECT MAX(rowid) FROM ai_transfer_log_archive").fetchone()[0],
+               conn.execute("SELECT COUNT(*), MAX(id) FROM teams").fetchone()[:])
+    except Exception:
+        key = None
+    hit = _YOUTH_ALUMNI_CACHE.get("all")
+    if key is not None and hit is not None and hit[0] == key:
+        return hit[1]
+    ys = {r[0] for r in conn.execute("SELECT id FROM teams WHERE parent_team_id IS NOT NULL").fetchall()}
+    alumni = set()
+    for tbl in ("ai_transfer_log", "ai_transfer_log_archive"):
+        try:
+            alumni.update(r[0] for r in conn.execute(
+                f"SELECT player_id FROM {tbl} WHERE from_team_id IN (SELECT id FROM teams WHERE parent_team_id IS NOT NULL)"))
+        except Exception:
+            pass
+    val = (alumni, ys)
+    if key is not None:
+        _YOUTH_ALUMNI_CACHE["all"] = (key, val)
+    return val
+
+
+def _fetch_youth_filtered(conn, q, params, want, id_key, team_key):
+    """ORDER BY …(LIMIT 없음) 쿼리를 앞에서부터 쪽 단위로 읽으며 유스 출신(_youth_alumni)만 want개까지 — 순서는 쿼리 그대로."""
+    alumni, ys = _youth_alumni(conn)
+    out, off, page = [], 0, 4000
+    while len(out) < want:
+        rows = conn.execute(q + " LIMIT ? OFFSET ?", (*params, page, off)).fetchall()
+        for r in rows:
+            if r[id_key] in alumni or r[team_key] in ys:
+                out.append(r)
+                if len(out) >= want:
+                    break
+        if len(rows) < page:
+            break
+        off += page
+        page = min(page * 2, 50000)
+    return out
+
+
+def _my_player_youth_ok(team_id=None):
+    """내 선수가 유스 출신인지 — 지금 팀 또는 커리어 기록(career_entries)에 그 유스팀이 있으면."""
+    conn = get_conn()
+    try:
+        ys = _youth_team_set_sql(conn, team_id)
+        r = conn.execute(f"SELECT 1 FROM my_player WHERE id=1 AND current_team_id IN ({ys})").fetchone()
+        if r:
+            return True
+        r = conn.execute(f"SELECT 1 FROM career_entries WHERE team_id IN ({ys}) LIMIT 1").fetchone()
+        return r is not None
+    except Exception:
+        return False
+
+
 def _scope_team_ids(conn, country_id=None, league_id=None, team_id=None):
     """[2026-08 신설, 신민용 리포트: "은퇴 상태에서 국가(소속리그)/리그를
     선택해도(팀까지 구체적으로 고르지 않으면) 전혀 다른 나라 선수가 뜬다"]
@@ -598,8 +695,9 @@ def search_retired_ai_players(name_query=None, continent=None, nat_country_id=No
                                 name_mode="all", custom_named_only=False,
                                 min_career_years=None, max_career_years=None,
                                 foreign_only=False, managing_only=False,
-                                min_ovr=None, max_ovr=None):
-    """[2026-10 신설, 신민용 요청] managing_only=True면 지금 감독으로 일하는(클럽 또는
+                                min_ovr=None, max_ovr=None, youth_only=False):
+    """[2026-11-27] youth_only=True면 유스 출신만(_youth_origin_sql — 마지막 소속팀 또는 이적 기록, team_id가 있으면 그 팀 유스).
+    [2026-10 신설, 신민용 요청] managing_only=True면 지금 감독으로 일하는(클럽 또는
     대표팀 현직 — managers.status 'club'/'nation', 은퇴 안 함) 은퇴 선수만 남긴다.
     상세 화면의 "소속팀: 🧑‍💼 감독 — …" 표시와 같은 기준이다.
 
@@ -711,6 +809,8 @@ def search_retired_ai_players(name_query=None, continent=None, nat_country_id=No
             params.append(max_career_years)
         if custom_named_only:
             q += " AND cust.custom_name IS NOT NULL AND cust.custom_name != ''"
+        if youth_only and team_id:   # [2026-11-27] 그 팀 유스 출신만(팀 없이는 아래 _fetch_youth_filtered)
+            q += _youth_origin_sql(conn, team_id, "r.last_team_id", "r.id")
         if managing_only:
             q += (" AND r.id IN (SELECT from_player_id FROM managers"
                   " WHERE from_player_id IS NOT NULL AND retired=0"
@@ -790,11 +890,14 @@ def search_retired_ai_players(name_query=None, continent=None, nat_country_id=No
     # 단, 팀/리그/국가 범위 필터가 있으면 대상이 적어 인덱스 순회보다 바로 정렬이 빠르다
     # (실측 401ms → 60ms) — "+r.peak_ovr"로 정렬 인덱스만 끈다(순서는 동일).
     # [2026-10 성능] 이름 입력으로 걸린 선수가 적을 때도 같은 이유로 바로 정렬(_name_hits_dense).
-    q += (" ORDER BY +r.peak_ovr DESC, r.id LIMIT ?"
+    q += (" ORDER BY +r.peak_ovr DESC, r.id"
           if (decoded_pid is None and (_scope_ids is not None or _name_sparse))
-          else " ORDER BY r.peak_ovr DESC, r.id LIMIT ?")
-    params.append(limit)
-    rows = [dict(row) for row in conn.execute(q, params).fetchall()]
+          else " ORDER BY r.peak_ovr DESC, r.id")
+    if youth_only and not team_id and decoded_pid is None:
+        rows = [dict(row) for row in _fetch_youth_filtered(conn, q, params, limit, "player_id", "last_team_id")]
+    else:
+        params.append(limit)
+        rows = [dict(row) for row in conn.execute(q + " LIMIT ?", params).fetchall()]
     conn.close()
     _annotate_natteam(rows)
     _annotate_career_span(rows)
@@ -845,8 +948,9 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
                        team_id=None, team_mode="current", league_id=None, name_mode="all",
                        custom_named_only=False, min_career_years=None, max_career_years=None,
                        foreign_only=False, team_year=None, managing_only=False,
-                       min_ovr=None, max_ovr=None):
+                       min_ovr=None, max_ovr=None, youth_only=False):
     """[2026-10] managing_only: status="retired"일 때만 쓰인다 — search_retired_ai_players 참고.
+    [2026-11-27] youth_only=True면 유스 출신만(_youth_origin_sql 주석 — 팀을 고르면 그 팀 유스 출신).
 
     [2026-08 수정, 신민용 요청: "국가와 국적을 나눠야 한다, 대륙은
     국적과 연관되어 있게"] 대륙(continent)/국적(nat_country_id)은 이제
@@ -932,7 +1036,7 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
             name_mode=name_mode, custom_named_only=custom_named_only,
             min_career_years=min_career_years, max_career_years=max_career_years,
             foreign_only=foreign_only, managing_only=managing_only,
-            min_ovr=min_ovr, max_ovr=max_ovr)
+            min_ovr=min_ovr, max_ovr=max_ovr, youth_only=youth_only)
         conn.close()
         if _ty_ids is not None:
             rows = [r for r in rows if (r.get("id") if isinstance(r, dict) else r["id"]) in _ty_ids]
@@ -1103,6 +1207,9 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
     _nt_sql, _nt_params = _natteam_filter_sql(natteam, natteam_year)
     if _nt_sql:
         q += _nt_sql.format(alias="p"); params += _nt_params
+    _youth_post = bool(youth_only and not team_id)   # 팀 없이 "유스" — 쿼리 뒤에서 거른다(_fetch_youth_filtered)
+    if youth_only and team_id:   # [2026-11-27] 그 팀 유스 출신만
+        q += _youth_origin_sql(conn, team_id, "p.team_id", "p.id")
 
     if name_query:
         needle = name_query.strip()
@@ -1181,10 +1288,14 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
     # 것보다 그 수십 명을 바로 정렬하는 게 훨씬 빠르다(실측 243ms → 0ms). "+p.ovr"은
     # 정렬 순서는 같고 SQLite가 그 인덱스를 정렬용으로 쓰지 않게만 한다.
     # [2026-10 성능] 이름 입력으로 걸린 선수가 적을 때도 같은 이유로 바로 정렬(_name_hits_dense).
-    q += (" ORDER BY +p.ovr DESC, p.id LIMIT ?" if (team_id or _name_sparse)
-          else " ORDER BY p.ovr DESC, p.id LIMIT ?")
-    params.append(limit if not name_query else max(limit, 500))
-    rows = [dict(r) for r in conn.execute(q, params).fetchall()]
+    q += (" ORDER BY +p.ovr DESC, p.id" if (team_id or _name_sparse)
+          else " ORDER BY p.ovr DESC, p.id")
+    _want = limit if not name_query else max(limit, 500)
+    if _youth_post:
+        rows = [dict(r) for r in _fetch_youth_filtered(conn, q, params, _want, "player_id", "team_id")]
+    else:
+        params.append(_want)
+        rows = [dict(r) for r in conn.execute(q + " LIMIT ?", params).fetchall()]
     conn.close()
     for r in rows:
         r["grade"] = get_league_grade(r["country"], r["cgrade"])
@@ -1221,6 +1332,8 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
     # 필터로는 내가 실제 국대 출신인지 정확히 알 수 없다 — 필터가 켜져
     # 있으면 부정확하게 끼워 넣지 않고 그냥 제외한다.
     my_row = _my_player_search_row() if not (natteam or custom_named_only) else None
+    if my_row and youth_only and not _my_player_youth_ok(team_id):   # [2026-11-27] 유스 출신만
+        my_row = None
     if my_row and _my_player_matches_filters(
             my_row, continent=continent, nat_country_name=nat_country_name,
             country_id=country_id, tier=tier, position=position,
@@ -2774,11 +2887,37 @@ def _hist_year_clause(conn, col="year"):
             # [2026-10 성능] MIN과 MAX를 한 쿼리로 물으면 SQLite가 인덱스 끝값 최적화를 못
             # 해서 이력 표 전체를 읽는다(54만 명 세이브 1회 약 80ms, 해마다 커짐). 따로 물으면
             # 각각 인덱스 한쪽 끝만 본다 — 값은 같다.
-            _lo = conn.execute("SELECT MIN(year) FROM hist.ai_player_ovr_history").fetchone()
-            _hi = conn.execute("SELECT MAX(year) FROM hist.ai_player_ovr_history").fetchone()
-            lo, hi = (_lo[0] if _lo else None), (_hi[0] if _hi else None)
+            # [2026-11-27 성능, 신민용 리포트: "기록실 들어갈 때 딜레이"] 실제로는 OVR 이력 기본 키가 (선수, 연도)라
+            # 따로 물어도 연도 끝값 조회가 안 되고 표 전체를 읽었다(40시즌 1,400만 줄 1초 — 세이브를 읽은 뒤 첫 선수
+            # 상세에서). 범위를 게임 시작 연도·보관 순위표 연도(연도 색인)·현재 연도로 잡는다 — 이력은 시작 연도부터
+            # 쌓이고(seed_initial_ovr_history) 끝은 현재 연도(+1 여유) 안이라 예전 범위를 다 덮는다(넓어도 결과는 같다).
+            _cands_lo, _cands_hi = [], []
+            try:
+                from database import get_game_start_year
+                _sy = get_game_start_year()
+                if _sy is not None:
+                    _cands_lo.append(int(_sy))
+            except Exception:
+                pass
+            _lo = conn.execute("SELECT MIN(year) FROM hist.league_season_standings").fetchone()
+            _hi = conn.execute("SELECT MAX(year) FROM hist.league_season_standings").fetchone()
+            if _lo and _lo[0] is not None:
+                _cands_lo.append(int(_lo[0]))
+            if _hi and _hi[0] is not None:
+                _cands_hi.append(int(_hi[0]) + 1)
+            if cur is not None:
+                _cands_hi.append(int(cur) + 1)
+            if _cands_lo and _cands_hi:
+                lo, hi = min(_cands_lo), max(_cands_hi)
         except Exception:
             pass
+        if lo is None or hi is None:   # 위 값을 못 구하면 예전 방식(이력 표의 실제 최소·최대)
+            try:
+                _lo = conn.execute("SELECT MIN(year) FROM hist.ai_player_ovr_history").fetchone()
+                _hi = conn.execute("SELECT MAX(year) FROM hist.ai_player_ovr_history").fetchone()
+                lo, hi = (_lo[0] if _lo else None), (_hi[0] if _hi else None)
+            except Exception:
+                pass
         if lo is None or hi is None:
             # 이력이 아직 하나도 없는 새 세이브 — 현재 연도 주변만 훑는다.
             base = cur or 2000
@@ -5190,6 +5329,7 @@ AWARD_RECORD_GROUPS = (
     ("world", "세계상", (("발롱도르", "야신상"),
                          ("FIFA 올해의 선수", "UEFA 올해의 선수", "코메볼 올해의 선수"),
                          ("AFC 올해의 선수", "CAF 올해의 선수", "콩카카프 올해의 선수"))),
+    ("intl", "국제대회", ()),   # [2026-11-27] 국가대표 본선 대회 기록 — 지금은 월드컵(get_intl_cup_records)
     ("club", "클럽 대항전", ()),   # [2026-11-22] 챔스·유로파·컨퍼런스 대륙별 최다 득점·도움(get_club_comp_player_records)
     ("league", "리그", ()),   # [2026-11-22] 리그 개인 기록(나라·부수별 최다 득점·도움 — get_league_player_records)
 )
@@ -5355,12 +5495,26 @@ RECORD_TOP_N = 10
 LEAGUE_RECORD_DEFAULT_COUNTRIES = ("잉글랜드", "스페인", "프랑스", "이탈리아", "독일", "대한민국")
 
 
+def _top_threshold(values, top_n):
+    """[2026-11-27 성능] top_n번째로 큰 값(자리 기준 — 동점 포함) — 그보다 작은 값은 표준 경쟁 순위가 top_n 밖이라
+    잘린다(_dense_rank_cut과 같은 줄). 값이 top_n개 미만이거나 top_n이 None이면 None(자르지 않음). 수십만 개를
+    전부 정렬하던 것을 heapq 한 번으로 — 남는 줄·순서는 같다."""
+    import heapq
+    if top_n is None or len(values) <= top_n:
+        return None
+    return heapq.nlargest(top_n, values)[-1]
+
+
 def _record_rank_pick(totals, top_n=RECORD_TOP_N):
     """totals {player_id: 값} → [(순위, player_id, 값)] — 값 내림차순, 순위 top_n 이하만(동점자 포함), 값 0 제외.
     같은 값은 player_id 순(내 선수 MY_PLAYER_ID=-1은 동점 중 맨 위).
     [2026-11-23 신민용 확정] 표시 순위는 Dense(1, 2, 2, 3 …) — 예전 표준 경쟁 순위(1, 2, 2, 4 …)에서 바꿨다. 값·순서·
     남는 줄은 그대로(_dense_rank_cut)."""
-    items = sorted(((v, pid) for pid, v in totals.items() if (v or 0) > 0), key=lambda t: (-t[0], t[1]))
+    items = [(v, pid) for pid, v in totals.items() if (v or 0) > 0]
+    th = _top_threshold([v for v, _p in items], top_n)   # [2026-11-27 성능] 다 정렬하지 않고 top_n번째 값 이상만
+    if th is not None:
+        items = [t for t in items if t[0] >= th]
+    items.sort(key=lambda t: (-t[0], t[1]))
     ranks, n_keep = _dense_rank_cut([v for v, _pid in items], top_n)
     return [(rank, pid, v) for rank, (v, pid) in zip(ranks, items[:n_keep])]
 
@@ -5412,12 +5566,19 @@ def _record_rank_rows(conn, totals, top_n=RECORD_TOP_N):
 
 
 def _record_stamp(conn):
-    """기록 캐시 키 — 지난 시즌 기록이 새로 쌓였는지. 시즌 기록(리그·대회 골 스냅샷)은 오프시즌에 OVR 이력과 같이
-    쌓이므로 OVR 이력 최대 연도(인덱스 끝값 조회)와 현재 연도·내 시즌 기록 수로 판정한다(전부 가벼운 조회)."""
+    """기록 캐시 키 — 지난 시즌 기록이 새로 쌓였는지. 현재 연도·내 시즌 기록 수 + 장부에 더해진 마지막 연도
+    (hist.record_applied — 기본 키 (연도, 부분)의 끝값 조회)·국가대표 대회 수(MAX(id))로 판정한다(전부 가벼운 조회).
+    [2026-11-27 성능, 신민용 리포트: "기록실·기록 화면 딜레이"] 예전엔 OVR 이력 최대 연도를 봤는데, 그 표는 기본 키가
+    (선수, 연도)라 MAX(year)가 끝값 조회가 아니라 표 전체 읽기였다(40시즌 1,400만 줄 1회 0.6초 — 세계 기록 화면이
+    네 번 불렀다). 세이브를 새로 읽거나 새 판을 만들면 캐시는 따로 비운다(clear_team_history_cache)."""
     try:
-        hy = conn.execute("SELECT MAX(year) FROM hist.ai_player_ovr_history").fetchone()[0]
+        hy = conn.execute("SELECT MAX(year) FROM hist.record_applied").fetchone()[0]
     except Exception:
         hy = None
+    try:
+        hy = (hy, conn.execute("SELECT MAX(id) FROM intl_tournaments").fetchone()[0])
+    except Exception:
+        pass
     try:
         cy = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
         cy = cy[0] if cy else None
@@ -5432,6 +5593,53 @@ def _record_stamp(conn):
 
 
 _AMATCH_PAST_CACHE = {}   # (나라 또는 None=세계, 올림픽 포함) → (기록 시점 키, 지난해까지 대회의 {player_id: (출전, 득점, 도움)})
+_INTL_PAST_BUNDLE = {}    # [2026-11-27] "w" → (기록 시점 키, 지난해까지 대회 몫 묶음 — _intl_past_bundle)
+
+
+def _intl_past_bundle(conn, cy, stamp):
+    """[2026-11-27 성능, 신민용 리포트: "기록 화면 딜레이"] 세계 기록 화면이 지난해까지 국가대표 기록을 네 번 따로
+    훑던 것(A매치 통산·모든 경기 통산·A매치 단일 대회·연도별)을 한 번 읽어 네 가지를 같이 만든다(기록 시점 키로
+    캐시). 각 묶음의 규칙은 원래 쿼리와 같다:
+      · "amatch"/"all": {선수: (출전, 득점, 도움)} — 출전(appearances)>0인 줄만 더한다(올림픽 제외/포함).
+      · "tourn": {(선수, 대회): (득점, 도움)} — 예선·올림픽 제외, 득점 또는 도움이 있는 줄.
+      · "year": {(선수, 연도): (득점, 도움)} — 모든 대회, 득점 또는 도움이 있는 줄."""
+    hit = _INTL_PAST_BUNDLE.get("w")
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    from competition.olympics import olympic_tournament_ids
+    oly = olympic_tournament_ids(conn)
+    _oly = ",".join(str(int(i)) for i in sorted(oly)) or "-1"
+    am, al, tn, yr = {}, {}, {}, {}
+    # ① 통산 — 출전>0 줄을 선수별로(올림픽 포함 합 + 올림픽 뺀 합을 한 번에, SQLite 안에서 묶는다)
+    for pid, ap, g, a, n2, ap2, g2, a2 in conn.execute(
+            f"SELECT player_id, SUM(appearances), SUM(goals), SUM(assists), "
+            f"SUM(CASE WHEN tournament_id IN ({_oly}) THEN 0 ELSE 1 END), "
+            f"SUM(CASE WHEN tournament_id IN ({_oly}) THEN 0 ELSE appearances END), "
+            f"SUM(CASE WHEN tournament_id IN ({_oly}) THEN 0 ELSE goals END), "
+            f"SUM(CASE WHEN tournament_id IN ({_oly}) THEN 0 ELSE assists END) "
+            f"FROM intl_squad WHERE appearances>0 AND tournament_id IN (SELECT id FROM intl_tournaments WHERE year<?) "
+            f"GROUP BY player_id", (cy,)).fetchall():
+        al[pid] = (ap or 0, g or 0, a or 0)
+        if n2:
+            am[pid] = (ap2 or 0, g2 or 0, a2 or 0)
+    # ② 단일 대회·연도별 — 득점 또는 도움이 있는 줄만(전체의 일부)
+    for pid, tid, y, kind, g, a in conn.execute(
+            "SELECT s.player_id, s.tournament_id, t.year, t.kind, s.goals, s.assists FROM intl_squad s "
+            "JOIN intl_tournaments t ON t.id = s.tournament_id "
+            "WHERE t.year < ? AND (s.goals>0 OR s.assists>0)", (cy,)).fetchall():
+        g, a = g or 0, a or 0
+        k = (pid, y)
+        v = yr.get(k)
+        yr[k] = (v[0] + g, v[1] + a) if v else (g, a)
+        if tid not in oly and (kind or "") not in _INTL_QUAL_KINDS:
+            k = (pid, tid)
+            v = tn.get(k)
+            tn[k] = (v[0] + g, v[1] + a) if v else (g, a)
+    # 원래 쿼리(GROUP BY 선수[, 대회·연도])와 같은 키 순서로
+    out = {"amatch": dict(sorted(am.items())), "all": dict(sorted(al.items())),
+           "tourn": dict(sorted(tn.items())), "year": dict(sorted(yr.items()))}
+    _INTL_PAST_BUNDLE["w"] = (stamp, out)
+    return out
 
 
 def _intl_totals(conn, country=None, include_olympic=False):
@@ -5454,6 +5662,9 @@ def _intl_totals(conn, country=None, include_olympic=False):
     hit = _AMATCH_PAST_CACHE.get(key)
     if hit is not None and hit[0] == stamp:
         past = hit[1]
+    elif country is None:   # [2026-11-27 성능] 세계 범위는 한 번 읽은 묶음에서(같은 규칙)
+        past = _intl_past_bundle(conn, cy, stamp)["all" if include_olympic else "amatch"]
+        _AMATCH_PAST_CACHE[key] = (stamp, past)
     else:
         past = {}
         for pid, a, g, s_ in conn.execute(
@@ -5571,6 +5782,43 @@ def _attach_intl_periods(conn, lists, country=None):
             if s:
                 r["period"] = f"{s[0]}~{s[1]}" if s[0] != s[1] else str(s[0])
                 r["period_years"] = s[1] - s[0] + 1
+
+
+def _attach_career_periods(conn, lists):
+    """[2026-11-27 신설, 신민용 요청: "역대 최다 득점·도움 전체/클럽에도 A매치처럼 커리어 기간"] 각 행에 선수 커리어
+    기간(period: "1986~1990" — 현역이면 "1986~현재")·연수(period_years: 시즌 수 — 선수 검색 "경력(년)"과 같은 기준,
+    OVR 이력 줄 수)를 단다. AI는 OVR 이력(선수 id 기본 키 앞부분 + 연도 범위 — _annotate_career_span과 같은 조회),
+    내 선수는 내 OVR 이력."""
+    pids = {r["player_id"] for lst in lists.values() for r in lst}
+    if not pids:
+        return
+    spans = {}
+    ai = sorted(p for p in pids if p != MY_PLAYER_ID)
+    if ai:
+        _yc, _yp = _hist_year_clause(conn)
+        for k in range(0, len(ai), 400):
+            part = ai[k:k + 400]
+            ph = ",".join("?" * len(part))
+            for pid, lo, hi, n in conn.execute(
+                    f"SELECT player_id, MIN(year), MAX(year), COUNT(*) FROM hist.ai_player_ovr_history "
+                    f"WHERE {_yc} AND player_id IN ({ph}) GROUP BY player_id", (*_yp, *part)).fetchall():
+                spans[pid] = (lo, hi, n)
+    if MY_PLAYER_ID in pids:
+        try:
+            r = conn.execute("SELECT MIN(year), MAX(year), COUNT(*) FROM my_player_ovr_history").fetchone()
+            if r and r[0] is not None:
+                spans[MY_PLAYER_ID] = (r[0], r[1], r[2])
+        except Exception:
+            pass
+    for lst in lists.values():
+        for r in lst:
+            sp = spans.get(r["player_id"])
+            if not sp:
+                continue
+            lo, hi, n = sp
+            cur = not r.get("retired")
+            r["period"] = f"{lo}~현재" if cur else (f"{lo}~{hi}" if lo != hi else str(lo))
+            r["period_years"] = n
 
 
 def _club_member_years(conn, team_id, pids):
@@ -5792,42 +6040,88 @@ def _world_top_with_intl(conn, col, intl, mine, top_n):
     """세계 통산 상위(1~top_n위, 동점 포함) 후보와 정확한 값 {선수: 값} — AI 클럽 통산(장부 세계 범위) + 국가대표
     (intl {선수: 값}) + 내 선수(mine). 장부 상위 k명 ∪ 국가대표 상위 k명만 정확히 더한다 — 후보 밖 선수는
     (장부 k번째 값 + 국가대표 k번째 값) 이하라, 10위 값이 그보다 크면 순위가 정확하다. 아니면 k를 4배로(드묾)."""
+    import heapq
     import record_ledger as _RL
     k = 40
-    ivals = sorted(intl.values(), reverse=True)
     while True:
         top = _RL.top_world(conn, col, k)
         ckth = top[-1][1] if len(top) >= k else 0
-        ikth = ivals[k - 1] if len(ivals) >= k else 0
+        _itop = heapq.nlargest(k, intl.items(), key=lambda t: t[1])   # [2026-11-27 성능] 전체 정렬 대신
+        ikth = _itop[-1][1] if len(intl) >= k else 0
         cand = {p for p, _v in top}
-        cand |= {p for p, _v in sorted(intl.items(), key=lambda t: -t[1])[:k]}
+        cand |= {p for p, _v in _itop}
         cand.discard(MY_PLAYER_ID)
         wv = _RL.world_values(conn, cand)
         ci = 0 if col == "goals" else 1
         tot = {p: (wv.get(p, (0, 0))[ci] or 0) + intl.get(p, 0) for p in cand}
         tot[MY_PLAYER_ID] = mine + intl.get(MY_PLAYER_ID, 0)
-        vals = sorted((v for v in tot.values() if v > 0), reverse=True)
-        tenth = vals[top_n - 1] if len(vals) >= top_n else 0
-        if tenth > ckth + ikth or (len(top) < k and len(ivals) < k) or k >= 20000:
+        vals = [v for v in tot.values() if v > 0]
+        tenth = (heapq.nlargest(top_n, vals)[-1] if len(vals) >= top_n else 0)
+        if tenth > ckth + ikth or (len(top) < k and len(intl) < k) or k >= 20000:
             return tot
         k *= 4
+
+
+# [2026-11-27 성능, 신민용 리포트: "기록실·기록 화면 딜레이"] 세계 기록 화면 순위 캐시 — 순위(선수 id·값·연도)만
+# 담고 이름·국적·주포·기간은 열 때마다 다시 붙인다(이름을 바꿔도 바로 보인다). 키 = 기록 시점 키(_record_stamp) +
+# 올해 국가대표 대회의 치른 경기 수·끝난 대회 수(출전 수는 경기마다, 골·도움은 대회가 끝날 때 바뀐다). 내 선수 클럽
+# 기록은 장부와 같은 시점에만 바뀌어(_my_club_contribs) 기록 시점 키에 들어 있다. 세이브를 읽거나 새 판이면 비운다.
+_WORLD_REC_CACHE = {}
+
+
+def _world_rec_key(conn, top_n):
+    try:
+        cy = _intl_cur_year(conn)
+        tids = [r[0] for r in conn.execute("SELECT id FROM intl_tournaments WHERE year>=?", (cy,)).fetchall()]
+        done = played = 0
+        if tids:
+            ph = ",".join(str(int(t)) for t in tids)
+            done = conn.execute(f"SELECT COUNT(*) FROM intl_tournaments WHERE id IN ({ph}) AND status='done'").fetchone()[0]
+            played = conn.execute(f"SELECT COUNT(*) FROM intl_matches WHERE tournament_id IN ({ph}) "
+                                  f"AND home_score>=0").fetchone()[0]
+        return (_record_stamp(conn), len(tids), done, played, top_n)
+    except Exception:
+        return None
+
+
+def _world_rec_cached(conn, name, top_n, build):
+    """build() → {키: [(순위, 선수, 값, 덧붙일 칸)]}(_record_rows_from_picks 입력) — 같은 키면 저장해 둔 순위를 쓴다."""
+    key = _world_rec_key(conn, top_n)
+    hit = _WORLD_REC_CACHE.get(name)
+    if key is not None and hit is not None and hit[0] == key:
+        return hit[1]
+    picks = build()
+    if key is not None and picks is not None:
+        _WORLD_REC_CACHE[name] = (key, picks)
+    return picks
 
 
 def get_world_alltime_records(top_n=RECORD_TOP_N):
     """역대 개인상 → 기록 → "세계": 전 세계 역대 순위(1~10위, 같은 값은 같은 순위, 10위 동점자까지).
     {"caps"/"goals"/"assists": A매치 출전·득점·도움(올림픽 제외, 선수별로 모든 나라 대표 기록 합산),
      "all_goals"/"all_assists": 모든 경기 통산 득점·도움(리그·국내컵·클럽 대항전·슈퍼컵·클럽월드컵·국가대표,
-     올림픽 포함)}. 리그·클럽 대회는 시즌이 끝난 기록까지, 국가대표 골·도움은 대회가 끝난 기록까지.
+     올림픽 포함), [2026-11-27] "club_goals"/"club_assists": 클럽 통산(국가대표 제외)}. 리그·클럽 대회는 시즌이 끝난 기록까지, 국가대표 골·도움은 대회가 끝난 기록까지.
     AI 클럽 통산은 통산 장부의 세계 범위(색인으로 상위만), 국가대표는 _intl_totals(지난해 몫 캐시)."""
+    import record_ledger as _RL
     conn = get_conn()
     try:
-        caps, goals, assists = _intl_totals(conn, None, include_olympic=False)
-        _c_all, g_all, a_all = _intl_totals(conn, None, include_olympic=True)
-        mg, ma = _my_alltime_club_totals(conn)
-        tg = _world_top_with_intl(conn, "goals", g_all, mg, top_n)
-        ta = _world_top_with_intl(conn, "assists", a_all, ma, top_n)
-        out = _record_rank_lists(conn, {"caps": caps, "goals": goals, "assists": assists,
-                                        "all_goals": tg, "all_assists": ta}, top_n)
+        _RL.wait_idle()
+
+        def build():
+            caps, goals, assists = _intl_totals(conn, None, include_olympic=False)
+            _c_all, g_all, a_all = _intl_totals(conn, None, include_olympic=True)
+            mg, ma = _my_alltime_club_totals(conn)
+            tg = _world_top_with_intl(conn, "goals", g_all, mg, top_n)
+            ta = _world_top_with_intl(conn, "assists", a_all, ma, top_n)
+            # [2026-11-27 신민용 요청] "클럽" 버튼 — 국가대표를 뺀 클럽 통산(리그 + 모든 클럽 대회)
+            cg = _world_top_with_intl(conn, "goals", {}, mg, top_n)
+            ca = _world_top_with_intl(conn, "assists", {}, ma, top_n)
+            return {k: [(r_, pid, v, None) for r_, pid, v in _record_rank_pick(t, top_n)]
+                    for k, t in {"caps": caps, "goals": goals, "assists": assists, "all_goals": tg,
+                                 "all_assists": ta, "club_goals": cg, "club_assists": ca}.items()}
+        out = _record_rows_from_picks(conn, _world_rec_cached(conn, "alltime", top_n, build))
+        # [2026-11-27 신민용 요청] 전체·클럽 표도 선수 줄 아래 커리어 기간(첫 시즌~마지막 시즌, 현역은 "~현재") | 연수
+        _attach_career_periods(conn, {k: out[k] for k in ("all_goals", "all_assists", "club_goals", "club_assists")})
         # [2026-11-23] A매치 세 표만 선수 줄 아래 국가대표 활동 기간(모든 나라 대표 소집 합산)
         _attach_intl_periods(conn, {k: out[k] for k in ("caps", "goals", "assists")}, None)
         return out
@@ -5863,6 +6157,510 @@ def get_world_season_records(top_n=RECORD_TOP_N):
             ent.sort(key=lambda e: (-e[2], e[1], e[0]))
             ranks, n = _dense_rank_cut([e[2] for e in ent], top_n)
             picks[key] = [(r_, pid, v, {"year": y}) for r_, (pid, y, v) in zip(ranks, ent[:n])]
+        out = _record_rows_from_picks(conn, picks)
+        return _attach_season_teams(conn, out, _world_season_team_of(conn))
+    finally:
+        conn.close()
+
+
+def _world_season_team_of(conn):
+    """[2026-11-29 신설, 신민용 요청: "단일 시즌 최다 득점·도움에 그 당시 클럽도"] 세계 단일 시즌(클럽·전체) 표의
+    팀 칸 — team_of(선수, 연도) → 그 해 뛴 클럽 [팀 id](시즌 중 이적하면 이적 전·후 둘, 반기 순). 국가대표는 넣지 않는다
+    (A매치 표는 팀 칸 없음). 내 선수는 _my_club_contribs의 그 해 팀들."""
+    my_teams = {}
+    for y, t, _g, _a, _k in _my_club_contribs(conn):
+        if t:
+            lst = my_teams.setdefault(y, [])
+            if t not in lst:
+                lst.append(t)
+
+    def team_of(p, y):
+        if p == MY_PLAYER_ID:
+            return my_teams.get(y, [])
+        out = []
+        for t, _h in _ai_season_team(conn, p, y):
+            if t and t not in out:
+                out.append(t)
+        return out
+    return team_of
+
+
+# ─── [2026-11-27 신설, 신민용 요청] 세계 기록 "전체 | A매치 | 클럽" 단일 시즌 · 리그·클럽 대항전 단일 시즌 ───────────
+# 세계 → 단일 시즌 최다 득점·도움에 버튼 세 개:
+#   · 클럽  = 예전 그대로(get_world_season_records — 그 해 리그 + 모든 클럽 대회).
+#   · A매치 = 대회 하나(본선형 A매치 대회 — 월드컵·대륙컵·지역컵·랭킹 평가전 등) 동안의 기록. 예선(월드컵·대륙컵
+#     예선)과 U-23 올림픽(예선·본선)은 뺀다. 기록 칸은 "2002 월드컵"처럼 연도 + 대회명.
+#   · 전체  = 그 해 클럽 기록(위 "클럽") + 그 해 국가대표 모든 경기(예선·올림픽 포함 — 세계 "역대 통산 (전체)"와 같은 범위).
+# 국가대표 골·도움은 대회가 끝나 채워진 기록까지(_intl_totals와 같은 규칙, 내 선수도 같다).
+
+
+def _my_intl_rows_done(conn):
+    """내 선수 대회별 국가대표 기록(뛴 대회만) — 골·도움은 그 대회 AI 기록이 채워진(평점 스냅샷이 된) 대회만."""
+    try:
+        mine = [r for r in _my_intl_record_rows(conn.cursor()) if r["appearances"]]
+    except Exception:
+        return []
+    tids = sorted({r["tournament_id"] for r in mine})
+    snap = set()
+    for k in range(0, len(tids), 500):
+        part = tids[k:k + 500]
+        ph = ",".join("?" * len(part))
+        snap.update(r[0] for r in conn.execute(
+            f"SELECT DISTINCT tournament_id FROM intl_squad WHERE tournament_id IN ({ph}) AND rating>0", part))
+    out = []
+    for r in mine:
+        ok = r["tournament_id"] in snap
+        out.append(dict(r, goals=(r["goals"] or 0) if ok else 0, assists=(r["assists"] or 0) if ok else 0))
+    return out
+
+
+def _intl_cur_year(conn):
+    r = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
+    return r[0] if r and r[0] is not None else 10 ** 9
+
+
+def _amatch_tournament_values(conn):
+    """A매치 단일 대회 기록 — ({(선수, 대회 id): (골, 도움)}, {대회 id: (연도, 종류, 이름)}). 예선·올림픽 제외,
+    골·도움이 하나라도 있는 줄만. 지난해까지 대회 몫은 기록 시점 키로 캐시(_intl_totals와 같은 방식)."""
+    from competition.olympics import olympic_tournament_ids
+    oly = olympic_tournament_ids(conn)
+    cy = _intl_cur_year(conn)
+    meta = {r[0]: (r[1], r[2] or "", r[3] or "") for r in conn.execute(
+        "SELECT id, year, kind, name FROM intl_tournaments").fetchall()
+        if r[0] not in oly and (r[2] or "") not in _INTL_QUAL_KINDS}
+    stamp = _record_stamp(conn)
+    vals = dict(_intl_past_bundle(conn, cy, stamp)["tourn"])   # [2026-11-27 성능] 지난해까지 몫은 묶음에서
+    cur = sorted(t for t, m in meta.items() if m[0] >= cy)
+    for k in range(0, len(cur), 500):
+        part = cur[k:k + 500]
+        ph = ",".join("?" * len(part))
+        for pid, tid, g, a in conn.execute(
+                f"SELECT player_id, tournament_id, SUM(goals), SUM(assists) FROM intl_squad "
+                f"WHERE tournament_id IN ({ph}) AND (goals>0 OR assists>0) GROUP BY player_id, tournament_id",
+                part).fetchall():
+            vals[(pid, tid)] = (g or 0, a or 0)
+    for r in _my_intl_rows_done(conn):
+        if r["tournament_id"] in meta and (r["goals"] or r["assists"]):
+            g0, a0 = vals.get((MY_PLAYER_ID, r["tournament_id"]), (0, 0))
+            vals[(MY_PLAYER_ID, r["tournament_id"])] = (g0 + r["goals"], a0 + r["assists"])
+    return vals, meta
+
+
+def _intl_year_values(conn):
+    """국가대표 모든 경기(예선·올림픽 포함)의 연도별 기록 {(선수, 연도): (골, 도움)} — 골·도움이 있는 줄만, 내 선수 포함."""
+    cy = _intl_cur_year(conn)
+    stamp = _record_stamp(conn)
+    vals = dict(_intl_past_bundle(conn, cy, stamp)["year"])   # [2026-11-27 성능] 지난해까지 몫은 묶음에서
+    cur = [r[0] for r in conn.execute("SELECT id FROM intl_tournaments WHERE year>=?", (cy,)).fetchall()]
+    ty = {r[0]: r[1] for r in conn.execute("SELECT id, year FROM intl_tournaments WHERE year>=?", (cy,)).fetchall()}
+    for k in range(0, len(cur), 500):
+        part = cur[k:k + 500]
+        ph = ",".join("?" * len(part))
+        for pid, tid, g, a in conn.execute(
+                f"SELECT player_id, tournament_id, SUM(goals), SUM(assists) FROM intl_squad "
+                f"WHERE tournament_id IN ({ph}) AND (goals>0 OR assists>0) GROUP BY player_id, tournament_id",
+                part).fetchall():
+            key = (pid, ty[tid])
+            g0, a0 = vals.get(key, (0, 0))
+            vals[key] = (g0 + (g or 0), a0 + (a or 0))
+    for r in _my_intl_rows_done(conn):
+        if r["goals"] or r["assists"]:
+            key = (MY_PLAYER_ID, r["year"])
+            g0, a0 = vals.get(key, (0, 0))
+            vals[key] = (g0 + r["goals"], a0 + r["assists"])
+    return vals
+
+
+def _amatch_record_label(year, kind, name):
+    """A매치 단일 대회 기록 칸 — "2002 월드컵"처럼 연도 + 대회명(국가 기록과 같은 대회명 규칙)."""
+    try:
+        nm = _country_result_name({"kind": kind, "year": year, "name": name})
+    except Exception:
+        nm = name or ""
+    nm = (nm or "").strip()
+    return nm if nm.startswith(str(year)) else f"{year} {nm}".strip()
+
+
+def _club_season_exact(conn, pairs):
+    """{(선수, 연도): (골, 도움)} — AI 선수 클럽 단일 시즌 값(장부 'S' 범위와 같은 값). 장부에 남아 있으면 장부(끝난 해는
+    상위만 남아 있다), 없으면 기록 표(리그 시즌 기록 + 대회별 기록 — 선수·연도 기본 키로 바로 찾는다)."""
+    out = {}
+    by_y = {}
+    for p, y in pairs:
+        if p != MY_PLAYER_ID:
+            by_y.setdefault(y, []).append(p)
+    for y, ps in by_y.items():
+        for k in range(0, len(ps), 500):
+            part = ps[k:k + 500]
+            ph = ",".join("?" * len(part))
+            for p, g, a in conn.execute(
+                    f"SELECT player_id, goals, assists FROM hist.record_totals WHERE scope='S' AND skey=? "
+                    f"AND player_id IN ({ph})", (str(int(y)), *part)).fetchall():
+                out[(p, y)] = (g or 0, a or 0)
+    for p, y in pairs:
+        if p == MY_PLAYER_ID or (p, y) in out:
+            continue
+        g = a = 0
+        r = conn.execute("SELECT goals, assists FROM hist.ai_player_season_stats WHERE player_id=? AND year=?",
+                         (p, y)).fetchone()
+        if r:
+            g, a = r[0] or 0, r[1] or 0
+        r = conn.execute("SELECT SUM(goals), SUM(assists) FROM hist.ai_player_season_stats_by_comp "
+                         "WHERE player_id=? AND year=?", (p, y)).fetchone()
+        if r:
+            g, a = g + (r[0] or 0), a + (r[1] or 0)
+        out[(p, y)] = (g, a)
+    return out
+
+
+def _season_cut(ent, top_n, extra_fn):
+    """[(선수, 정렬 연도, 값, …)] → [(순위, 선수, 값, 덧붙일 칸)] — 값 내림차순, 같은 값은 이른 시즌·선수 id 순,
+    표시 순위 Dense·자르기는 top_n 자리 동점까지(_dense_rank_cut)."""
+    ent = [e for e in ent if e[2] > 0]
+    th = _top_threshold([e[2] for e in ent], top_n)   # [2026-11-27 성능] top_n번째 값 이상만 정렬
+    if th is not None:
+        ent = [e for e in ent if e[2] >= th]
+    ent.sort(key=lambda e: (-e[2], e[1]) + tuple(e[3:]) + (e[0],))
+    ranks, n = _dense_rank_cut([e[2] for e in ent], top_n)
+    return [(r_, e[0], e[2], extra_fn(e)) for r_, e in zip(ranks, ent[:n])]
+
+
+def _world_season_all_entries(conn, ci, mine_club, intl_year, top_n):
+    """세계 단일 시즌 "전체"(클럽 + 그 해 국가대표) 후보 [(선수, 연도, 정확한 값)] — 정확한 상위 top_n(동점 포함)을 낸다.
+    장부 단일 시즌 범위('S')는 끝난 해(마지막 리그 연도보다 앞선 해)마다 상위 SEASON_KEEP위만 남아 있다(record_ledger).
+      · 끝난 해: 남은 줄은 값이 정확하고 몇 천 줄뿐이라 전부 읽는다. 지워진 (선수, 연도)의 클럽 값은 그 해
+        SEASON_KEEP번째 값 c30 미만(지워졌다 = 그 해 그보다 큰 줄이 SEASON_KEEP개 있다).
+      · 남은 해(정리 전): 줄이 다 있다 — 상위 SEASON_KEEP개 + 국가대표 기록이 있는 선수만 기본 키로 찾는다.
+    국가대표 기록만 있는 지워진 (선수, 연도)는 상한 = c30 + 국가대표 값. 정확한 값의 top_n번째 값 T보다 상한이 작으면
+    순위에 못 들어 건너뛰고, 아니면 그것만 기록 표에서 정확히 찾는다(대개 몇 개 — 예전엔 국가대표 기록 전부를 하나씩
+    찾아 40시즌 세이브에서 4초). 클럽 기록만 있는 지워진 줄은 그 해 남은 SEASON_KEEP줄보다 작아 들어올 수 없다."""
+    import heapq
+    import record_ledger as _RL
+    keep = _RL.SEASON_KEEP
+    col = "goals" if ci == 0 else "assists"
+    idx = "idx_record_totals_s_goals" if ci == 0 else "idx_record_totals_s_assists"
+    _RL.wait_idle(season=True)
+    try:
+        _r = conn.execute("SELECT MAX(year) FROM hist.record_applied WHERE part='league'").fetchone()
+        ly = int(_r[0]) if _r and _r[0] is not None else None
+    except Exception:
+        ly = None
+    club = {}                      # (선수, 연도) → 정확한 클럽 값
+    per_year = {}
+    if ly is not None:
+        for p, sk, v in conn.execute(f"SELECT player_id, skey, {col} FROM hist.record_totals "
+                                     f"WHERE scope='S' AND skey < ?", (str(ly),)).fetchall():
+            y = int(sk)
+            club[(p, y)] = v or 0
+            per_year.setdefault(y, []).append(v or 0)
+    c30 = {}
+    for y, vs in per_year.items():
+        vs = sorted((v for v in vs if v > 0), reverse=True)
+        c30[y] = vs[keep - 1] if len(vs) >= keep else 0
+    _open_sql = (f"SELECT player_id, CAST(skey AS INTEGER), {col} FROM hist.record_totals INDEXED BY {idx} "
+                 f"WHERE scope='S' AND {col} > 0" + (" AND skey >= ?" if ly is not None else "") +
+                 f" ORDER BY {col} DESC LIMIT {keep}")
+    for p, y, v in conn.execute(_open_sql, ((str(ly),) if ly is not None else ())).fetchall():
+        club[(p, y)] = v or 0
+    ub = []                        # (상한, 선수, 연도) — 끝난 해에서 지워진 줄
+    open_need = {}
+    for (p, y), v in intl_year.items():
+        if p == MY_PLAYER_ID or v[ci] <= 0 or (p, y) in club:
+            continue
+        if ly is not None and y < ly:
+            ub.append((c30.get(y, 0) + v[ci], p, y))
+        else:
+            open_need.setdefault(y, []).append(p)
+    for y, ps in open_need.items():   # 남은 해 — 줄이 다 있어 없으면 0
+        got = {}
+        for k in range(0, len(ps), 500):
+            part = ps[k:k + 500]
+            ph = ",".join("?" * len(part))
+            got.update(conn.execute(f"SELECT player_id, {col} FROM hist.record_totals WHERE scope='S' AND skey=? "
+                                    f"AND player_id IN ({ph})", (str(int(y)), *part)).fetchall())
+        for p in ps:
+            club[(p, y)] = got.get(p) or 0
+    tot = {key: v + (intl_year.get(key, (0, 0))[ci] or 0) for key, v in club.items()}
+    for y in set(mine_club) | {y for (p, y) in intl_year if p == MY_PLAYER_ID}:
+        tot[(MY_PLAYER_ID, y)] = mine_club.get(y, (0, 0))[ci] + intl_year.get((MY_PLAYER_ID, y), (0, 0))[ci]
+
+    def _tenth():
+        vals = [v for v in tot.values() if v > 0]
+        return heapq.nlargest(top_n, vals)[-1] if len(vals) >= top_n else 0
+
+    ub.sort(key=lambda t: -t[0])
+    i = 0
+    while i < len(ub):
+        t = _tenth()
+        if ub[i][0] < t:
+            break
+        batch = [(p, y) for _u, p, y in ub[i:i + 200] if _u >= t]
+        i += 200
+        ex = _club_season_exact(conn, batch)
+        for key in batch:
+            tot[key] = (ex.get(key, (0, 0))[ci] or 0) + (intl_year.get(key, (0, 0))[ci] or 0)
+    return [(p, y, v) for (p, y), v in tot.items()]
+
+
+def get_world_season_records_ex(top_n=RECORD_TOP_N):
+    """[2026-11-27 신설, 신민용 요청] 세계 단일 시즌 "전체"·"A매치" 표 — {"season_all_goals", "season_all_assists",
+    "season_amatch_goals", "season_amatch_assists"}(_record_rank_lists 행 + "year", A매치는 "year_label"도 —
+    "2002 월드컵"). "클럽"은 get_world_season_records. 전체 표는 장부 단일 시즌 채우기가 끝나기 전이면 "pending"."""
+    import record_ledger as _RL
+    conn = get_conn()
+    try:
+        if _RL.season_ready(conn):
+            _RL.wait_idle(season=True)
+            picks = _world_rec_cached(conn, "season_ex", top_n, lambda: _world_season_ex_picks(conn, top_n))
+            out = _record_rows_from_picks(conn, picks)
+        else:
+            picks = _world_season_ex_picks(conn, top_n)
+            out = _record_rows_from_picks(conn, picks)
+            out["pending_all"] = True
+        # [2026-11-29 신민용 요청] "전체" 표에 그 당시 클럽 — A매치 표는 국적이 곧 팀이라 뺀다.
+        _team_of = _world_season_team_of(conn)
+        _attach_season_teams(conn, {k: out[k] for k in ("season_all_goals", "season_all_assists") if k in out},
+                             _team_of)
+        return out
+    finally:
+        conn.close()
+
+
+def _world_season_ex_picks(conn, top_n):
+    """get_world_season_records_ex의 순위 계산(이름 붙이기 전) — 장부 단일 시즌 채우기 전이면 전체 표는 빈 목록."""
+    import record_ledger as _RL
+    picks = {}
+    tv, meta = _amatch_tournament_values(conn)
+    for key, ci in (("season_amatch_goals", 0), ("season_amatch_assists", 1)):
+        ent = [(p, meta[t][0], v[ci], t) for (p, t), v in tv.items() if t in meta]
+        picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1], "year_label": _amatch_record_label(*meta[e[3]])})
+    pending = not _RL.season_ready(conn)
+    if pending:
+        picks["season_all_goals"] = picks["season_all_assists"] = []
+    else:
+        mine = {}
+        for y, _t, g, a, _k in _my_club_contribs(conn):
+            m = mine.setdefault(y, [0, 0])
+            m[0] += g
+            m[1] += a
+        mine = {y: tuple(v) for y, v in mine.items()}
+        iy = _intl_year_values(conn)
+        for key, ci in (("season_all_goals", 0), ("season_all_assists", 1)):
+            ent = _world_season_all_entries(conn, ci, mine, iy, top_n)
+            picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1]})
+    return picks
+
+
+def _team_names(conn, tids):
+    tids = sorted({t for t in tids if t})
+    out = {}
+    for k in range(0, len(tids), 500):
+        part = tids[k:k + 500]
+        ph = ",".join("?" * len(part))
+        out.update({r[0]: r[1] for r in conn.execute(f"SELECT id, name FROM teams WHERE id IN ({ph})", part)})
+    return out
+
+
+def _attach_season_teams(conn, lists, team_of):
+    """단일 시즌 표 행에 "team_at"(그 시즌 그 기록을 낸 팀 이름, 둘이면 " / ")을 붙인다. team_of(선수, 연도) → [팀 id]."""
+    want = {}
+    for rows in lists.values():
+        for r in rows:
+            k = (r["player_id"], r.get("year"))
+            if k not in want:
+                want[k] = team_of(*k)
+    names = _team_names(conn, [t for ts in want.values() for t in ts])
+    for rows in lists.values():
+        for r in rows:
+            ts = want.get((r["player_id"], r.get("year"))) or []
+            r["team_at"] = " / ".join(names.get(t, "?") for t in ts) or "-"
+    return lists
+
+
+def _ai_season_team(conn, p, y):
+    """AI 선수의 그 해 [(팀, 조각 반기)] — 시즌 중 이적생은 반기 조각 팀들(반기 순), 아니면 시즌을 마친 팀 하나."""
+    try:
+        pcs = conn.execute("SELECT team_id, half FROM hist.ai_player_season_team_stats WHERE year=? AND player_id=? "
+                           "ORDER BY half", (y, p)).fetchall()
+    except Exception:
+        pcs = []
+    if pcs:
+        return [(r[0], r[1]) for r in pcs]
+    r = conn.execute("SELECT team_id FROM hist.ai_player_season_stats WHERE player_id=? AND year=?", (p, y)).fetchone()
+    return [(r[0], 0)] if r and r[0] else []
+
+
+def get_league_season_records(country, tier, top_n=RECORD_TOP_N):
+    """[2026-11-27 신설, 신민용 요청] 리그 단일 시즌 최다 득점·도움 — {"season_goals", "season_assists"}
+    (_record_rank_lists 행 + "year" + "team_at"). 한 줄 = 선수 한 명의 그 리그 한 시즌. 리그 경기만(국내컵·하위컵·
+    클럽 대항전·국가대표 제외 — K리그면 코리아컵 제외), 그 시즌에 실제로 뛴 리그·부수 기준(리그 통산 기록과 같은 귀속 —
+    시즌 중 같은 리그 안에서 이적하면 두 팀 합산, 다른 리그로 가면 각 리그에 따로). AI는 장부 리그 단일 시즌 범위,
+    내 선수는 시즌·팀별 리그 기록. 팀 칸 = 그 시즌 그 리그에서 뛴 팀."""
+    import record_ledger as _RL
+    conn = get_conn()
+    try:
+        cid = _league_record_country_id(conn, country)
+        if cid is None or tier is None:
+            return {"season_goals": [], "season_assists": []}
+        if not _RL.season2_ready(conn):
+            return {"season_goals": [], "season_assists": [], "pending": True}
+        tier = int(tier)
+        cells = _RL.top_cells(conn, _RL.SCOPE_LSEASON, f"{cid}:{tier}")
+        lt = {lid: (c_, t_) for lid, c_, t_ in conn.execute("SELECT id, country_id, tier FROM leagues").fetchall()}
+        mine, my_teams = {}, {}
+        for y, t, gg, aa, k in _my_club_contribs(conn):
+            if k == "league" and lt.get(_team_year_league_id(conn, t, y)) == (cid, tier):
+                m = mine.setdefault(y, [0, 0])
+                m[0] += gg
+                m[1] += aa
+                my_teams.setdefault(y, [])
+                if t not in my_teams[y]:
+                    my_teams[y].append(t)
+        picks = {}
+        for key, ci in (("season_goals", 0), ("season_assists", 1)):
+            ent = [(p, y, (g, a)[ci]) for p, y, g, a in cells]
+            ent += [(MY_PLAYER_ID, y, v[ci]) for y, v in mine.items()]
+            picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1]})
+        out = _record_rows_from_picks(conn, picks)
+
+        def team_of(p, y):
+            if p == MY_PLAYER_ID:
+                return my_teams.get(y, [])
+            ts = [t for t, _h in _ai_season_team(conn, p, y)]
+            inl = [t for t in ts if lt.get(_team_year_league_id(conn, t, y)) == (cid, tier)]
+            return inl or ts[-1:]
+        return _attach_season_teams(conn, out, team_of)
+    finally:
+        conn.close()
+
+
+def get_club_comp_season_records(continent, comp, top_n=RECORD_TOP_N):
+    """[2026-11-27 신설, 신민용 요청] 클럽 대항전(대륙 × 챔피언스/유로파/컨퍼런스) 단일 시즌 최다 득점·도움 —
+    {"season_goals", "season_assists"}(_record_rank_lists 행 + "year" + "team_at"). 그 대회 경기만, 대회를 뛴 팀 기준
+    (클럽 대항전 통산 기록과 같은 귀속 — 시즌 중 이적생은 이적 전 팀). AI는 장부 클럽 대항전 단일 시즌 범위, 내 선수는
+    경기 실측(AI 대회 기록이 저장된 해까지)."""
+    import record_ledger as _RL
+    conn = get_conn()
+    try:
+        if not _RL.season2_ready(conn):
+            return {"season_goals": [], "season_assists": [], "pending": True}
+        cells = _RL.top_cells(conn, _RL.SCOPE_XSEASON, f"{continent}:{comp}")
+        mine, my_teams = {}, {}
+        if comp in _RL.CC_KINDS:
+            try:
+                cy = _intl_cur_year(conn)
+                for y, tid, gg, aa in conn.execute(
+                        f"SELECT t.year, m.my_team_id, COALESCE(SUM(m.my_goals),0), COALESCE(SUM(m.my_assists),0) "
+                        f"FROM {comp}_matches m JOIN {comp}_tournaments t ON m.tournament_id = t.id "
+                        f"WHERE m.my_played = 1 AND t.continent = ? GROUP BY t.year, m.my_team_id",
+                        (continent,)).fetchall():
+                    if y < cy or _record_part_applied(conn, y, "comp:cl"):
+                        m = mine.setdefault(y, [0, 0])
+                        m[0] += gg
+                        m[1] += aa
+                        if tid:
+                            my_teams.setdefault(y, [])
+                            if tid not in my_teams[y]:
+                                my_teams[y].append(tid)
+            except Exception:
+                pass
+        picks = {}
+        for key, ci in (("season_goals", 0), ("season_assists", 1)):
+            ent = [(p, y, (g, a)[ci]) for p, y, g, a in cells]
+            ent += [(MY_PLAYER_ID, y, v[ci]) for y, v in mine.items()]
+            picks[key] = _season_cut(ent, top_n, lambda e: {"year": e[1]})
+        out = _record_rows_from_picks(conn, picks)
+
+        def team_of(p, y):
+            if p == MY_PLAYER_ID:
+                return my_teams.get(y, [])
+            pcs = _ai_season_team(conn, p, y)
+            first = [t for t, h in pcs if h == 1]   # 챔스류는 상반기 대회 — 이적생은 이적 전 팀(장부 귀속과 같다)
+            return first or [t for t, _h in pcs][-1:]
+        return _attach_season_teams(conn, out, team_of)
+    finally:
+        conn.close()
+
+
+# [2026-11-27 신설, 신민용 요청: "기록에 국제대회 버튼 — 안에 지금은 월드컵만, 월드컵 최다 출전·득점·도움 + 단일
+# 대회 최다 득점·도움"] 본선만(예선 제외). 대회 종류 키 → intl_tournaments.kind.
+# [2026-11-27 추가, 신민용 요청: "각각 네이션스 리그들까지 — 내용은 월드컵이랑 같게"] 대륙별 네이션스컵(국가대표
+# 대륙컵 — kind='continent', 대회 이름으로 구분)을 하나씩. 유로(EURO)는 세계기록실에서 지역컵 쪽이라 넣지 않는다
+# (list_continental_cup_names와 같다). 키 "nc:<대회 이름>".
+INTL_CUP_RECORD_KINDS = (("world", "월드컵"),
+                         ("nc:유럽 네이션스컵", "유럽 네이션스컵"), ("nc:남북미 대륙컵", "남북미 대륙컵"),
+                         ("nc:아시안컵", "아시안컵"), ("nc:아프리카 네이션스컵", "아프리카 네이션스컵"))
+
+
+def _intl_cup_tournaments(conn, kind):
+    """기록 대회 키 → {대회 id: 연도} — "world"(월드컵 본선) 또는 "nc:<이름>"(그 이름의 대륙 네이션스컵 본선)."""
+    if kind.startswith("nc:"):
+        rows = conn.execute("SELECT id, year FROM intl_tournaments WHERE kind='continent' AND name=?",
+                            (kind[3:],)).fetchall()
+    else:
+        rows = conn.execute("SELECT id, year FROM intl_tournaments WHERE kind=?", (kind,)).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
+def get_intl_cup_records(kind="world", top_n=RECORD_TOP_N):
+    """국가대표 본선 대회(kind — 지금은 'world' 월드컵) 기록 — {"caps", "goals", "assists"}(통산 — 행에 "count" =
+    참여 횟수: 최종 명단에 든 대회 수, 안 뛴 대회 포함) + {"season_goals", "season_assists"}(대회 하나 — 행에 "year").
+    국적 칸 = 그 대회에서 뛴 나라(통산 표는 마지막으로 뛴 나라). 출전 = 실제로 뛴 경기(교체 포함), 골·도움은 대회가
+    끝나 채워진 기록까지(내 선수도 같은 규칙 — _intl_totals). 1~top_n위(Dense 표시, top_n 자리 동점까지)."""
+    conn = get_conn()
+    try:
+        tinfo = _intl_cup_tournaments(conn, kind)
+        caps, goals, assists, cnt, last_c = {}, {}, {}, {}, {}
+        single = []   # (선수, 연도, 대회, 골, 도움, 나라)
+        tids = sorted(tinfo)
+        for k in range(0, len(tids), 500):
+            part = tids[k:k + 500]
+            ph = ",".join("?" * len(part))
+            for tid, pid, ctry, ap, g, a in conn.execute(
+                    f"SELECT tournament_id, player_id, country, SUM(appearances), SUM(goals), SUM(assists) FROM intl_squad "
+                    f"WHERE tournament_id IN ({ph}) GROUP BY tournament_id, player_id", part).fetchall():
+                ap, g, a = ap or 0, g or 0, a or 0
+                y = tinfo[tid]
+                cnt[pid] = cnt.get(pid, 0) + 1
+                if ap > 0:
+                    caps[pid] = caps.get(pid, 0) + ap
+                    goals[pid] = goals.get(pid, 0) + g
+                    assists[pid] = assists.get(pid, 0) + a
+                if pid not in last_c or y >= last_c[pid][0]:
+                    last_c[pid] = (y, ctry or "")
+                if g or a:
+                    single.append((pid, y, tid, g, a, ctry or ""))
+        try:   # 내 선수 — 뽑힌 대회(my_selected)는 참여, 골·도움은 AI 기록이 채워진 대회만
+            mine = [r for r in _my_intl_record_rows(conn.cursor()) if r["tournament_id"] in tinfo]
+            done = {r["tournament_id"] for r in _my_intl_rows_done(conn)} if mine else set()
+            snap_rows = {r["tournament_id"]: r for r in _my_intl_rows_done(conn)} if mine else {}
+            for r in mine:
+                tid, y = r["tournament_id"], tinfo[r["tournament_id"]]
+                cnt[MY_PLAYER_ID] = cnt.get(MY_PLAYER_ID, 0) + 1
+                if r["appearances"]:
+                    sr = snap_rows.get(tid) if tid in done else None
+                    g, a = (sr["goals"], sr["assists"]) if sr else (0, 0)
+                    caps[MY_PLAYER_ID] = caps.get(MY_PLAYER_ID, 0) + r["appearances"]
+                    goals[MY_PLAYER_ID] = goals.get(MY_PLAYER_ID, 0) + g
+                    assists[MY_PLAYER_ID] = assists.get(MY_PLAYER_ID, 0) + a
+                    if g or a:
+                        single.append((MY_PLAYER_ID, y, tid, g, a, r["country"] or ""))
+                if MY_PLAYER_ID not in last_c or y >= last_c[MY_PLAYER_ID][0]:
+                    last_c[MY_PLAYER_ID] = (y, r["country"] or "")
+        except Exception:
+            pass
+
+        def _x(pid):
+            d = {"count": cnt.get(pid, 0)}
+            if last_c.get(pid, (0, ""))[1]:
+                d["nationality"] = last_c[pid][1]
+            return d
+        picks = {}
+        for key, tot in (("caps", caps), ("goals", goals), ("assists", assists)):
+            picks[key] = [(r_, pid, v, _x(pid)) for r_, pid, v in _record_rank_pick(tot, top_n)]
+        for key, ci in (("season_goals", 3), ("season_assists", 4)):
+            ent = [(e[0], e[1], e[ci], e[2], e[5]) for e in single if e[ci] > 0]
+            picks[key] = _season_cut(ent, top_n, lambda e: dict({"year": e[1]}, **({"nationality": e[4]} if e[4] else {})))
         return _record_rows_from_picks(conn, picks)
     finally:
         conn.close()
@@ -6124,7 +6922,7 @@ def get_club_player_records(team_id, top_n=RECORD_TOP_N):
         conn.close()
 
 
-def _club_season_values(conn, team_id, pids):
+def _club_season_values(conn, team_id, pids, league_out=None):
     """[2026-11-24] {(선수, 연도): [골, 도움]} — AI 선수 pids가 그 클럽에서 쌓은 시즌별 기록(모든 클럽 공식전).
     통산 장부 클럽 범위('C')와 같은 귀속 규칙(record_ledger.compute_from_hist):
       · 리그: 그 해 반기 조각(hist.ai_player_season_team_stats)이 있는 선수는 조각의 팀, 없으면 시즌을 마친 팀.
@@ -6136,6 +6934,15 @@ def _club_season_values(conn, team_id, pids):
     fh = set(_RL.FIRST_HALF_COMPS)
     out = {}
     ai = sorted({int(p) for p in pids if p is not None and p != MY_PLAYER_ID})
+    # [2026-11-27 성능] 반기 조각 표는 기본 키가 (연도, 선수, 팀)이라 "선수 IN (…)"이 500명마다 표 전체 읽기였다.
+    # 이 팀 조각만 팀 색인(idx_apsts_team_year)으로 한 번 읽는다 — 결과는 같다: 이 팀 몫 리그 기록은 이 팀 조각뿐이고,
+    # 조각이 있는 (선수, 연도)의 상반기 팀은 이 팀 상반기 조각이면 이 팀, 이 팀 하반기 조각이면 다른 팀(한 해 두 조각).
+    _OTHER = object()
+    team_pcs = {}
+    for pid, y, hf, g, a in conn.execute(
+            "SELECT player_id, year, half, COALESCE(goals,0), COALESCE(assists,0) "
+            "FROM hist.ai_player_season_team_stats WHERE team_id=?", (team_id,)).fetchall():
+        team_pcs.setdefault(pid, []).append((y, hf, g, a))
     for k in range(0, len(ai), 500):
         part = ai[k:k + 500]
         ph = ",".join("?" * len(part))
@@ -6144,21 +6951,29 @@ def _club_season_values(conn, team_id, pids):
                 f"SELECT player_id, year, team_id, COALESCE(goals,0), COALESCE(assists,0) "
                 f"FROM hist.ai_player_season_stats WHERE player_id IN ({ph})", part).fetchall():
             final[(pid, y)] = (t, g, a)
-        for pid, y, t, hf, g, a in conn.execute(
-                f"SELECT player_id, year, team_id, half, COALESCE(goals,0), COALESCE(assists,0) "
-                f"FROM hist.ai_player_season_team_stats WHERE player_id IN ({ph})", part).fetchall():
-            pieced.add((pid, y))
-            if hf == 1:
-                half1[(pid, y)] = t
-            if t == team_id:
+        for pid in part:
+            for y, hf, g, a in team_pcs.get(pid, ()):
+                pieced.add((pid, y))
+                if hf == 1:
+                    half1[(pid, y)] = team_id
+                elif (pid, y) not in half1:
+                    half1[(pid, y)] = _OTHER
                 v = out.setdefault((pid, y), [0, 0])
                 v[0] += g
                 v[1] += a
+                if league_out is not None and (g or a):   # [2026-11-27] 리그 몫만 따로(구단 기록 "리그" 버튼)
+                    lv = league_out.setdefault((pid, y), [0, 0])
+                    lv[0] += g
+                    lv[1] += a
         for key, (t, g, a) in final.items():
             if key not in pieced and t == team_id:
                 v = out.setdefault(key, [0, 0])
                 v[0] += g
                 v[1] += a
+                if league_out is not None and (g or a):
+                    lv = league_out.setdefault(key, [0, 0])
+                    lv[0] += g
+                    lv[1] += a
         for pid, y, comp, g, a in conn.execute(
                 f"SELECT player_id, year, competition, COALESCE(goals,0), COALESCE(assists,0) "
                 f"FROM hist.ai_player_season_stats_by_comp WHERE player_id IN ({ph})", part).fetchall():
@@ -6186,15 +7001,21 @@ def get_club_season_records(team_id, top_n=RECORD_TOP_N):
     try:
         tid = int(team_id)
         g, a = _RL.scope_totals(conn, _RL.SCOPE_CLUB, str(tid))
-        vals = _club_season_values(conn, tid, set(g) | set(a))
+        lvals = {}   # [2026-11-27 신민용 요청] "리그" 버튼 — 그 시즌 그 클럽 소속 리그 경기 골·도움만
+        vals = _club_season_values(conn, tid, set(g) | set(a), league_out=lvals)
         for y, t, gg, aa, _k in _my_club_contribs(conn):
             if t == tid and (gg or aa):
                 v = vals.setdefault((MY_PLAYER_ID, y), [0, 0])
                 v[0] += gg
                 v[1] += aa
+                if _k == "league":
+                    lv = lvals.setdefault((MY_PLAYER_ID, y), [0, 0])
+                    lv[0] += gg
+                    lv[1] += aa
         picks = {}
-        for key, ci in (("season_goals", 0), ("season_assists", 1)):
-            ent = sorted(((pid, y, v[ci]) for (pid, y), v in vals.items() if v[ci] > 0),
+        for key, ci, src in (("season_goals", 0, vals), ("season_assists", 1, vals),
+                             ("season_league_goals", 0, lvals), ("season_league_assists", 1, lvals)):
+            ent = sorted(((pid, y, v[ci]) for (pid, y), v in src.items() if v[ci] > 0),
                          key=lambda e: (-e[2], e[1], e[0]))
             ranks, n = _dense_rank_cut([e[2] for e in ent], top_n)
             picks[key] = [(r_, pid, v, {"year": y}) for r_, (pid, y, v) in zip(ranks, ent[:n])]
@@ -6602,7 +7423,9 @@ def _get_category_awards(year, category, competition=None, award_kind=None,
                   -- 골 식별자도 같이 읽어 아래에서 슛 설명을 붙인다.
                   goal_event_id,
                   -- [2026-10] 베스트 11 가변 포메이션(예전 행은 NULL → 화면이 4-3-3에 배치).
-                  xi_formation, xi_slot
+                  xi_formation, xi_slot,
+                  -- [2026-11-29] 골든글러브 v3.2 행(xi_formation='gg_v3')의 세부 점수 칸(golden_glove.award_fields).
+                  team_trophy, national_trophy, individual_trophy, score_trophy, score_position_adj
            FROM hist.season_individual_awards
            WHERE year=? AND category=?"""
     params = [year, category]
@@ -6832,7 +7655,9 @@ def get_cup_awards(year, kind=None, country=None, award_kind=None):
                   stat_saves, stat_goals_conceded,
                   team_name, nationality, nat_flag, league_country,
                   -- [2026-10] 베스트 11 가변 포메이션(예전 행은 NULL → 화면이 4-3-3에 배치).
-                  xi_formation, xi_slot
+                  xi_formation, xi_slot,
+                  -- [2026-11-29] 골든글러브 v3.2 행(xi_formation='gg_v3')의 세부 점수 칸(golden_glove.award_fields).
+                  team_trophy, national_trophy, individual_trophy, score_trophy, score_position_adj
            FROM hist.season_individual_awards
            WHERE year=? AND category IN ('cup','lower_cup')"""
     params = [year]
@@ -7985,6 +8810,17 @@ def get_intl_callup_pool(tournament_id, country_name):
         _role_mode = bool(rows)
     except Exception:
         rows = []
+    # [2026-11-29 버그수정, 신민용 리포트: "1990 일본 대표팀 후보 라인을 누르면 플레이어 이름만 뜬다"]
+    # 지금 선발기(intl_squad_v4)는 선발 그룹별 후보 라인을 채우지 않는다(후보군은 예전 표 intl_callup_pool에만
+    # 저장) — 그런데 내 줄·부상 대체·측면 보정·승계 보충 줄은 따로 들어가서, 그 몇 줄만 있는 표를 "후보 라인
+    # 있음"으로 보고 75명 후보군 대신 1명만 보여 줬다. 선발 때 저장된 AI 후보 줄이 하나라도 있을 때만 이 표를
+    # 쓰고, 아니면 예전 표로 보여 주며 내 줄(점수 포함)은 그 표의 내 그룹에 끼워 넣는다.
+    _PATCH_VIAS = ("injury_fill", "side_fix", "inherit_fill", "me_noscore")
+    _my_role_rows = []
+    if _role_mode and not any(r["player_id"] != MY_PLAYER_ID and (r.get("via") or "") not in _PATCH_VIAS
+                              for r in rows):
+        _my_role_rows = [r for r in rows if r["player_id"] == MY_PLAYER_ID]
+        rows, _role_mode = [], False
     if not rows:
         try:
             rows = [dict(r) for r in c.execute(
@@ -8016,6 +8852,32 @@ def get_intl_callup_pool(tournament_id, country_name):
                              "score": None, "position": _mpos, "fit": 1.0, "via": "me_noscore"})
             except Exception:
                 pass
+    elif rows and not any(r["player_id"] == MY_PLAYER_ID for r in rows):
+        # [2026-11-29] 예전 표(주포 기준 그룹)로 보여 줄 때도 내가 이 대회에 뽑혔으면 내 주포 그룹에 넣는다 —
+        # 선발 점수가 남아 있으면(내 후보 라인 줄) 그 점수 순서 자리에, 없으면 그 그룹 맨 끝에 점수 없이.
+        try:
+            _me_entry = _my_intl_squad_entry(conn, tournament_id, country_name)
+        except Exception:
+            _me_entry = None
+        if _me_entry or _my_role_rows:
+            from intl_engine import _INTL_CALLUP_BUCKET_OF
+            _src = _my_role_rows[0] if _my_role_rows else None
+            _mpos = (_src or {}).get("position") or ""
+            if not _mpos:
+                _mp = conn.execute("SELECT position FROM my_player WHERE id=1").fetchone()
+                _mpos = (_mp["position"] if _mp else "") or "CM"
+            _b = _INTL_CALLUP_BUCKET_OF.get(_mpos, "CM")
+            _sc = (_src or {}).get("score")
+            _same = [r for r in rows if r["bucket"] == _b]
+            if _sc is not None:
+                _rk = 1 + sum(1 for r in _same if (r["score"] or 0) > _sc)
+                for r in _same:
+                    if r["rank"] >= _rk:
+                        r["rank"] += 1
+            else:
+                _rk = 1 + max([r["rank"] for r in _same] or [0])
+            rows.append({"bucket": _b, "rank": _rk, "player_id": MY_PLAYER_ID, "score": _sc,
+                         "position": _mpos, "via": "" if _sc is not None else "me_noscore"})
     if not rows:
         conn.close()
         return []
@@ -8321,6 +9183,31 @@ def _players_club_at(conn, player_ids, year, week):
             out[pid] = dict(tinfo[tid], team_id=tid)
         elif retired_name.get(pid):
             out[pid] = {"team_id": tid, "club": retired_name[pid], "club_tier": None, "club_country": None}
+    # [2026-11-29 신민용 요청] 그때 소속이 가상 유스(리그 없는 "리버풀 유스" 행)면 "리버풀 U-21"처럼 — 규칙은
+    # virtual_youth.display_label(U-18/U-21 나눔이 켜져 있으면 그 시점 나이로).
+    try:
+        import virtual_youth as _vy
+        _vset = _vy.vids(conn)
+        _yp = [pid for pid, d in out.items() if d.get("team_id") in _vset]
+        if _yp:
+            _age_then = {}
+            import constants as _Cvy
+            if getattr(_Cvy, "VY_GEN_V3", False):
+                _cy = get_current_game_year()
+                ph = ",".join("?" * len(_yp))
+                for r in conn.execute(f"SELECT id, age FROM ai_players WHERE id IN ({ph})", _yp):
+                    if r["age"] is not None and _cy is not None:
+                        _age_then[r["id"]] = int(r["age"]) - max(0, int(_cy) - int(year))
+                for r in conn.execute(f"SELECT id, age, retirement_year FROM ai_players_retired "
+                                      f"WHERE id IN ({ph})", _yp):
+                    if r["age"] is not None and r["retirement_year"] is not None and r["id"] not in _age_then:
+                        _age_then[r["id"]] = int(r["age"]) - max(0, int(r["retirement_year"]) - int(year))
+            for pid in _yp:
+                _lb = _vy.display_label(conn, out[pid]["team_id"], _age_then.get(pid))
+                if _lb:
+                    out[pid] = dict(out[pid], club=_lb)
+    except Exception:
+        pass
     return out
 
 
@@ -8992,11 +9879,16 @@ def get_country_tournament_squad(tournament_id, country_name):
         slot_by_id = {}
     placeholders = ",".join("?" * len(ids))
     prows = c.execute(
+        # [2026-11-29 버그수정, 신민용 리포트: "1992 U-23 잉글랜드 주전이 10명으로 뜬다"] 예전엔 teams→leagues→
+        # countries를 INNER JOIN해서, 지금 리그가 없는 팀(가상 유스 — "리버풀 유스" 등, league_id 없음)에 있는
+        # 현역 선수가 통째로 빠졌다(은퇴 선수 폴백에도 안 걸림). 팀·리그·나라는 LEFT JOIN으로, 나라는 리그가
+        # 없으면 팀 나라로. 화면 소속은 어차피 아래에서 소집 당시 소속으로 바뀐다.
         f"""SELECT ap.id, ap.name, ap.position, ap.ovr, ap.age,
-                   t.name AS club, t.current_tier AS club_tier, cn.name AS club_country,
+                   t.name AS club, t.current_tier AS club_tier, COALESCE(cn.name, tcn.name) AS club_country,
                    l.name AS club_league
-            FROM ai_players ap JOIN teams t ON ap.team_id=t.id
-            JOIN leagues l ON t.league_id=l.id JOIN countries cn ON l.country_id=cn.id
+            FROM ai_players ap LEFT JOIN teams t ON ap.team_id=t.id
+            LEFT JOIN leagues l ON t.league_id=l.id LEFT JOIN countries cn ON l.country_id=cn.id
+            LEFT JOIN countries tcn ON t.country_id=tcn.id
             WHERE ap.id IN ({placeholders})""", ids).fetchall()
     squad = [dict(r) for r in prows]
 
@@ -9924,6 +10816,9 @@ def clear_team_history_cache():
     # [2026-11-22] A매치 기록 캐시도 비운다 — 기록 시점 키(_record_stamp)가 연도·건수라 새 판이 우연히 같은 값이면
     # 이전 판 순위가 보일 수 있다.
     _AMATCH_PAST_CACHE.clear()
+    _INTL_PAST_BUNDLE.clear()    # [2026-11-27] 세계 단일 시즌 전체·A매치·통산 국가대표 묶음도 같은 이유
+    _WORLD_REC_CACHE.clear()     # [2026-11-27] 세계 기록 순위 캐시
+    _YOUTH_ALUMNI_CACHE.clear()  # [2026-11-27] 선수 검색 유스 출신 집합
 
 
 # [2026-10 18번, 신민용 요청: "승격 플레이오프에 들어갔던 팀은 [승격 플레이오프 탈락](귤색),

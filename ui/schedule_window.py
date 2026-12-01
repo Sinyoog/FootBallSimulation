@@ -514,7 +514,13 @@ class ScheduleWindow(QDialog):
             for t in ts:
                 _short = self._intl_short_name(t)
                 for _lbl, _mode, _stage in stages:
-                    label = f"{_short} · {_lbl}" if multi else _lbl
+                    # [2026-11-29 신민용 요청: "조별리그·본선에도 대회명을 붙여 — 월드컵 조별리그 | 월드컵 본선,
+                    # 아시안컵 조별리그 | 아시안컵 본선. 국제대회는 한 칸에 모이니까"] 본선 대회는 대회가 하나여도
+                    # 항상 "대회명 단계"로 붙인다. 예선은 예전 그대로(둘 이상일 때만 "대회명 · 단계").
+                    if not is_qual:
+                        label = f"{_short} {_lbl}"
+                    else:
+                        label = f"{_short} · {_lbl}" if multi else _lbl
                     subs.append((label, (lambda tid=t["id"], m=_mode, sg=_stage, q=is_qual:
                                          self._make_intl_tab(m, qual=q, stage=sg, tid=tid)), False))
         subs.append(("랭킹 평가전", lambda: self._make_intl_tab(

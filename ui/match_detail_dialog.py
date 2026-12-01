@@ -1462,8 +1462,17 @@ class MatchDetailDialog(QDialog):
             win.raise_()
             win.activateWindow()
             return
-        from ui.world_browser_window import WorldBrowserWindow
+        from ui.world_browser_window import WorldBrowserWindow, STYLE as _WB_STYLE
         win = WorldBrowserWindow(self, open_player_id=player_id)
+        # [2026-11-29 버그수정, 신민용 리포트: "로그 → 경기 상세 → 라인업 평점에서 선수를 누르면 세계 기록실이
+        # 원래보다 크게 뜬다"] Qt 스타일시트는 부모를 따라 자식 창에도 내려간다. 평소(메인 메뉴·포메이션)에 여는
+        # 기록실은 가운데 패널(CenterPanel) 아래에서 만들어져 그 패널의 기본 규칙(CENTER_STYLE의
+        # "QWidget { 배경 #1e1e1e; 글자색 #ccc; font-size:12px }")을 물려받는데, 경기 상세는 로그 패널에서 열려
+        # 그 규칙이 없다 — 그래서 글자 크기를 따로 안 정한 칸이 전부 시스템 기본 글꼴 크기로 그려져 화면이 커
+        # 보였다. 같은 기본 규칙을 이 창에 직접 깔아 평소와 똑같이 보이게 한다(기록실 자체 STYLE 규칙이 더
+        # 구체적이라 그대로 우선한다).
+        win.setStyleSheet("QWidget { background-color: #1e1e1e; color: #cccccc; font-size: 12px; }\n"
+                          + _WB_STYLE)
         win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         win.finished.connect(self._on_world_browser_closed)
         self._world_browser_win = win

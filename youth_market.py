@@ -37,6 +37,7 @@ TYPE_EXT = "유스 외부 데뷔"
 DISP_SALE = "유스 진출 밀림 이적"
 DISP_LOAN = "유스 진출 밀림 임대"
 DISP_FREE = "유스 진출 밀림 자유 이적"
+TYPE_REL_FREE = "유스 진로 판정 자유 이적"   # [2026-11-27] 19세 진로 판정에서 U-21 잔류 제외 → 진로 시장 실패 → 자유 이적
 STATS = collections.Counter()     # 계측(측정 도구가 읽는다)
 EVENTS = []                       # (연도, 선수, 나이, OVR, 출신 유스팀, 받은 팀, 지역, 방식) — 측정 도구가 읽고 비운다
 
@@ -88,6 +89,8 @@ def _run(cur, year):
     meta = {}
     gc = {}
     kids = collections.defaultdict(list)
+    gap_fill = bool(getattr(_C, "VY_V3_MKT_GAP_FILL", False))
+    lg_tiers = {(cn, (tier or 1)) for _t, tier, cn, _ct, _n, _f, _c, _p in rows}
     for tid, tier, cn, ct, tname, f, cls, par in rows:
         if tid in mil or cls == _VY.STATUS:
             continue
@@ -106,6 +109,18 @@ def _run(cur, year):
         if hi_fl is not None:
             # [2026-11-27 확정] 위쪽 한도 = min(리그 상한 + MKT_HI, 리그 하한 + VY_V3_MKT_HI_FLOOR)
             hi = min(hi, (fl if fl is not None else 40) + int(hi_fl) - hi_m)
+        if gap_fill and tier > 1 and (cn, tier - 1) in lg_tiers:
+            # [2026-11-27 신민용+GPT — VY_V3_MKT_GAP_FILL] 같은 나라 바로 위 리그 하한 − 4까지 넓혀 리그 사이 공백을 없앤다
+            # (위 리그 허용 하한이 그 하한 − 3이라 정확히 맞닿는다)
+            fu = _VY._v3_floor(cn, ct, tier - 1)
+            if fu is not None:
+                cap4 = getattr(_C, "VY_V3_MKT_GAP_FILL_MAX", 4)
+                new = fu - 4 - hi_m
+                if cap4 is not None:
+                    # [2026-11-27 확정] 넓히는 폭은 기존 상한 + VY_V3_MKT_GAP_FILL_MAX까지만 — 리그 표에 원래 있는 큰 공백
+                    # (B급 3부 하한 56 · 4부 상한 49)은 남겨, 하위 리그에 그 리그보다 훨씬 강한 유스가 내려가지 않게 한다
+                    new = min(new, hi + int(cap4))
+                hi = max(hi, new)
         meta[tid] = dict(cname=cn, cont=ct, grade=gr, tier=tier, tname=tname, f=f,
                          floor=(fl if fl is not None else 40), hi=hi,
                          ceil=(rng[1] if rng else 43), qhi=get_foreign_quota_range(cn, ct, tier=tier)[1],
@@ -246,7 +261,53 @@ def _run(cur, year):
             if age <= 17 and pid not in special:
                 continue
             cand.append((ovr, pid, vt))
-    cand.sort(key=lambda x: (-x[0], x[1]))
+    # ── [2026-11-27 신민용+GPT 확정] 19세 진로 판정(VY_V3_U21_GATE) — 산하팀 없는 구단만. U-18 → U-21로 올라가는 19세를
+    # 판정: 우수·특급은 잔류 우선, 일반은 성장 여지(잠재 − OVR) ≥ VY_V3_U21_MIN_ROOM이면 잔류 후보, 아니면 U-21 잔류에서 빼고
+    # 진로 시장을 먼저 시도(이번 단계에서 다른 유스보다 먼저). U-21(19세+)이 VY_V3_U21_MAX를 넘으면 성장 여지가 작은 일반 잔류
+    # 후보부터 같은 방식으로 내보낸다. 진로 시장에서 못 가면 밀려난 성인과 같은 자유 이적 경로로 갈 곳을 찾고, 그래도 없으면
+    # 삭제하지 않고 U-21에 남긴다(AI 선수에는 무소속 상태가 없다). 정원을 채우려고 성장 가능성이 낮은 선수를 남기지 않는다.
+    release = {}
+    if getattr(_C, "VY_V3_U21_GATE", False):
+        room_min = int(getattr(_C, "VY_V3_U21_MIN_ROOM", 2))
+        u21_max = int(getattr(_C, "VY_V3_U21_MAX", 20))
+        tiers = dict(cur.execute("SELECT player_id, tier FROM vy3_talent").fetchall())
+        cur.execute("CREATE TABLE IF NOT EXISTS vy3_u21_judge(player_id INTEGER, year INTEGER, kind TEXT, outcome TEXT, "
+                    "PRIMARY KEY(player_id, year))")
+        for vt in sorted(yt):
+            par = yt[vt][0]
+            if kids.get(par):
+                continue
+            ros = by_team.get(vt, ())
+            n21 = sum(1 for r in ros if (r[8] or 0) >= 20)
+            pots = dict(cur.execute("SELECT id, potential_ovr FROM ai_players WHERE team_id=? AND age=19", (vt,)).fetchall())
+            keep = []
+            for r in ros:
+                if (r[8] or 0) != 19 or r[2] == "GK":
+                    continue
+                pid, o = r[0], r[4] or 0
+                tk = tiers.get(pid, 0)
+                room = (pots.get(pid) or o) - o
+                if tk >= 1:
+                    keep.append((1, room, o, pid, "keep_priority"))
+                elif room >= room_min:
+                    keep.append((0, room, o, pid, "keep"))
+                else:
+                    release[pid] = "release_noroom"
+            over = n21 + len(keep) - u21_max
+            if over > 0:
+                for _p, room, o, pid, _k in sorted(x for x in keep if x[0] == 0)[:over]:
+                    release[pid] = "release_overflow"
+            for _p, room, o, pid, k in keep:
+                if pid not in release:
+                    cur.execute("INSERT OR REPLACE INTO vy3_u21_judge VALUES(?,?,?,?)", (pid, year, k, "stay"))
+                    res[f"u21|{k}"] += 1
+        # 내보낼 선수는 진로 시장 후보에 꼭 넣는다(19세는 원래 후보지만 이번 창구에 들어온 선수 제외 규칙은 그대로)
+        have = {pid for _o, pid, _v in cand}
+        for vt in sorted(yt):
+            for r in by_team.get(vt, ()):
+                if r[0] in release and r[0] not in have and r[10] != year:
+                    cand.append((r[4] or 0, r[0], vt))
+    cand.sort(key=lambda x: (0 if x[1] in release else 1, -x[0], x[1]))
     res["candidates"] = len(cand)
 
     # 받을 팀 색인: (칸, 지역 키) → {리그 하한: [팀...]} + 묶음별 상한 최대 — 유스 OVR에 안 맞는 하한 묶음은 통째로 건너뛴다.
@@ -423,7 +484,15 @@ def _run(cur, year):
         STATS[f"disp|{kind}"] += 1
         res[f"disp|{kind}"] += 1
 
+    _rel_phase = bool(release)
     for ovr, pid, vt in cand:
+        if _rel_phase and pid not in release:
+            # [2026-11-27 버그수정] '죽은 팀' 표시(dead_cell)는 후보가 OVR 내림차순이라는 전제(지금 최약체를 못 넘으면 뒤
+            # 후보도 못 넘는다)로 쓴다. 19세 진로 판정으로 내보낼 선수를 먼저 돌리면 그 전제가 깨져, 약한 선수 때문에 표시된
+            # 팀을 뒤의 강한 선수가 못 본다 — 우선 단계가 끝나면 지우고 다시 판정한다(정원·한도로 죽은 팀은 다시 죽는다).
+            _rel_phase = False
+            for _x in dead_cell:
+                dead_cell[_x].clear()
         row = rowof.get(pid)
         if row is None or row[1] != vt:
             continue
@@ -519,6 +588,38 @@ def _run(cur, year):
         if fz[0] == "disp":
             apply_out(fz[1][0], t, fz[1][1])
         apply_in(pid, vt, t, fz[0], TYPE_EXT, reg, ovr, age, nat, pos)
+    if release:
+        for pid in sorted(release):
+            kind = release[pid]
+            row = rowof.get(pid)
+            if row is None:
+                continue
+            vt = row[1] if row[1] in yt else None
+            if vt is None:          # 진로 시장에서 성인 구단으로 갔다
+                cur.execute("INSERT OR REPLACE INTO vy3_u21_judge VALUES(?,?,?,?)", (pid, year, kind, "market"))
+                res[f"u21|{kind}|market"] += 1
+                continue
+            par, ycn = yt[vt]
+            src = par if par in meta else None
+            dst = None
+            if src is not None:
+                avoid = {src}
+                for _try in range(20):
+                    h = d_dest(row, src, avoid)
+                    if h is None or inbound[h[0]] < tcap:
+                        dst = h
+                        break
+                    avoid.add(h[0])
+            if dst is None:
+                cur.execute("INSERT OR REPLACE INTO vy3_u21_judge VALUES(?,?,?,?)", (pid, year, kind, "stuck"))
+                res[f"u21|{kind}|stuck"] += 1
+                continue
+            t, _ns, _kind = dst
+            m = meta[t]
+            reg = "dom" if m["cname"] == (row[3] or ycn) else ("cont" if par in meta and m["cont"] == meta[par]["cont"] else "world")
+            apply_in(pid, vt, t, "free", TYPE_REL_FREE, reg, row[4] or 0, row[8] or 0, row[3] or ycn, row[2])
+            cur.execute("INSERT OR REPLACE INTO vy3_u21_judge VALUES(?,?,?,?)", (pid, year, kind, "free"))
+            res[f"u21|{kind}|free"] += 1
     for k, v in res.items():
         if not k.startswith(("in|", "disp|", "age|")):
             STATS[k] += v

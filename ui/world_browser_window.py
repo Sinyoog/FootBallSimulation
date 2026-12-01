@@ -94,6 +94,20 @@ _YEARS_ROLE = Qt.ItemDataRole.UserRole + 53
 # [2026-11-23 신설, 신민용 요청: 수상 연도 "1줄에 4개씩"] 다회 수상 표의 칸 너비 규칙 — 칸은 모두 내용 맞춤이고
 # 어떤 칸도 내용보다 좁아지지 않는다(연도 4개 한 줄·이름이 다시 접히거나 잘리지 않게). 표 폭이 남을 때만 마지막 칸이
 # 남는 폭을 받고, 모자라면 가로 스크롤. min_to_content=True면 표 최소 폭을 내용 폭으로 잡는다(클럽 기록 창).
+def _gg_row_tag(r):
+    """[2026-11-29 신설, 신민용 확정] 골든글러브 v3.2 행(xi_formation == golden_glove.ROW_FORMAT 'gg_v3')만 기준 표시
+    'GG v3.2'와 세부 점수 설명(툴팁)을 돌려준다. 예전 행(기존 기준)은 (None, None) — 표시를 바꾸지 않는다.
+    세부 점수 칸 의미는 golden_glove.award_fields와 같다."""
+    if (r or {}).get("xi_formation") != "gg_v3":
+        return None, None
+    f = lambda k: float(r.get(k) or 0.0)
+    tip = (f"GG v3.2(새 골든글러브 기준) 총점 {f('total_score'):.2f} = 선방 {f('team_trophy'):.2f} + 실점 {f('national_trophy'):.2f}"
+           f" + 클린시트 {f('individual_trophy'):.2f} + 평점 {f('score_goals_assists'):.2f} + 출전 {f('score_position_adj'):.2f}"
+           f" + 진출 단계 {f('score_trophy'):.2f}\n선방은 같은 대회 GK 대비 상대 비교, 실점·클린시트는 상대 강도 반영. "
+           f"이 대회 기록만 사용(과거 '기존 기준' 행과 점수 의미가 다름).")
+    return "GG v3.2", tip
+
+
 def _table_content_width(tbl):
     hdr = tbl.horizontalHeader()
     return sum(max(tbl.sizeHintForColumn(c), hdr.sectionSizeHint(c)) for c in range(tbl.columnCount()))
@@ -355,6 +369,61 @@ def _make_filter_reset_button(on_click, parent=None):
         "QPushButton:hover{color:#cc4444;border-color:#cc4444;}")
     btn.clicked.connect(on_click)
     return btn
+
+
+# ── [2026-11-28 신설, 신민용 요청: "대회 상세 우측 참가국 순위에 검색 — 나라를 검색하면 그 나라만, 필터는
+# 대륙까지만"] 대회 상세 창(TournamentDetailDialog) 우측 순위 표 위의 검색창 + 대륙 선택. 클럽대항전 참가팀
+# 순위에도 같이 쓴다(팀 이름·국가 검색). 대륙 선택은 순위 표에 대륙이 2곳 이상일 때만 붙는다.
+_RANK_CONT_ORDER = ["유럽", "아시아", "아프리카", "남미", "북미", "오세아니아"]
+
+
+class _RankSearchEdit(QLineEdit):
+    """엔터가 창의 기본 버튼(닫기 등)으로 넘어가지 않는 검색창 — 입력하는 대로 걸러지므로 엔터는 할 일이 없다."""
+    def keyPressEvent(self, e):
+        super().keyPressEvent(e)
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            e.accept()
+
+
+def _rank_search_bar(placeholder, continents, on_change):
+    """(줄 위젯, 검색창, 대륙 콤보 또는 None). continents: 순위 표에 나오는 대륙들(순서 무관, 빈 값 무시)."""
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(0, 0, 0, 0)
+    h.setSpacing(6)
+    ed = _RankSearchEdit()
+    ed.setPlaceholderText(placeholder)
+    ed.setClearButtonEnabled(True)
+    ed.textChanged.connect(lambda _t: on_change())
+    h.addWidget(ed, 1)
+    present = {c for c in continents if c}
+    conts = ([c for c in _RANK_CONT_ORDER if c in present]
+             + sorted(c for c in present if c not in _RANK_CONT_ORDER))
+    combo = None
+    if len(conts) > 1:
+        combo = QComboBox()
+        combo.addItem("전체 대륙", "")
+        for c in conts:
+            combo.addItem(c, c)
+        combo.currentIndexChanged.connect(lambda _i: on_change())
+        h.addWidget(combo)
+    return w, ed, combo
+
+
+def _rank_norm(text):
+    return "".join(str(text or "").split()).lower()
+
+
+def _rank_row_passes(ed, combo, names, continent):
+    """검색어(공백·대소문자 무시, 부분 일치)가 names 중 하나에 들어가고, 대륙 콤보(보일 때만)가 맞으면 True."""
+    q = _rank_norm(ed.text()) if ed is not None else ""
+    if q and not any(q in _rank_norm(n) for n in names):
+        return False
+    if combo is not None and not combo.isHidden():   # 창이 뜨기 전에도 맞게 isVisible 대신 isHidden
+        want = combo.currentData() or ""
+        if want and (continent or "") != want:
+            return False
+    return True
 
 
 def _is_win_result_text(result) -> bool:
@@ -6289,7 +6358,18 @@ class WorldBrowserWindow(QDialog):
         # [2026-08] "수상" 행이 team_award_tbl로 분리되면서, 팀을 바꿀 때
         # 이전 팀의 award_tbl 내용이 남아있지 않도록 항상 먼저 지운다.
         self.team_award_tbl.clearContents()
+        # [2026-11-27 진단] [PERF-TEAM] 한 줄 — 팀 역대 기록 데이터 / 나머지(파워랭킹 이력·표 채우기·그리기), 0.05초 넘을 때만
+        import time as _ttd
+        _td_t0 = _ttd.perf_counter()
         hist = wb.get_team_history(tid)
+        _td_hist = _ttd.perf_counter() - _td_t0
+
+        def _td_report(_n=tname, _t0=_td_t0, _h=_td_hist):
+            _tot = _ttd.perf_counter() - _t0
+            if _tot >= 0.05:
+                print(f"[PERF-TEAM] {_n} 팀 상세 총 {_tot:.3f}s — 역대 기록 데이터 {_h:.3f}s | "
+                      f"나머지(파워랭킹 이력·표 채우기·그리기) {_tot - _h:.3f}s")
+        QTimer.singleShot(0, _td_report)
         self._team_copy_hist = hist
         awards, years = hist["awards"], hist["years"]
         if not years and not any(awards.values()):
@@ -7671,6 +7751,20 @@ class WorldBrowserWindow(QDialog):
             "전체로 두면 '자국 리그가 아닌 곳에서 뛰는 선수 전원'이 됩니다.")
         self.player_foreign_btn.toggled.connect(_debounced_refresh)
         club_filter_lay.addWidget(self.player_foreign_btn)
+        # [2026-11-27 신설, 신민용 요청: "외국인 표시 옆에 유스 버튼 — 꺼지면 다 뜨고, 켜면 유스 출신만(팀 기준 경력
+        # 포함)"] 같은 모양의 켜고 끄는 버튼. 유스 출신 판정은 늘 경력 기준(wb._youth_origin_sql).
+        self.player_youth_btn = QPushButton("유스")
+        self.player_youth_btn.setCheckable(True)
+        self.player_youth_btn.setChecked(False)
+        self.player_youth_btn.setAutoDefault(False)
+        self.player_youth_btn.setStyleSheet(_STATUS_BTN_STYLE)
+        self.player_youth_btn.setToolTip(
+            "꺼짐(기본): 필터 없음 — 유스 출신이든 아니든 전부 보임.\n"
+            "켜짐: 유스 출신만 — 경력(지금 소속 + 예전 소속)에 유스팀(B·C 산하팀, U-21 등)이 있는 선수.\n"
+            "팀을 고르면 그 팀 유스 출신만(예: 레알 마드리드 → 카스티야·C·유스 출신).\n"
+            "판정은 '팀 기준: 경력 포함'과 상관없이 늘 경력으로 봅니다(현역·은퇴 모두).")
+        self.player_youth_btn.toggled.connect(_debounced_refresh)
+        club_filter_lay.addWidget(self.player_youth_btn)
 
         filt.addWidget(club_filter_box)
 
@@ -10378,6 +10472,10 @@ class WorldBrowserWindow(QDialog):
         self.player_team_career_btn.blockSignals(True)
         self.player_team_career_btn.setChecked(False)
         self.player_team_career_btn.blockSignals(False)
+        # [2026-11-27] 유스 출신 필터도 꺼짐으로
+        self.player_youth_btn.blockSignals(True)
+        self.player_youth_btn.setChecked(False)
+        self.player_youth_btn.blockSignals(False)
         # [2026-08 신설, 신민용 요청: "필터 초기화 기본값은 (팀 직접입력에)
         # 아무것도 입력되지 않은 것"] 직접입력 칸/매치/전용 디바운스까지
         # 전부 비운다 — _clear_player_team_direct_input()이 정확히 이 일을
@@ -10722,6 +10820,7 @@ class WorldBrowserWindow(QDialog):
         _ty_txt = self.player_team_year_edit.text().strip() if team_mode == "career" else ""
         team_year = int(_ty_txt) if _ty_txt else None
         foreign_only = self.player_foreign_btn.isChecked()
+        youth_only = self.player_youth_btn.isChecked()   # [2026-11-27] 유스 출신만
         players = wb.search_ai_players(name_query=q, continent=cont, country_id=club_cid,
                                         nat_country_id=nat_cid, grade=grade, tier=tier,
                                         position=pos, min_age=min_age, max_age=max_age,
@@ -10734,7 +10833,7 @@ class WorldBrowserWindow(QDialog):
                                         max_career_years=max_career_years,
                                         foreign_only=foreign_only, team_year=team_year,
                                         managing_only=managing_only,
-                                        min_ovr=min_ovr, max_ovr=max_ovr)
+                                        min_ovr=min_ovr, max_ovr=max_ovr, youth_only=youth_only)
 
         self.player_list.clear()
         for pl in players:
@@ -14912,6 +15011,10 @@ class WorldBrowserWindow(QDialog):
                 # [2026-11-22 신설] 클럽 대항전(대륙·대회 필터) 최다 득점·도움 — 전용 화면, 누를 때 다시 채운다
                 btn.clicked.connect(lambda _checked, i=gi: (self._ia_rec_stack.setCurrentIndex(i),
                                                             self._refresh_ia_club_comp_records()))
+            elif key == "intl":
+                # [2026-11-27 신설] 국제대회(지금은 월드컵) 기록 — 전용 화면, 누를 때 다시 채운다
+                btn.clicked.connect(lambda _checked, i=gi: (self._ia_rec_stack.setCurrentIndex(i),
+                                                            self._refresh_ia_intl_records()))
             else:
                 btn.clicked.connect(lambda _checked, i=gi: self._ia_rec_stack.setCurrentIndex(i))
             grp.addButton(btn)
@@ -14930,6 +15033,10 @@ class WorldBrowserWindow(QDialog):
                 self._ia_rec_club_idx = gi
                 stack.addWidget(self._build_ia_club_comp_records_page())
                 continue
+            if key == "intl":
+                self._ia_rec_intl_idx = gi
+                stack.addWidget(self._build_ia_intl_records_page())
+                continue
             page = QWidget()
             # [2026-11-23] 상 목록이 줄 단위(튜플의 튜플)면 줄마다 나눠 위아래로 쌓는다(wb.AWARD_RECORD_GROUPS 참고).
             _rows_awards = awards if (awards and isinstance(awards[0], tuple)) else (awards,)
@@ -14941,20 +15048,12 @@ class WorldBrowserWindow(QDialog):
                 row.setSpacing(12)
                 _page_lay.addLayout(row, 1)
                 for award in _row_awards:
-                    col = QVBoxLayout()
-                    title = QLabel(f"{award} 다회 수상 ({wb.AWARD_RECORD_MIN_WINS}회 이상)")
+                    # [2026-11-27] 다른 기록 표와 같은 테두리 상자(_make_record_box)
                     _color = wb.WORLD_AWARD_STYLE.get(award, (0, "#ffcc00"))[1]
-                    title.setStyleSheet(f"color:{_color};font-size:13px;font-weight:bold;")
-                    col.addWidget(title)
-                    tbl = QTableWidget(0, 0)
-                    tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-                    tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-                    tbl.verticalHeader().setVisible(False)
-                    tbl.cellDoubleClicked.connect(lambda r_, _c, t=tbl: self._on_ia_player_row_clicked(t, r_))
-                    _enable_plain_copy(tbl)
-                    col.addWidget(tbl, 1)
+                    col, tbl = self._make_record_rank_column(
+                        f"{award} 다회 수상 ({wb.AWARD_RECORD_MIN_WINS}회 이상)", _color)
                     row.addLayout(col, 1)
-                    self._ia_rec_tables[award] = (title, tbl)
+                    self._ia_rec_tables[award] = (tbl._rec_title, tbl)
             stack.addWidget(page)
         bar.addStretch()
         lay.addLayout(bar)
@@ -14975,6 +15074,8 @@ class WorldBrowserWindow(QDialog):
             self._refresh_ia_alltime_records()
         if _st is not None and _st.currentIndex() == getattr(self, "_ia_rec_club_idx", -1):
             self._refresh_ia_club_comp_records()
+        if _st is not None and _st.currentIndex() == getattr(self, "_ia_rec_intl_idx", -1):
+            self._refresh_ia_intl_records()
 
     # [2026-11-22 변경, 신민용 요청] 칸 순서: 순위 | 선수 | 국적 | 포지션(주포) | 횟수 | 수상 연도 | 현재 소속.
     def _fill_ia_record_table(self, tbl, rows, award):
@@ -15078,11 +15179,16 @@ class WorldBrowserWindow(QDialog):
     # 리그 기록(국적 칸 있음)이 같이 쓴다. 순위 | 이름 | 주포 | (국적) | 값. 1~10위(10위 동점자까지), 같은 값은 같은 순위
     # (wb._record_rank_rows). 이름 칸 = 선수 이름. 선수 행 더블클릭 → 선수 상세, 내 선수는 초록, 은퇴 선수는 이름 툴팁에 "은퇴".
     # [2026-11-22] "주포" 칸 추가(신민용 요청 — 1~10위 표 전부): 현역은 지금 주포지션, 은퇴 선수는 은퇴 당시.
-    def _fill_record_rank_table(self, tbl, rows, value_label, show_nat, empty_msg, period_tip=None, year_label=None):
+    def _fill_record_rank_table(self, tbl, rows, value_label, show_nat, empty_msg, period_tip=None, year_label=None,
+                                team_label=None, count_label=None):
         # value_label None = 값 칸 없음(구단 기록 "최다 기간" — 연수는 아래 기간 줄 오른쪽 칸에만).
         # [2026-11-24] year_label = 맨 오른쪽 연도 칸(세계 "단일 시즌" 표 — 행의 "year").
+        # [2026-11-27] 연도 칸은 행에 "year_label"이 있으면 그 글자(A매치 단일 대회 "2002 월드컵"),
+        # team_label = 그 뒤 팀 칸(리그·클럽 대항전 단일 시즌 — 행의 "team_at", 그 시즌 그 기록을 낸 팀).
+        # [2026-11-27] count_label = 값 바로 뒤 횟수 칸(월드컵 기록 "참여 횟수" — 행의 "count", "N회").
         cols = (["순위", "이름", "주포"] + (["국적"] if show_nat else []) + ([value_label] if value_label else [])
-                + ([year_label] if year_label else []))
+                + ([count_label] if count_label else [])
+                + ([year_label] if year_label else []) + ([team_label] if team_label else []))
         # [2026-11-23 신설, 신민용 확정] 행에 "period"가 있으면(국가 A매치·세계 A매치·클럽 기록 표) 선수 줄 아래에
         # 한 줄 더: [활동 기간(순위~국적 칸을 합친 넓은 칸) | N년(값 칸 — 내용 맞춤이라 "5년"·"10년"에 맞게 늘고 준다)].
         # 두 줄은 한 묶음 — 선택하면 같이 칠해지고, 어느 줄을 더블클릭해도 그 선수 상세(두 줄 모두 0번 칸에 선수 id).
@@ -15100,7 +15206,9 @@ class WorldBrowserWindow(QDialog):
         for i, r in enumerate(rows):
             vals = ([str(r["rank"]), r["name"], r.get("position") or "-"]
                     + ([r["nationality"]] if show_nat else []) + ([str(r["value"])] if value_label else [])
-                    + ([str(r.get("year") or "-")] if year_label else []))
+                    + ([f"{r.get('count') or 0}회"] if count_label else [])
+                    + ([str(r.get("year_label") or r.get("year") or "-")] if year_label else [])
+                    + ([r.get("team_at") or "-"] if team_label else []))
             tip = (f"{r['name']} — 은퇴" if r["retired"] else
                    f"{r['name']} — {r['team_name']}" if r.get("team_name") else r["name"])
             ri = i * step
@@ -15182,19 +15290,75 @@ class WorldBrowserWindow(QDialog):
                 pass
         tbl.itemSelectionChanged.connect(_sync)
 
-    def _make_record_rank_column(self, title_text, color="#ffcc00"):
-        """제목 라벨 + 순위 표 한 칸(QVBoxLayout, 표)."""
-        col = QVBoxLayout()
+    # [2026-11-27 변경, 신민용 요청: "제목이 그냥 표 위에 써져 있는데 위에도 그리드 창으로 감싸게"] 기록 표 한 칸 =
+    # 테두리 상자 하나 — 맨 위 머리줄(제목 + 오른쪽 끝 보기 버튼 "전체 | A매치 | 클럽" 등) 바로 아래 표. 기록 화면 표 전부
+    # (세계·세계상·클럽 대항전·리그·국가 기록·구단 기록)가 같은 상자를 쓴다. 제목 라벨은 tbl._rec_title,
+    # 보기 버튼은 tbl._rec_mode_btns {키: 버튼}.
+    _REC_BOX_STYLE = ("QFrame#rec_box{border:1px solid #3a3a3a;border-radius:6px;background:#1e1e1e;}"
+                      "QWidget#rec_box_head{background:#252525;border-bottom:1px solid #3a3a3a;"
+                      "border-top-left-radius:6px;border-top-right-radius:6px;}")
+    _REC_MODE_BTN_STYLE = ("QPushButton{background:#2a2a2a;color:#888;border:1px solid #3a3a3a;"
+                           "border-radius:4px;padding:2px 9px;font-size:11px;}"
+                           "QPushButton:checked{background:#0d3d1a;color:#00cc44;border-color:#00cc44;}")
+
+    def _make_record_box(self, title_text, color="#ffcc00", modes=None, on_mode=None, mode=None):
+        """테두리 상자(머리줄 제목 + 보기 버튼) + 순위 표 → (상자, 표). modes = [(키, 글자)], on_mode(키)는 버튼을 누를 때."""
+        box = QFrame()
+        box.setObjectName("rec_box")
+        box.setStyleSheet(self._REC_BOX_STYLE)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(1, 1, 1, 1)
+        lay.setSpacing(0)
+        head = QWidget()
+        head.setObjectName("rec_box_head")
+        head.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        hl = QHBoxLayout(head)
+        hl.setContentsMargins(10, 6, 8, 6)
+        hl.setSpacing(4)
         title = QLabel(title_text)
-        title.setStyleSheet(f"color:{color};font-size:13px;font-weight:bold;")
-        col.addWidget(title)
+        title.setStyleSheet(f"color:{color};font-size:13px;font-weight:bold;background:transparent;border:none;")
+        hl.addWidget(title)
+        hl.addStretch()
+        btns = {}
+        if modes:
+            grp = QButtonGroup(head)
+            grp.setExclusive(True)
+            head._rec_mode_group = grp   # GC 방지용 참조 보관
+            cur = mode if mode is not None else modes[0][0]
+            for i, (mk, ml) in enumerate(modes):
+                if i:
+                    sep = QLabel("|")
+                    sep.setStyleSheet("color:#555;font-size:11px;background:transparent;border:none;")
+                    hl.addWidget(sep)
+                b = QPushButton(ml)
+                b.setCheckable(True)
+                b.setAutoDefault(False)
+                b.setDefault(False)
+                b.setStyleSheet(self._REC_MODE_BTN_STYLE)
+                b.setChecked(mk == cur)
+                if on_mode is not None:
+                    b.clicked.connect(lambda _checked, k=mk: on_mode(k))
+                grp.addButton(b)
+                hl.addWidget(b)
+                btns[mk] = b
+        lay.addWidget(head)
         tbl = QTableWidget(0, 0)
+        tbl.setFrameShape(QFrame.Shape.NoFrame)
         tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         tbl.verticalHeader().setVisible(False)
         tbl.cellDoubleClicked.connect(lambda r_, _c, t=tbl: self._on_ia_player_row_clicked(t, r_))
         _enable_plain_copy(tbl)
-        col.addWidget(tbl, 1)
+        lay.addWidget(tbl, 1)
+        tbl._rec_title = title
+        tbl._rec_mode_btns = btns
+        return box, tbl
+
+    def _make_record_rank_column(self, title_text, color="#ffcc00", modes=None, on_mode=None, mode=None):
+        """기록 상자 한 칸(QVBoxLayout, 표) — 상자는 _make_record_box."""
+        col = QVBoxLayout()
+        box, tbl = self._make_record_box(title_text, color, modes, on_mode, mode)
+        col.addWidget(box, 1)
         return col, tbl
 
     # 국가 검색 → "기록": 그 나라 A매치 최다 출전·득점·도움 세 표를 나란히.
@@ -15235,38 +15399,83 @@ class WorldBrowserWindow(QDialog):
                 "← 왼쪽에서 국가를 선택하세요" if not name else "아직 기록이 없습니다",
                 period_tip="국가대표 활동 기간(최초 소집~마지막 소집 — 최종 명단에 든 대회, 안 뛴 소집 포함, U-23 올림픽 제외)")
 
-    # 역대 개인상 → 기록 → "세계": 위 줄 A매치 출전·득점·도움, 가운데 줄 모든 경기 통산 득점·도움,
-    # [2026-11-24 신설, 신민용 요청] 아래 줄 단일 시즌 최다 득점·도움(클럽 기록만, 한 줄 = 한 선수의 한 시즌, 기록 년도 칸)
-    # (각 1~10위).
-    _ALLTIME_ROWS = ((("caps", "역대 A매치 출전", "출전"), ("goals", "역대 A매치 득점", "득점"),
-                      ("assists", "역대 A매치 도움", "도움")),
-                     (("all_goals", "역대 통산 득점 (모든 경기)", "득점"), ("all_assists", "역대 통산 도움 (모든 경기)", "도움")),
-                     (("season_goals", "단일 시즌 최다 득점 (클럽)", "득점"), ("season_assists", "단일 시즌 최다 도움 (클럽)", "도움")))
+    # 역대 개인상 → 기록 → "세계".
+    # [2026-11-27 변경, 신민용 요청] 위 줄: 역대 A매치 출전 | 역대 최다 득점 | 역대 최다 도움, 아래 줄: 단일 시즌 최다
+    # 득점 | 단일 시즌 최다 도움 — 득점·도움 상자 머리줄 오른쪽에 "전체 | A매치 | 클럽" 버튼(기본 전체).
+    #   역대: 전체 = 모든 경기 통산(클럽 + 국가대표, 올림픽 포함 — 예전 "역대 통산 (모든 경기)"), A매치 = 예전
+    #         "역대 A매치 득점·도움", 클럽 = 국가대표를 뺀 클럽 통산.
+    #   단일 시즌: 전체 = 그 해 클럽 + 그 해 국가대표 모든 경기, A매치 = 대회 하나(예선·올림픽 제외, 기록 칸 "2002 월드컵"),
+    #         클럽 = 예전 "단일 시즌 최다 득점·도움 (클럽)".
+    # 버튼을 바꿀 때는 다시 조회하지 않고 처음 채울 때 받아 둔 표(self._ia_at_data)로 그 상자만 다시 채운다.
+    _WORLD_MODES = (("all", "전체"), ("amatch", "A매치"), ("club", "클럽"))
+    _WORLD_ROWS = ((("caps", "역대 A매치 출전", "출전", None),
+                    ("goals", "역대 최다 득점", "득점", {"all": "all_goals", "amatch": "goals", "club": "club_goals"}),
+                    ("assists", "역대 최다 도움", "도움",
+                     {"all": "all_assists", "amatch": "assists", "club": "club_assists"})),
+                   (("season_goals", "단일 시즌 최다 득점", "득점",
+                     {"all": "season_all_goals", "amatch": "season_amatch_goals", "club": "season_goals"}),
+                    ("season_assists", "단일 시즌 최다 도움", "도움",
+                     {"all": "season_all_assists", "amatch": "season_amatch_assists", "club": "season_assists"})))
     _SEASON_RECORD_KEYS = ("season_goals", "season_assists")
 
     def _build_ia_alltime_records_page(self):
         page = QWidget()
         lay = QVBoxLayout(page)
         lay.setContentsMargins(0, 0, 0, 0)
-        note = QLabel("A매치: 실제로 뛴 경기만(교체 투입 포함) · U-23 올림픽 제외 · 여러 나라 대표 기록은 합산 | "
-                      "통산: 리그·국내컵·클럽 대항전·슈퍼컵·클럽월드컵·국가대표(올림픽 포함) 합산 | "
-                      "단일 시즌: 그 시즌 리그·국내컵·클럽 대항전·슈퍼컵·클럽월드컵 합산(국가대표 제외, 시즌 중 이적하면 두 팀 합산), "
-                      "같은 선수가 여러 시즌 오를 수 있음 | "
-                      "시즌·대회가 끝난 기록까지 · 1~10위(같은 기록은 같은 순위, 같은 기록이면 이른 시즌이 위) | "
-                      "A매치 표 선수 아래 줄: 대표팀 활동 기간(최초 소집~마지막 소집, 안 뛴 소집 포함) | 연수")
+        lay.setSpacing(10)
+        note = QLabel("전체: 클럽(리그·국내컵·클럽 대항전·슈퍼컵·클럽월드컵) + 국가대표(예선·U-23 올림픽 포함) | "
+                      "A매치: 실제로 뛴 A매치만(교체 투입 포함, U-23 올림픽 제외, 여러 나라 대표 기록은 합산) — "
+                      "단일 시즌은 대회 하나 기준(예선 제외) | 클럽: 국가대표 제외 | "
+                      "단일 시즌: 한 줄 = 한 선수의 한 시즌(같은 선수가 여러 시즌 오를 수 있음, 시즌 중 이적하면 두 팀 합산, "
+                      "같은 기록이면 이른 시즌이 위) | 시즌·대회가 끝난 기록까지 · 1~10위(같은 기록은 같은 순위) | "
+                      "선수 아래 줄: A매치 표는 대표팀 활동 기간(최초 소집~마지막 소집, 안 뛴 소집 포함), "
+                      "역대 전체·클럽 표는 커리어 기간(현역이면 ~현재) | 연수")
         note.setStyleSheet("color:#888;font-size:11px;")
         note.setWordWrap(True)
         lay.addWidget(note)
         self._ia_at_tables = {}
-        for kinds in self._ALLTIME_ROWS:
+        self._ia_at_mode = getattr(self, "_ia_at_mode", {})
+        self._ia_at_data = {}
+        for boxes in self._WORLD_ROWS:
             row = QHBoxLayout()
             row.setSpacing(12)
-            for key, title, vl in kinds:
-                col, tbl = self._make_record_rank_column(title)
+            for key, title, vl, keymap in boxes:
+                if keymap:
+                    self._ia_at_mode.setdefault(key, self._WORLD_MODES[0][0])
+                col, tbl = self._make_record_rank_column(
+                    title, modes=self._WORLD_MODES if keymap else None,
+                    on_mode=(lambda m, k=key: self._on_ia_at_mode(k, m)) if keymap else None,
+                    mode=self._ia_at_mode.get(key))
                 row.addLayout(col, 1)
-                self._ia_at_tables[key] = (tbl, vl)
+                self._ia_at_tables[key] = (tbl, vl, keymap)
             lay.addLayout(row, 1)
         return page
+
+    def _on_ia_at_mode(self, key, mode):
+        if self._ia_at_mode.get(key) == mode:
+            return
+        self._ia_at_mode[key] = mode
+        self._fill_ia_at_box(key)
+
+    def _fill_ia_at_box(self, key):
+        tbl, vl, keymap = self._ia_at_tables[key]
+        data = getattr(self, "_ia_at_data", None) or {}
+        mode = self._ia_at_mode.get(key) if keymap else None
+        dkey = keymap[mode] if keymap else key
+        season = key in self._SEASON_RECORD_KEYS
+        _pending = season and (bool(data.get("pending")) if mode == "club" else
+                               bool(data.get("pending_all")) if mode == "all" else False)
+        _empty = ("단일 시즌 기록을 처음 한 번 모으는 중입니다 — 잠시 뒤 다시 열어 주세요" if _pending
+                  else "아직 기록이 없습니다")
+        # [2026-11-27] 선수 아래 줄 — A매치 표는 대표팀 활동 기간, 역대 전체·클럽 표는 커리어 기간
+        _tip = ("국가대표 활동 기간(최초 소집~마지막 소집 — 최종 명단에 든 대회, 안 뛴 소집 포함, U-23 올림픽 제외)"
+                if (not keymap or mode == "amatch") else
+                "커리어 기간(첫 시즌~마지막 시즌, 현역이면 ~현재) | 연수 = 뛴 시즌 수")
+        # [2026-11-29 신민용 요청] 단일 시즌 전체·클럽 표는 기록 년도 뒤에 그 당시 클럽(행의 "team_at") —
+        # 리그·클럽 대항전 단일 시즌 표와 같은 "당시 팀" 칸. A매치는 국적이 곧 팀이라 뺀다.
+        self._fill_record_rank_table(tbl, data.get(dkey) or [], vl, True, _empty, period_tip=_tip,
+                                     year_label=(("기록 대회" if mode == "amatch" else "기록 년도") if season else None),
+                                     team_label=("당시 팀" if season and mode in ("all", "club") else None))
 
     def _refresh_ia_alltime_records(self):
         if not hasattr(self, "_ia_at_tables"):
@@ -15274,16 +15483,13 @@ class WorldBrowserWindow(QDialog):
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)   # 오프시즌 뒤 처음 열 때만 통산 기록을 모은다
         try:
             data = dict(wb.get_world_alltime_records())
-            data.update(wb.get_world_season_records())   # [2026-11-24] 단일 시즌 최다 득점·도움
+            data.update(wb.get_world_season_records())   # [2026-11-24] 단일 시즌 최다 득점·도움(클럽)
+            data.update(wb.get_world_season_records_ex())   # [2026-11-27] 단일 시즌 전체·A매치
         finally:
             QApplication.restoreOverrideCursor()
-        _pending = bool(data.get("pending"))   # 예전 세이브 첫 불러오기 직후 — 단일 시즌 기록을 뒤에서 모으는 중
-        for key, (tbl, vl) in self._ia_at_tables.items():
-            _empty = ("단일 시즌 기록을 처음 한 번 모으는 중입니다 — 잠시 뒤 다시 열어 주세요"
-                      if _pending and key in self._SEASON_RECORD_KEYS else "아직 기록이 없습니다")
-            self._fill_record_rank_table(tbl, data.get(key) or [], vl, True, _empty,
-                                         period_tip="국가대표 활동 기간(최초 소집~마지막 소집 — 최종 명단에 든 대회, 안 뛴 소집 포함, U-23 올림픽 제외)",
-                                         year_label="기록 년도" if key in self._SEASON_RECORD_KEYS else None)
+        self._ia_at_data = data
+        for key in self._ia_at_tables:
+            self._fill_ia_at_box(key)
 
     # [2026-11-22 신설, 신민용 요청: "팀 검색 → ㅁㅁ 역대 기록 → 클럽 기록"] 창 하나에 표 3개를 나란히:
     # 최다 득점·최다 도움(순위 | 이름 | 주포 | 국적 | 값 — 모든 클럽 공식전, 국가대표 제외) · 구단 올해의 선수 2회 이상
@@ -15311,20 +15517,30 @@ class WorldBrowserWindow(QDialog):
                       "득점·도움: 이 구단에서 뛴 모든 클럽 공식전(리그·국내컵·클럽 대항전·슈퍼컵·클럽월드컵) 합산, "
                       "국가대표 제외 · 시즌 중 이적생은 뛴 팀에 나눠 반영 · 시즌이 끝난 기록까지 · 1~10위(같은 기록은 같은 순위) · "
                       "선수 아래 줄: 이 구단 소속 기간(임대는 임대 간 팀, 시즌 중 이적한 해는 양쪽) | 연수 · "
-                      "단일 시즌: 한 시즌에 이 구단 소속으로 낸 기록(같은 선수가 여러 시즌 오를 수 있음, 같은 기록이면 이른 시즌이 위)")
+                      "단일 시즌: 한 시즌에 이 구단 소속으로 낸 기록(같은 선수가 여러 시즌 오를 수 있음, 같은 기록이면 이른 시즌이 위) — "
+                      "전체 = 모든 클럽 공식전, 리그 = 리그 경기만(컵·클럽 대항전 제외)")
         note.setStyleSheet("color:#888;font-size:11px;")
         note.setWordWrap(True)
         lay.addWidget(note)
         row = QHBoxLayout()
         row.setSpacing(12)
+        # [2026-11-27 진단, 신민용 리포트: "클럽 기록을 열 때마다 몇 초씩 걸린다"] [PERF-CLUB-REC] 한 줄 — 데이터 함수별 /
+        # 그중 장부 작업 대기 / 화면 만들기 / 첫 표시까지를 나눠 찍는다(결과·화면은 그대로).
+        import time as _tcr
+        import record_ledger as _RLw
+        _cr_t0 = _tcr.perf_counter()
+        _cr_w0 = _RLw.WAIT_STATS["seconds"]
+        _cr = {}
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            data = wb.get_club_player_records(tid)
-            poty = wb.get_club_poty_multi_winners(tid)
-            tenure = wb.get_club_tenure_records(tid)   # [2026-11-24] 최다 기간
-            season = wb.get_club_season_records(tid)   # [2026-11-24] 단일 시즌 최다 득점·도움
+            _t = _tcr.perf_counter(); data = wb.get_club_player_records(tid); _cr["통산"] = _tcr.perf_counter() - _t
+            _t = _tcr.perf_counter(); poty = wb.get_club_poty_multi_winners(tid); _cr["올해의선수"] = _tcr.perf_counter() - _t
+            _t = _tcr.perf_counter(); tenure = wb.get_club_tenure_records(tid); _cr["기간"] = _tcr.perf_counter() - _t   # [2026-11-24] 최다 기간
+            _t = _tcr.perf_counter(); season = wb.get_club_season_records(tid); _cr["단일시즌"] = _tcr.perf_counter() - _t   # [2026-11-24] 단일 시즌 최다 득점·도움
         finally:
             QApplication.restoreOverrideCursor()
+        _cr_data = _tcr.perf_counter() - _cr_t0
+        _cr_wait = _RLw.WAIT_STATS["seconds"] - _cr_w0
         # [2026-11-24 신설, 신민용 요청] 순서: 최다 기간 | 최다 득점 | 최다 도움 | 구단 올해의 선수.
         # 최다 기간은 위 줄 순위 | 이름 | 주포 | 국적만, 아래 줄에 기간(좌) | 연수(우).
         col, tbl = self._make_record_rank_column("최다 기간")
@@ -15344,17 +15560,36 @@ class WorldBrowserWindow(QDialog):
         row.addLayout(col, 1)
         lay.addLayout(row, 1)
         # [2026-11-24 신설, 신민용 요청] 아랫줄: 단일 시즌 최다 득점 | 단일 시즌 최다 도움(기록 년도 칸)
+        # [2026-11-27 신민용 요청] 머리줄 "전체 | 리그" — 전체 = 모든 클럽 공식전, 리그 = 그 시즌 그 클럽 리그 경기만
         row2 = QHBoxLayout()
         row2.setSpacing(12)
         for key, title, vl in (("season_goals", "단일 시즌 최다 득점", "득점"), ("season_assists", "단일 시즌 최다 도움", "도움")):
-            col, tbl = self._make_record_rank_column(title)
-            self._fill_record_rank_table(tbl, season.get(key) or [], vl, True, "아직 기록이 없습니다", year_label="기록 년도")
+            _lkey = key.replace("season_", "season_league_")
+            _holder = {}
+
+            def _fill_season(mode, _k=key, _lk=_lkey, _vl=vl, _h=_holder):
+                self._fill_record_rank_table(_h["tbl"], season.get(_lk if mode == "league" else _k) or [], _vl, True,
+                                             "아직 기록이 없습니다", year_label="기록 년도")
+            col, tbl = self._make_record_rank_column(title, modes=(("all", "전체"), ("league", "리그")),
+                                                     on_mode=_fill_season, mode="all")
+            _holder["tbl"] = tbl
+            _fill_season("all")
             row2.addLayout(col, 1)
         lay.addLayout(row2, 1)
         self._club_records_dialog = dlg
+        _cr_build = _tcr.perf_counter() - _cr_t0 - _cr_data
         dlg.show()
         dlg.raise_()
         dlg.activateWindow()
+        _cr_show = _tcr.perf_counter() - _cr_t0 - _cr_data - _cr_build
+
+        def _cr_report(_n=tname):
+            _tot = _tcr.perf_counter() - _cr_t0
+            print(f"[PERF-CLUB-REC] {_n} 총 {_tot:.3f}s — 데이터 {_cr_data:.3f}s("
+                  + " · ".join(f"{k} {v:.3f}s" for k, v in _cr.items())
+                  + f", 그중 장부 대기 {_cr_wait:.3f}s) | 화면 만들기 {_cr_build:.3f}s | show {_cr_show:.3f}s | "
+                  f"첫 그리기까지 {_tot - _cr_data - _cr_build - _cr_show:.3f}s")
+        QTimer.singleShot(0, _cr_report)
 
     def _fill_club_poty_table(self, tbl, rows):
         """구단 올해의 선수 다회 수상 표 — 순위 | 선수 | 국적 | 포지션(주포) | 횟수 | 수상 연도.
@@ -15419,6 +15654,79 @@ class WorldBrowserWindow(QDialog):
         self._install_pair_selection(tbl)
         self._apply_years_wrap(tbl, force=True)
 
+    # [2026-11-27 신설, 신민용 요청: "기록에 국제대회 버튼 — 지금은 월드컵만"] 위 줄 대회 버튼(지금은 월드컵 하나 —
+    # wb.INTL_CUP_RECORD_KINDS에 넣으면 버튼이 늘어난다). 위 줄: 최다 출전 | 최다 득점 | 최다 도움
+    # (순위 | 이름 | 주포 | 국적 | 값 | 참여 횟수), 아래 줄: 단일 대회 최다 득점 | 최다 도움(순위 | 이름 | 주포 | 국적 | 값 | 기록 년도).
+    def _build_ia_intl_records_page(self):
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        _lbl_style = "color:#888;font-size:11px;"
+        kl = QLabel("대회"); kl.setStyleSheet(_lbl_style)
+        bar.addWidget(kl)
+        grp = QButtonGroup(page)
+        grp.setExclusive(True)
+        self._ia_ic_group = grp   # GC 방지용 참조 보관
+        self._ia_ic_kind = wb.INTL_CUP_RECORD_KINDS[0][0]
+        _style = ("QPushButton{background:#2a2a2a;color:#888;border:1px solid #3a3a3a;"
+                  "border-radius:4px;padding:4px 10px;font-size:11px;}"
+                  "QPushButton:checked{background:#0d3d1a;color:#00cc44;border-color:#00cc44;}")
+        for ck, cl in wb.INTL_CUP_RECORD_KINDS:
+            b = QPushButton(cl)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setDefault(False)
+            b.setStyleSheet(_style)
+            b.setChecked(ck == self._ia_ic_kind)
+            b.clicked.connect(lambda _checked, k=ck: self._on_ia_ic_kind_changed(k))
+            grp.addButton(b)
+            bar.addWidget(b)
+        bar.addStretch()
+        lay.addLayout(bar)
+        note = QLabel("본선만(예선 제외) · 출전 = 실제로 뛴 경기(교체 투입 포함) · 골·도움은 대회가 끝나면 반영 · "
+                      "참여 횟수 = 최종 명단에 든 대회 수(안 뛴 대회 포함) · 국적 = 그 대회에서 뛴 나라(통산 표는 마지막으로 뛴 나라) · "
+                      "단일 시즌 = 대회 하나 · 1~10위(같은 기록은 같은 순위)")
+        note.setStyleSheet(_lbl_style)
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        self._ia_ic_tables = {}
+        for boxes in ((("caps", "최다 출전", "출전"), ("goals", "최다 득점", "득점"), ("assists", "최다 도움", "도움")),
+                      (("season_goals", "단일 시즌 최다 득점", "득점"), ("season_assists", "단일 시즌 최다 도움", "도움"))):
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            for key, title, vl in boxes:
+                col, tbl = self._make_record_rank_column(title)
+                row.addLayout(col, 1)
+                self._ia_ic_tables[key] = (tbl, vl, title)
+            lay.addLayout(row, 1)
+        return page
+
+    def _on_ia_ic_kind_changed(self, key):
+        if key == self._ia_ic_kind:
+            return
+        self._ia_ic_kind = key
+        self._refresh_ia_intl_records()
+
+    def _refresh_ia_intl_records(self):
+        if not hasattr(self, "_ia_ic_tables"):
+            return
+        kind = self._ia_ic_kind
+        klabel = dict(wb.INTL_CUP_RECORD_KINDS).get(kind, "")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            data = wb.get_intl_cup_records(kind)
+        finally:
+            QApplication.restoreOverrideCursor()
+        for key, (tbl, vl, title) in self._ia_ic_tables.items():
+            tbl._rec_title.setText(f"{klabel} {title}")
+            season = key.startswith("season_")
+            self._fill_record_rank_table(tbl, data.get(key) or [], vl, True, "아직 기록이 없습니다",
+                                         year_label="기록 년도" if season else None,
+                                         count_label=None if season else "참여 횟수")
+
     # [2026-11-22 신설, 신민용 요청] 역대 개인상 → 기록 → "클럽 대항전": 대륙(콤보)·대회(챔피언스/유로파/컨퍼런스
     # 토글 — 역대 클럽 대항전 탭과 같은 모양)를 고르면 그 대회 통산 최다 득점·도움 1~10위.
     def _build_ia_club_comp_records_page(self):
@@ -15460,22 +15768,33 @@ class WorldBrowserWindow(QDialog):
         bar.addStretch()
         lay.addLayout(bar)
         note = QLabel("그 대회 경기만(리그·국내컵·국가대표 제외) · 대회를 뛴 팀 기준(시즌 중 이적생은 이적 전 팀) · "
-                      "시즌 기록이 저장된 대회까지 · 1~10위(같은 기록은 같은 순위)")
+                      "시즌 기록이 저장된 대회까지 · 1~10위(같은 기록은 같은 순위) · "
+                      "단일 시즌: 한 줄 = 한 선수의 그 대회 한 시즌, 팀 = 그 시즌 그 대회를 뛴 팀(같은 기록이면 이른 시즌이 위)")
         note.setStyleSheet(_lbl_style)
         note.setWordWrap(True)
         lay.addWidget(note)
+        lay.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(12)
         self._ia_cc_tables = {}
         for key, title, vl in (("goals", "최다 득점", "득점"), ("assists", "최다 도움", "도움")):
             col, tbl = self._make_record_rank_column(title)
             row.addLayout(col, 1)
-            self._ia_cc_tables[key] = (tbl, vl, col.itemAt(0).widget(), title)
+            self._ia_cc_tables[key] = (tbl, vl, tbl._rec_title, title)
         # [2026-11-23 신설, 신민용 요청] 그 대회 MVP 2회 이상 받은 선수 1~10위(같은 대륙·대회)
         col, tbl = self._make_record_rank_column("MVP 다회 수상")
         row.addLayout(col, 1)
-        self._ia_cc_mvp = (tbl, col.itemAt(0).widget())
+        self._ia_cc_mvp = (tbl, tbl._rec_title)
         lay.addLayout(row, 1)
+        # [2026-11-27 신설, 신민용 요청] 아랫줄: 그 대회 단일 시즌 최다 득점 | 최다 도움(기록 년도 · 당시 팀)
+        row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        self._ia_cc_season_tables = {}
+        for key, title, vl in (("season_goals", "단일 시즌 최다 득점", "득점"), ("season_assists", "단일 시즌 최다 도움", "도움")):
+            col, tbl = self._make_record_rank_column(title)
+            row2.addLayout(col, 1)
+            self._ia_cc_season_tables[key] = (tbl, vl, title)
+        lay.addLayout(row2, 1)
         return page
 
     def _on_ia_cc_comp_changed(self, key):
@@ -15494,6 +15813,7 @@ class WorldBrowserWindow(QDialog):
         try:
             data = wb.get_club_comp_player_records(cont, comp)
             mvp = wb.get_club_comp_mvp_multi_winners(cont, comp)
+            season = wb.get_club_comp_season_records(cont, comp)   # [2026-11-27] 단일 시즌
         finally:
             QApplication.restoreOverrideCursor()
         for key, (tbl, vl, title_lbl, title) in self._ia_cc_tables.items():
@@ -15504,6 +15824,12 @@ class WorldBrowserWindow(QDialog):
         if _mv is not None:
             _mv[1].setText(f"{cont} {clabel} MVP 다회 수상 ({wb.AWARD_RECORD_MIN_WINS}회 이상)")
             self._fill_ia_record_table(_mv[0], mvp, f"{cont} {clabel} MVP")
+        _empty = ("단일 시즌 기록을 처음 한 번 모으는 중입니다 — 잠시 뒤 다시 열어 주세요" if season.get("pending")
+                  else "아직 기록이 없습니다")
+        for key, (tbl, vl, title) in getattr(self, "_ia_cc_season_tables", {}).items():
+            tbl._rec_title.setText(f"{cont} {clabel} {title}")
+            self._fill_record_rank_table(tbl, season.get(key) or [], vl, True, _empty,
+                                         year_label="기록 년도", team_label="당시 팀")
 
     # 역대 개인상 → 기록 → "리그": 나라(기본 6개국 + 직접 입력)·부수를 고르면 그 리그 통산 최다 득점·도움.
     def _build_ia_league_records_page(self):
@@ -15554,11 +15880,14 @@ class WorldBrowserWindow(QDialog):
         bar.addWidget(self._ia_lg_msg)
         bar.addStretch()
         lay.addLayout(bar)
-        note = QLabel("그 시즌에 실제로 뛴 리그·부수 기준(강등·승격·이적해도 그 해 기록은 그 해 리그에) · 리그 경기만 · "
-                      "병역 리그 제외 · 시즌이 끝난 기록까지 · 1~10위(같은 기록은 같은 순위)")
+        note = QLabel("그 시즌에 실제로 뛴 리그·부수 기준(강등·승격·이적해도 그 해 기록은 그 해 리그에) · "
+                      "리그 경기만(국내컵·하위컵·클럽 대항전·국가대표 제외) · "
+                      "병역 리그 제외 · 시즌이 끝난 기록까지 · 1~10위(같은 기록은 같은 순위) · "
+                      "단일 시즌: 한 줄 = 한 선수의 그 리그 한 시즌, 팀 = 그 시즌 그 리그에서 뛴 팀(같은 리그 안 이적은 두 팀 합산)")
         note.setStyleSheet("color:#888;font-size:11px;")
         note.setWordWrap(True)
         lay.addWidget(note)
+        lay.setSpacing(10)
         row = QHBoxLayout()
         row.setSpacing(12)
         self._ia_lg_tables = {}
@@ -15571,6 +15900,16 @@ class WorldBrowserWindow(QDialog):
         row.addLayout(col, 1)
         self._ia_lg_mvp_tbl = tbl
         lay.addLayout(row, 1)
+        # [2026-11-27 신설, 신민용 요청] 아랫줄: 리그 단일 시즌 최다 득점 | 최다 도움(기록 년도 · 당시 팀)
+        row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        self._ia_lg_season_tables = {}
+        for key, title, vl in (("season_goals", "리그 단일 시즌 최다 득점", "득점"),
+                               ("season_assists", "리그 단일 시즌 최다 도움", "도움")):
+            col, tbl = self._make_record_rank_column(title)
+            row2.addLayout(col, 1)
+            self._ia_lg_season_tables[key] = (tbl, vl)
+        lay.addLayout(row2, 1)
         self._ia_lg_country = None
         self._ia_lg_set_country(wb.LEAGUE_RECORD_DEFAULT_COUNTRIES[0], refresh=False)
         return page
@@ -15614,11 +15953,17 @@ class WorldBrowserWindow(QDialog):
         try:
             data = wb.get_league_player_records(country, tier) if (country and tier is not None) else {}
             mvp = wb.get_league_mvp_multi_winners(country, tier) if (country and tier is not None) else []
+            season = wb.get_league_season_records(country, tier) if (country and tier is not None) else {}   # [2026-11-27]
         finally:
             QApplication.restoreOverrideCursor()
         for key, (tbl, vl) in self._ia_lg_tables.items():
             self._fill_record_rank_table(tbl, data.get(key) or [], vl, True,
                                          "아직 기록이 없습니다" if country else "국가를 입력하세요")
+        _empty = ("단일 시즌 기록을 처음 한 번 모으는 중입니다 — 잠시 뒤 다시 열어 주세요" if season.get("pending")
+                  else "아직 기록이 없습니다" if country else "국가를 입력하세요")
+        for key, (tbl, vl) in getattr(self, "_ia_lg_season_tables", {}).items():
+            self._fill_record_rank_table(tbl, season.get(key) or [], vl, True, _empty,
+                                         year_label="기록 년도", team_label="당시 팀")
         if getattr(self, "_ia_lg_mvp_tbl", None) is not None:
             self._fill_ia_record_table(self._ia_lg_mvp_tbl, mvp, "리그 MVP")
 
@@ -16035,6 +16380,10 @@ class WorldBrowserWindow(QDialog):
         cols = ["대회/부문", "선수", "국적", "팀", "포지션", "평점", "골", "도움", "선방", "실점"]
         if _has_shot:
             cols.append("슛")
+        # [2026-11-29] 골든글러브 v3.2 행이 섞여 있으면 맨 끝에 '기준' 칸(새 행만 'GG v3.2', 툴팁 = 세부 점수).
+        _gg_any = any(_gg_row_tag(r)[0] for r in rows)
+        if _gg_any:
+            cols.append("기준")
         tbl.clear()
         tbl.setRowCount(len(rows))
         tbl.setColumnCount(len(cols))
@@ -16065,9 +16414,14 @@ class WorldBrowserWindow(QDialog):
                     _num("stat_goals_conceded") if is_gk else "-"]
             if _has_shot:
                 vals.append(r.get("shot_desc") or "-")
+            _gg_tag, _gg_tip = _gg_row_tag(r)
+            if _gg_any:
+                vals.append(_gg_tag or "")
             for j, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if _gg_tip:
+                    cell.setToolTip(_gg_tip)
                 if j == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, r["player_id"])
                 if r["player_id"] == wb.MY_PLAYER_ID:
@@ -16336,6 +16690,10 @@ class WorldBrowserWindow(QDialog):
         cols = ["선수", "국적", "팀", "포지션", "평점", "골", "도움", "선방", "실점"]
         if show_kind:
             cols = ["부문"] + cols
+        # [2026-11-29] 골든글러브 v3.2 행이 섞여 있으면 맨 끝에 '기준' 칸 — 새 행만 'GG v3.2'(툴팁 = 세부 점수), 예전 행은 빈칸.
+        _gg_any = any(_gg_row_tag(r)[0] for r in rows)
+        if _gg_any:
+            cols = cols + ["기준"]
         name_col = cols.index("선수")
         tbl.clear()
         tbl.setRowCount(len(rows))
@@ -16354,9 +16712,14 @@ class WorldBrowserWindow(QDialog):
                     str(int(r.get("stat_goals_conceded") or 0)) if is_gk else "-"]
             if show_kind:
                 vals = [r.get("award_kind") or r.get("award_type") or ""] + vals
+            _gg_tag, _gg_tip = _gg_row_tag(r)
+            if _gg_any:
+                vals.append(_gg_tag or "")
             for j, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if _gg_tip:
+                    cell.setToolTip(_gg_tip)
                 if j == 0:
                     cell.setData(Qt.ItemDataRole.UserRole, r["player_id"])
                 if r["player_id"] == wb.MY_PLAYER_ID:
@@ -19542,6 +19905,11 @@ class TournamentDetailDialog(QDialog):
                 top_lay.addWidget(self._wc_conf_row)
                 self._wc_conf_row.setVisible(self._wc_rank_mode == "qual")
             lay.insertWidget(_top_index, top)
+        # [2026-11-28 신설] 참가국 검색 + 대륙 선택(본선·예선 순위에 나오는 대륙이 2곳 이상일 때만).
+        # 예선 순위를 연맹 버튼으로 나눠 보는 동안에는 대륙 선택을 숨긴다(같은 역할이 겹친다).
+        _search_w, self._wc_search, self._wc_cont_combo = _rank_search_bar(
+            "🔎 국가 검색", [r.get("continent") for r in (placements or []) + (self._wc_qual_rows or [])],
+            self._render_wc_country_rows)
         self._wc_country_list = QTableWidget(0, 3)
         self._wc_country_list.setHorizontalHeaderLabels(["순위", "국가", "대륙"])
         self._wc_country_list.verticalHeader().setVisible(False)
@@ -19566,6 +19934,8 @@ class TournamentDetailDialog(QDialog):
         else:
             self._fill_wc_country_rows(placements, "참가국 기록이 없습니다")
         self._wc_country_list.cellClicked.connect(self._on_wc_country_clicked)
+        lay.addWidget(_search_w)
+        self._wc_sync_cont_combo()
         lay.addWidget(self._wc_country_list, 2)
 
         self._wc_squad_scroll = QScrollArea()
@@ -19589,6 +19959,25 @@ class TournamentDetailDialog(QDialog):
     _WC_ROW_TID_ROLE = Qt.ItemDataRole.UserRole + 7
 
     def _fill_wc_country_rows(self, rows, empty_msg):
+        """[2026-11-28] 순위 원본을 보관하고 검색어·대륙으로 걸러 그린다(_render_wc_country_rows)."""
+        self._wc_rows_raw = list(rows or [])
+        self._wc_rows_empty = empty_msg
+        self._render_wc_country_rows()
+
+    def _wc_sync_cont_combo(self):
+        """대륙 선택은 예선 연맹 버튼 줄이 보이는 동안 숨긴다(숨기면 거르기에도 안 쓴다)."""
+        combo = getattr(self, "_wc_cont_combo", None)
+        if combo is None:
+            return
+        conf_on = getattr(self, "_wc_rank_mode", "main") == "qual" and getattr(self, "_wc_conf_row", None) is not None
+        combo.setVisible(not conf_on)
+
+    def _render_wc_country_rows(self):
+        raw = getattr(self, "_wc_rows_raw", None) or []
+        ed = getattr(self, "_wc_search", None)
+        combo = getattr(self, "_wc_cont_combo", None)
+        rows = [r for r in raw if _rank_row_passes(ed, combo, [r.get("country")], r.get("continent"))]
+        empty_msg = getattr(self, "_wc_rows_empty", "") if not raw else "검색 결과가 없습니다"
         tbl = self._wc_country_list
         tbl.clearSpans()
         tbl.clearContents()
@@ -19670,6 +20059,7 @@ class TournamentDetailDialog(QDialog):
         self._wc_rank_mode = mode
         if getattr(self, "_wc_conf_row", None) is not None:
             self._wc_conf_row.setVisible(mode == "qual")
+        self._wc_sync_cont_combo()
         if mode == "qual":
             self._fill_wc_country_rows(self._wc_qual_rows_shown(), "예선 기록이 없습니다")
         else:
@@ -19908,12 +20298,13 @@ class TournamentDetailDialog(QDialog):
         league = detail.get("league_standings") or []
         for i, r in enumerate(league):
             info[r["team_id"]] = {"name": r.get("name") or "?", "flag": r.get("flag") or "",
-                                  "country": r.get("country") or ""}
+                                  "country": r.get("country") or "", "continent": r.get("continent") or ""}
             base[r["team_id"]] = (i, f"리그 스테이지 {i + 1}위")
         for g, rows in sorted((detail.get("groups") or {}).items()):
             for i, r in enumerate(rows):
                 info.setdefault(r["team_id"], {"name": r.get("name") or "?", "flag": r.get("flag") or "",
-                                               "country": r.get("country") or ""})
+                                               "country": r.get("country") or "",
+                                               "continent": r.get("continent") or ""})
                 base[r["team_id"]] = ((i, -(r.get("pts") or 0), -(r.get("gd") or 0), -(r.get("gf") or 0), g),
                                       f"조별리그 탈락 ({g}조 {i + 1}위)")
         last, final_m, tp_m = {}, None, None
@@ -19929,7 +20320,8 @@ class TournamentDetailDialog(QDialog):
                     if not t:
                         continue
                     info.setdefault(t, {"name": ti.get("team_name") or "?", "flag": ti.get("flag") or "",
-                                        "country": ti.get("country") or ""})
+                                        "country": ti.get("country") or "",
+                                        "continent": ti.get("continent") or ""})
                     if si >= last.get(t, -1):
                         last[t] = si
                 if s == "F":
@@ -19956,7 +20348,8 @@ class TournamentDetailDialog(QDialog):
             out.append((rank, b[0] if isinstance(b[0], tuple) else (b[0],), inf["name"], t, lab, inf))
         out.sort(key=lambda x: (x[0], x[1], x[2]))
         return [{"team_id": t, "name": inf["name"], "flag": inf["flag"], "country": inf["country"],
-                 "placement": lab} for _r, _b, _n, t, lab, inf in out]
+                 "continent": inf.get("continent") or "", "placement": lab}
+                for _r, _b, _n, t, lab, inf in out]
 
     def _build_club_team_panel(self):
         panel = QWidget()
@@ -19987,6 +20380,49 @@ class TournamentDetailDialog(QDialog):
             "QTableWidget::item:selected{background:#173a5e;color:#eaf6ff;}"
             "QHeaderView::section{background:#252525;color:#888;border:none;padding:2px;font-size:9px;}")
         rows = self._club_comp_placements(self._club_detail or {})
+        # [2026-11-28 신설] 대륙이 비어 있는 팀(토너먼트에서만 나온 팀 등)은 국가 → 대륙을 한 번에 채운다.
+        _need = sorted({r["country"] for r in rows if r.get("country") and not r.get("continent")})
+        if _need:
+            try:
+                _c = get_conn()
+                _ph = ",".join("?" * len(_need))
+                _cmap = dict(_c.execute(f"SELECT name, continent FROM countries WHERE name IN ({_ph})",
+                                        _need).fetchall())
+                for r in rows:
+                    if not r.get("continent"):
+                        r["continent"] = _cmap.get(r.get("country")) or ""
+            except Exception:
+                pass
+        self._club_rows_raw = rows
+        self._club_team_tbl = tbl
+        # [2026-11-28 신설, 신민용 요청] 참가팀 검색(팀 이름·국가) + 대륙 선택(클럽 월드컵처럼 대륙이 2곳 이상일 때만).
+        _search_w, self._club_search, self._club_cont_combo = _rank_search_bar(
+            "🔎 팀·국가 검색", [r.get("continent") for r in rows], self._render_club_team_rows)
+        lay.addWidget(_search_w)
+        self._render_club_team_rows()
+        tbl.cellClicked.connect(self._on_club_team_clicked)
+        lay.addWidget(tbl, 2)
+        self._club_squad_scroll = QScrollArea()
+        self._club_squad_scroll.setWidgetResizable(True)
+        self._club_squad_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._club_squad_scroll.setStyleSheet("QScrollArea{border:none;background:transparent;}")
+        placeholder = QLabel("← 위에서 팀을 선택하면 그 당시 라인업이 여기 표시됩니다.")
+        placeholder.setStyleSheet("color:#666;font-size:11px;")
+        placeholder.setWordWrap(True)
+        self._club_squad_scroll.setWidget(placeholder)
+        lay.addWidget(self._club_squad_scroll, 3)
+        return panel
+
+    def _render_club_team_rows(self):
+        """[2026-11-28] 참가팀 순위 원본(_club_rows_raw)을 검색어·대륙으로 걸러 그린다."""
+        tbl = self._club_team_tbl
+        raw = getattr(self, "_club_rows_raw", None) or []
+        ed = getattr(self, "_club_search", None)
+        combo = getattr(self, "_club_cont_combo", None)
+        rows = [r for r in raw
+                if _rank_row_passes(ed, combo, [r.get("name"), r.get("country")], r.get("continent"))]
+        tbl.clearSpans()
+        tbl.clearContents()
         if rows:
             tbl.setRowCount(len(rows))
             for i, r in enumerate(rows):
@@ -20004,23 +20440,11 @@ class TournamentDetailDialog(QDialog):
                 tbl.setItem(i, 2, cont_item)
         else:
             tbl.setRowCount(1)
-            none_item = QTableWidgetItem("참가팀 기록이 없습니다")
+            none_item = QTableWidgetItem("참가팀 기록이 없습니다" if not raw else "검색 결과가 없습니다")
             none_item.setFlags(Qt.ItemFlag.NoItemFlags)
+            none_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             tbl.setItem(0, 0, none_item)
             tbl.setSpan(0, 0, 1, 3)
-        tbl.cellClicked.connect(self._on_club_team_clicked)
-        self._club_team_tbl = tbl
-        lay.addWidget(tbl, 2)
-        self._club_squad_scroll = QScrollArea()
-        self._club_squad_scroll.setWidgetResizable(True)
-        self._club_squad_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self._club_squad_scroll.setStyleSheet("QScrollArea{border:none;background:transparent;}")
-        placeholder = QLabel("← 위에서 팀을 선택하면 그 당시 라인업이 여기 표시됩니다.")
-        placeholder.setStyleSheet("color:#666;font-size:11px;")
-        placeholder.setWordWrap(True)
-        self._club_squad_scroll.setWidget(placeholder)
-        lay.addWidget(self._club_squad_scroll, 3)
-        return panel
 
     def _on_club_team_clicked(self, row, _col):
         item = self._club_team_tbl.item(row, 0)
@@ -20049,9 +20473,45 @@ class TournamentDetailDialog(QDialog):
         lay = QVBoxLayout(box)
         lay.setContentsMargins(16, 12, 16, 14)
         lay.setSpacing(10)
+        # [2026-11-28 신설, 신민용 요청: "클럽 대항전은 요약이나 이름 일괄 변경이 국제대회랑 다르게 없다"]
+        # 국제대회 참가국 라인업 카드(_build_wc_country_squad_widget)와 같은 자리·같은 버튼 구성 —
+        # 이름 일괄변경 + 주전 기록 복사 / 스쿼드 기록 복사(그 해까지) / 주전 요약 복사 / 요약 복사(직전 2년).
+        # 감독 줄은 그 해 그 팀 감독. 주전 = 피치에 실제로 배정된 선수(빈 칸 제외).
+        header_row = QHBoxLayout()
         title = QLabel(f"👥 {year}년 {team_name} ({'상반기' if half else '하반기'})")
         title.setStyleSheet("color:#4da6ff;font-size:13px;font-weight:bold;")
-        lay.addWidget(title)
+        header_row.addWidget(title)
+        _btn_qss = (
+            "QPushButton{background:#333;color:#ddd;border:1px solid #4a4a4a;"
+            "border-radius:4px;padding:3px 10px;font-size:11px;}"
+            "QPushButton:hover{background:#3d3d3d;}")
+        _real_starters = [s for s in starters if s.get("id") is not None]
+        if _real_starters or bench:
+            rename_btn = QPushButton("✏ 이름 일괄변경")
+            rename_btn.setStyleSheet(_btn_qss)
+            rename_btn.setAutoDefault(False)
+            rename_btn.clicked.connect(lambda: self._on_club_bulk_rename(team_id, team_name))
+            header_row.addWidget(rename_btn)
+        header_row.addStretch(1)
+        if (_real_starters or bench) and hasattr(owner, "_copy_squad_player_records"):
+            _mgr_fn = (lambda: wb.get_team_manager_for_year(team_id, year))
+            _starter_ids = [s.get("id") for s in _real_starters]
+            _all_ids = list(dict.fromkeys(_starter_ids + [b.get("id") for b in bench if b.get("id") is not None]))
+
+            def _mk(label, ids, **kw):
+                b_ = QPushButton(label)
+                b_.setStyleSheet(_btn_qss)
+                b_.setAutoDefault(False)
+                b_.clicked.connect(lambda: owner._copy_squad_player_records(
+                    ids, b_, label, cutoff_year=year, manager=_mgr_fn, **kw))
+                header_row.addWidget(b_)
+            if _starter_ids:
+                _mk("📋 주전 기록 복사", _starter_ids)
+            _mk("📋 스쿼드 기록 복사", _all_ids)
+            if _starter_ids:
+                _mk("📋 주전 요약 복사", _starter_ids, include_stats=False, comp_stats=True, cutoff_window=2)
+            _mk("📋 요약 복사", _all_ids, include_stats=False, cutoff_window=2)
+        lay.addLayout(header_row)
         if data.get("formation"):
             fl = QLabel(f"포메이션: {data['formation']}")
             fl.setStyleSheet("color:#ffd166;font-size:12px;font-weight:bold;")
@@ -20068,7 +20528,6 @@ class TournamentDetailDialog(QDialog):
                          s.get("is_foreign", False)) for s in starters]
         content_row.addWidget(_StaticPitchView(formation=data.get("formation") or "",
                                                slot_players=slot_players, on_click=_on_click))
-        _real_starters = [s for s in starters if s.get("id") is not None]
         _mgr = wb.get_team_manager_for_year(team_id, year)
         _mgr_click = getattr(owner, "_on_manager_click", None)
         content_row.addWidget(_build_squad_roster_panel(_real_starters, bench, on_click=_on_click,
@@ -20076,6 +20535,17 @@ class TournamentDetailDialog(QDialog):
                                                         year=year, slot_ovr=True), 1)
         lay.addLayout(content_row)
         return box
+
+    def _on_club_bulk_rename(self, team_id, team_name):
+        """[2026-11-28 신설] 클럽대항전 라인업 카드의 이름 일괄변경 — 팀 검색과 같은 공용 창(팀 나라를 넘겨
+        내국인/외국인 범위를 켠다). 바꾼 뒤 이 카드만 다시 그린다."""
+        data = wb.get_team_season_lineup(team_id, self._club_year, half=bool(self._club_half))
+        starters = [s for s in (data.get("starters") or []) if s.get("id") is not None]
+        bench = data.get("bench") or []
+        changed = open_bulk_rename_dialog(self, starters, bench, team_country=data.get("team_country") or None)
+        if not changed:
+            return
+        self._club_squad_scroll.setWidget(self._build_club_team_lineup_widget(team_id, team_name))
 
     def _on_wc_bulk_rename(self, country):
         squad = wb.get_country_tournament_squad(self._wc_lineup_tid(), country)

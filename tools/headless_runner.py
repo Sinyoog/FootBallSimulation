@@ -60,7 +60,7 @@ def _make_run_dir(prefix: str) -> str:
     return out_dir
 
 
-def run(n_seasons: int, seed: int = 12345, restriction: bool = False,
+def run(n_seasons: int, seed: int = 12345, restriction=None,
         standalone_output: bool = True, src_db: str = None):
     random.seed(seed)
 
@@ -88,8 +88,14 @@ def run(n_seasons: int, seed: int = 12345, restriction: bool = False,
     c = conn.cursor()
 
     import constants
-    constants.AFFILIATE_PROMOTION_RESTRICTION = restriction
-    print(f"[runner] AFFILIATE_PROMOTION_RESTRICTION = {restriction}")
+    # [2026-11-29 버그수정, 신민용 지시: "1부 위반 고쳐"] 예전엔 기본값 restriction=False로 이 스위치를 늘 꺼서,
+    # 실제 게임(constants에서 True)과 달리 산하팀이 1부까지 승격돼 무결성 검사에 "1부 위반"이 나왔다 — 게임 버그가
+    # 아니라 검증 환경이 게임과 다른 설정으로 돌던 것. 이제 None(기본)이면 게임 설정 그대로 두고, ON/OFF 비교처럼
+    # 호출부가 True/False를 직접 넘길 때만 바꾼다(run_ab_test.py는 지금처럼 명시적으로 넘긴다).
+    if restriction is not None:
+        constants.AFFILIATE_PROMOTION_RESTRICTION = bool(restriction)
+    print(f"[runner] AFFILIATE_PROMOTION_RESTRICTION = {constants.AFFILIATE_PROMOTION_RESTRICTION}"
+          f"{'' if restriction is not None else ' (게임 설정)'}")
 
     p = ge.get_player()
     if not p:

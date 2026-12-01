@@ -1383,6 +1383,9 @@ def compute_awards(t):
         if _v11 is not None and _v11[0]:
             balls = _v11[0][:3]
             mvp, _sv_sf, _sv_dn = balls[0], _v11[1], _v11[2]
+        # [2026-11-29 신민용 확정] 골든글러브 = v3.2(golden_glove.py, 묶음 'olympic' — 본선이 끝나자마자 시상하므로 이 대회만으로
+        # 실점·클린시트 축소 목표를 잡는다). 아래 내 선수 수상도 이 결과(extra['goalkeeper'])를 그대로 쓴다.
+        G._gg_apply(extra, tid, G._gg_select_intl(c, year, [trow], kind="olympic"))
         G._save_club_comp_award_rows(c, year, name, mvp, scorer, category="intl", extra=extra,
                                      kind_rename=OLY_AWARD_RENAME, mvp_extra=balls[1:],
                                      stage_factor=_sv_sf, part_denom=_sv_dn, part_key="stage_key")

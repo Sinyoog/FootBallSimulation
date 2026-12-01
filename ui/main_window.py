@@ -18,11 +18,21 @@ _DIFF_LABELS = {
     "hard":   ("어려움", "Hard"),
 }
 
+# [2026-11-27] 상단 칸 순서 — "_k"로 끝나는 칸은 뒤 값이 무엇인지 알려 주는 설명 칸(회색)
+_TOP_CELL_KEYS = ("diff_k", "diff", "year_k", "year", "season_k", "season", "phase", "age_k", "age",
+                  "nat_k", "nat", "name_k", "name", "team_k", "team",
+                  "assets_k", "assets", "salary_k", "salary")
+
 STYLE = """
 QMainWindow, QWidget { background-color: #1a1a1a; color: #e0e0e0;
     font-family: 'Malgun Gothic', 'Apple SD Gothic Neo', sans-serif; }
 #topBar { background-color: #111111; border-bottom: 1px solid #2a2a2a; }
 #topInfo { color: #00cc44; font-size: 13px; font-weight: bold; }
+#topGrid { background-color: #161616; border: 1px solid #3a3a3a; border-radius: 4px; }
+#topCell, #topKey { color: #00cc44; font-size: 13px; font-weight: bold;
+           background: transparent; padding: 0px 10px; }
+#topKey  { color: #9aa0a6; font-size: 12px; }
+#topSep  { background-color: #3a3a3a; border: none; }
 #topBtn  { background-color: #2a2a2a; color: #00cc44;
            border: 1px solid #3a3a3a; border-radius: 4px;
            padding: 2px 10px; font-size: 12px; }
@@ -191,9 +201,35 @@ class MainWindow(QMainWindow):
         lay = QHBoxLayout(bar)
         lay.setContentsMargins(10,0,10,0)
 
-        self.top_label = QLabel("")
-        self.top_label.setObjectName("topInfo")
-        lay.addWidget(self.top_label)
+        # [2026-11-27 변경, 신민용 요청: "메인 화면 좌측 위 '쉬움 | 1991년 …' 한 줄을 그리드로 감싸서 깔끔하게"]
+        # 테두리 상자 안 칸들 — 설명 칸(회색: 난이도·연도·시즌·나이·국적·이름·소속·재산·연봉) 뒤에 값 칸(초록):
+        # 난이도 | 쉬움 | 연도 | 1991 | 시즌 | 6시즌 1주차 | 비시즌 | 나이 | 20세 | 국적 | 라이베리아 | 이름 | … |
+        # (소속 | 팀) | 재산 | 0원 | 연봉 | 0원. 칸 사이는 1px 세로 구분선(따로 만든 선이라 글꼴·스타일과 무관하게 보인다).
+        # 칸은 한 번만 만들고 _update_top이 글자만 바꾼다.
+        self.top_grid = QFrame()
+        self.top_grid.setObjectName("topGrid")
+        self.top_grid.setFixedHeight(28)
+        g = QHBoxLayout(self.top_grid)
+        g.setContentsMargins(0, 0, 0, 0)
+        g.setSpacing(0)
+        self._top_cells = {}
+        self._top_seps = {}
+        for i, key in enumerate(_TOP_CELL_KEYS):
+            if i:
+                sep = QFrame()
+                sep.setObjectName("topSep")
+                sep.setFixedWidth(1)
+                g.addWidget(sep)
+                self._top_seps[key] = sep
+            c = QLabel("")
+            c.setObjectName("topKey" if key.endswith("_k") else "topCell")
+            c.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if key == "nat":
+                c.setTextFormat(Qt.TextFormat.RichText)
+            g.addWidget(c)
+            self._top_cells[key] = c
+        lay.addWidget(self.top_grid)
+        self.top_label = self.top_grid   # 예전 이름으로 쓰던 곳이 있어도 깨지지 않게
         lay.addStretch()
 
         self.lang_btn = QPushButton("EN")
@@ -346,35 +382,16 @@ class MainWindow(QMainWindow):
             pass
 
     def _nationality_html(self, p):
-        """국적 표시 HTML. 본 국적(국제경기 출전국=intl_committed, 없으면 1국적)을
-        맨 앞에 크고 밝게, 나머지 국적은 뒤에 작고 흐리게. 최대 3개."""
-        nats = []
-        for nk, fk in (("nationality","flag"),
-                       ("nationality2","flag2"),
-                       ("nationality3","flag3")):
-            n = p.get(nk, "") or ""
-            if n:
-                nats.append((n, p.get(fk, "") or ""))
-        if not nats:
-            return ""
+        """[2026-11-27 변경, 신민용 요청] 상단 국적 칸 — A매치 국적이 정해졌으면(intl_committed) 그 나라를 지금처럼
+        금색 굵게 + ★, 정해지기 전에는 고향(맨 처음 국적 = nationality)을 다른 칸과 같은 색으로. 국기 이모지는 빼고
+        나라 이름만(윈도에서 국기 이모지가 "LR"처럼 글자로 보였다)."""
         committed = (p.get("intl_committed", "") or "")
-        primary = None
-        if committed:
-            for n, f in nats:
-                if n == committed:
-                    primary = (n, f); break
-        if primary is None:
-            primary = nats[0]
-        rest = [(n, f) for (n, f) in nats if (n, f) != primary]
-
-        pn, pf = primary
-        star = "★" if committed else ""
-        html = (f"<span style='font-size:15px; font-weight:bold; color:#ffd24d'>"
-                f"{pf} {pn}{star}</span>")
-        if rest:
-            extra = " · ".join(f"{f}{n}" for (n, f) in rest)
-            html += f"<span style='font-size:11px; color:#9aa3ad'>  ({extra})</span>"
-        return html
+        nats = [p.get(k, "") or "" for k in ("nationality", "nationality2", "nationality3")]
+        if committed and committed in nats:
+            return (f"<span style='font-size:15px; font-weight:bold; color:#ffd24d'>"
+                    f"{committed}★</span>")
+        home = nats[0] or next((n for n in nats if n), "")
+        return home
 
     def _update_top(self):
         p  = get_player()
@@ -387,32 +404,41 @@ class MainWindow(QMainWindow):
         season = st["current_season"]
         phase  = _phase_label(week, self.lang)
 
-        # [2026-09 신설] 년도 앞에 현재 난이도, "N시즌 M주차"와 "[페이즈]"
-        # 사이에 나이를 추가 표시 — 년생(생년)은 노출하지 않고 나이만.
+        # [2026-09 신설] 년도 앞에 현재 난이도, "N시즌 M주차"와 시즌 표시 사이에 나이 — 년생(생년)은 노출하지 않고 나이만.
         diff_idx   = 0 if self.lang == "ko" else 1
         diff_label = _DIFF_LABELS.get(get_difficulty(p), _DIFF_LABELS["easy"])[diff_idx]
-
-        if self.lang == "ko":
-            txt = (f"{diff_label}  |  {year}년  |  {season}시즌 {week}주차  "
-                   f"|  {p['age']}세  |  [{phase}]")
-            nat_html = self._nationality_html(p)
-            if nat_html:
-                txt += f"  |  {nat_html}"
-            txt += f"  |  {p['name']}"
-            if p.get("current_team_id"):
-                from database import get_conn
-                conn = get_conn()
-                row = conn.execute("SELECT name FROM teams WHERE id=?",
-                                   (p["current_team_id"],)).fetchone()
-                conn.close()
-                if row: txt += f"  |  {row['name']}"
-            txt += f"  |  총재산 {fmt_money(p.get('total_assets', 0))}"
-            txt += f"  |  팀연봉 {fmt_money(p.get('salary', 0))}"
-        else:
-            txt = f"{diff_label}  |  {year}  |  S{season} W{week}  |  {p['age']}  |  [{phase}]"
-            txt += f"  |  {p['name']}"
-
-        self.top_label.setText(txt)
+        team_name = ""
+        if p.get("current_team_id"):
+            from database import get_conn
+            conn = get_conn()
+            row = conn.execute("SELECT name FROM teams WHERE id=?",
+                               (p["current_team_id"],)).fetchone()
+            conn.close()
+            if row:
+                team_name = row["name"]
+        ko = self.lang == "ko"
+        vals = {
+            "diff_k": "난이도" if ko else "Difficulty", "diff": diff_label,
+            "year_k": "연도" if ko else "Year", "year": str(year),
+            "season_k": "시즌" if ko else "Season",
+            "season": f"{season}시즌 {week}주차" if ko else f"S{season} W{week}",
+            "phase": phase,
+            "age_k": "나이" if ko else "Age", "age": f"{p['age']}세" if ko else str(p["age"]),
+            "nat_k": "국적" if ko else "Nation", "nat": self._nationality_html(p),
+            "name_k": "이름" if ko else "Name", "name": p["name"],
+            "team_k": "소속" if ko else "Club", "team": team_name,
+            "assets_k": "재산" if ko else "Assets", "assets": fmt_money(p.get("total_assets", 0)),
+            "salary_k": "연봉" if ko else "Salary", "salary": fmt_money(p.get("salary", 0)),
+        }
+        for key, cell in self._top_cells.items():
+            # 값이 비면(소속팀 없음 등) 설명 칸까지 같이 숨긴다
+            base = key[:-2] if key.endswith("_k") else key
+            show = bool(vals.get(base, ""))
+            cell.setText(vals.get(key, ""))
+            cell.setVisible(show)
+            sep = self._top_seps.get(key)
+            if sep is not None:
+                sep.setVisible(show)
 
     # ── 액션 ──────────────────────────────────────
 

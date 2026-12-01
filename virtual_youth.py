@@ -137,6 +137,37 @@ def is_virtual(c, tid, _v=None):
     return tid in (_v if _v is not None else vids(c))
 
 
+def display_label(c, tid, age=None):
+    """[2026-11-29 신설, 신민용 요청: "리버풀 유스 대신 리버풀 U-21처럼"] 가상 유스 팀의 화면 표시 이름 — "모구단 U-21"
+    (또는 U-18). 가상 유스가 아니면 None(호출부는 원래 팀 이름 그대로).
+      · 지금 유스(VY_GEN_V3 OFF): 한 풀(나이 VY_SA_AGE, 첼시 U-21형) → 항상 "U-21".
+      · VY_GEN_V3 ON: 같은 유스팀 행 안을 나이로 나눈다 — 산하팀(B·C팀)이 있는 구단은 U-18만, 없는 구단은 18세 이하 U-18,
+        19세 이상 U-21. age(그 시점 나이)를 모르면 None(원래 이름).
+    팀 행 이름(teams.name)은 바꾸지 않는다 — 표시만."""
+    if not tid:
+        return None
+    cur = _cur(c)
+    try:
+        r = cur.execute("SELECT t.classification_status, t.parent_team_id, p.name FROM teams t "
+                        "LEFT JOIN teams p ON p.id = t.parent_team_id WHERE t.id=?", (tid,)).fetchone()
+    except Exception:
+        return None
+    if not r or r[0] != STATUS or not r[2]:
+        return None
+    if not getattr(_C, "VY_GEN_V3", False):
+        return f"{r[2]} U-21"
+    try:
+        has_aff = cur.execute("SELECT 1 FROM teams WHERE parent_team_id=? AND classification_status='AFFILIATE' "
+                              "LIMIT 1", (r[1],)).fetchone() is not None
+    except Exception:
+        has_aff = False
+    if has_aff:
+        return f"{r[2]} U-18"
+    if age is None:
+        return None
+    return f"{r[2]} {'U-18' if int(age) <= 18 else 'U-21'}"
+
+
 def mil_virtual(c, tid):
     """[병역] tid가 가상 유스 팀이면 True(가상 팀이 없으면 항상 False — OFF 동일).
     입대: 계약·연봉 0을 유지한 채 복귀처 = 그 가상 팀(임대 형식), 빈자리 복제 없음(풀은 intake가 채운다).
@@ -464,16 +495,69 @@ def _ids_in(cur, table, col, ids):
     return out
 
 
+# ── [2026-11-28 재설계, 신민용 확정 — V2 성인 진로 시장 보류(constants.VY_SA_CAREER_MKT)] ─────────────────────────
+# 24세 정리 때 잠재 85+ 필드 유스만 지우지 않고 보류한다 → 1차 인원 보충은 보류 선수를 신인 대체 후보에서 빼고 돌고
+# (youth_supply._Pool) → 그 뒤 youth_career.run이 남은 빈자리로 배치하고, 못 찾은 보류 선수를 바로 정리한다(hold_purge).
+# 보류 목록은 한 오프시즌 안에서만 쓴다 — 오프시즌 시작(hold_reset)·진로 시장 끝·유스팀 폐쇄 직전에 비운다.
+CAREER_POT_MIN = 85
+_SA_HOLD = set()      # 이번 오프시즌 진로 시장 대상(보류 중인 24세 잠재 85+ 필드 유스) id
+
+
+def career_hold_on():
+    """진로 시장 보류를 쓰는가 — 스위치가 켜져 있고, 기본 게임 유스팀(단독 모드)이며, V3가 꺼져 있을 때만."""
+    return bool(getattr(_C, "VY_SA_CAREER_MKT", False)) and standalone() and not v3()
+
+
+def hold_ids():
+    """보류 중인 선수 id 집합(읽기 전용으로 쓸 것)."""
+    return _SA_HOLD
+
+
+def hold_reset():
+    """보류 목록 비우기 — 오프시즌 시작 때. 남은 선수는 다음 24세 정리가 기존 규칙대로 지운다."""
+    _SA_HOLD.clear()
+
+
+def hold_purge(c, year):
+    """보류 선수 중 아직 유스팀에 남은 선수(진로 시장 미배치)를 기존 24세 정리와 같은 방식으로 지우고 보류 목록을 비운다.
+    보류가 비어 있으면 아무것도 안 한다. 반환 (삭제, 아카이브)."""
+    if not _SA_HOLD:
+        return 0, 0
+    cur = _cur(c)
+    v = vids(cur)
+    hold = sorted(_SA_HOLD)
+    _SA_HOLD.clear()
+    if not v:
+        return 0, 0
+    left = []
+    for k in range(0, len(hold), 500):
+        part = hold[k:k + 500]
+        pp = ",".join("?" * len(part))
+        left += [r[0] for r in cur.execute(f"SELECT id, team_id FROM ai_players WHERE id IN ({pp})", part).fetchall()
+                 if r[1] in v]
+    STATS["career_hold_purged"] += len(left)
+    return _purge(cur, sorted(left), year)
+
+
 def cleanup(c, year):
     """24세 이상 미승격 가상 유스 정리 — 보존 기록이 있으면 은퇴 아카이브, 없으면 참조까지 완전 삭제(한 SAVEPOINT).
-    자유 이적 등록·대체 신인 없음. 반환 (삭제, 아카이브)."""
+    자유 이적 등록·대체 신인 없음. 반환 (삭제, 아카이브).
+    [2026-11-28] 진로 시장 보류가 켜져 있으면(career_hold_on) 잠재 85+ 필드 유스는 지우지 않고 보류 목록에 넣는다."""
     cur = _cur(c)
     v = vids(cur)
     if not v:
         return 0, 0
     ph = ",".join("?" * len(v))
-    ids = [r[0] for r in cur.execute(
-        f"SELECT id FROM ai_players WHERE team_id IN ({ph}) AND age > ? ORDER BY id", (*sorted(v), MAX_AGE)).fetchall()]
+    rows = cur.execute(
+        f"SELECT id, position, potential_ovr FROM ai_players WHERE team_id IN ({ph}) AND age > ? ORDER BY id",
+        (*sorted(v), MAX_AGE)).fetchall()
+    if career_hold_on():
+        held = [r[0] for r in rows if r[1] != "GK" and (r[2] or 0) >= CAREER_POT_MIN]
+        _SA_HOLD.update(held)
+        STATS["career_hold"] += len(held)
+        ids = [r[0] for r in rows if r[0] not in _SA_HOLD]
+    else:
+        ids = [r[0] for r in rows]
     return _purge(cur, ids, year)
 
 
@@ -696,6 +780,26 @@ def _v3_key(cur):
     return int(h)
 
 
+def _v3_rare_roll(cur, year, vt, seq, g, vtier, cname, cont, pname, pos):
+    """[VY_V3_RARE95] 원본 유스 생성(_gen_topup_rows)과 같은 잠재력 추첨 한 번 → (잠재력, 종류).
+    시드 = (월드 키, 연도, 유스팀, 생성 순번) — 들어갈 때 random 상태(V3 전용 구간 포함)를 보관하고 나올 때 되돌린다."""
+    import zlib
+    from ai_lifecycle import _prestige_star_prob
+    from database import split_star_prob_by_position, compute_ai_growth_cap, roll_potential_ovr
+    from data.prestige_clubs import prestige_level
+    st = random.getstate()
+    try:
+        random.seed(zlib.crc32(f"{_v3_key(cur)}|rare95|{int(year)}|{int(vt)}|{int(seq)}".encode("utf-8")))
+        pw, pe = _prestige_star_prob(g, prestige_level(cname, pname))
+        pw, pe = split_star_prob_by_position(pw, pe, pos, "bench")
+        u = random.random()
+        kind = "worldclass" if u < pw else ("elite" if u < pw + pe else None)
+        cap = compute_ai_growth_cap(g, vtier, cname, cont)
+        return int(roll_potential_ovr(cap, kind)), (kind or "wildcard")
+    finally:
+        random.setstate(st)
+
+
 class _v3_rng:
     """유스 V3 전용 난수 구간 — 들어갈 때 게임 random 상태를 보관하고 (월드 키, 태그)로 시드, 나올 때 되돌린다.
     그 안에서 쓰는 random·(random에서 시드를 받는) numpy 난수는 게임 난수 흐름을 소비하지 않는다."""
@@ -841,6 +945,13 @@ def _v3_make(cur, ctx, vt, pname, f, vtier, cname, cont, year, roster, cells, ag
             lift = (sampled, hi, ovr)
         else:
             lift = None
+        rare = None
+        if getattr(_C, "VY_V3_RARE95", False):
+            # [2026-11-30 VY_V3_RARE95] 원본 추첨 결과가 95 이상일 때만 반영 — constants 정의부 주석 참고
+            rp, rk = _v3_rare_roll(cur, year, vt, len(ros), g, vtier, cname, cont, pname, pos)
+            if rp >= 95 and rp > pot:
+                rare = (pot, rp, rk)
+                pot = rp
         for j, sname in enumerate(_V3_ROW_STATS):
             r[3 + j] = stats[sname]
         r[18] = ovr
@@ -857,6 +968,11 @@ def _v3_make(cur, ctx, vt, pname, f, vtier, cname, cont, year, roster, cells, ag
         cur.execute("INSERT OR REPLACE INTO vy3_talent(player_id, tier) VALUES(?,?)", (nid, k))
         if lift:
             cur.execute("INSERT OR REPLACE INTO vy3_pot_lift(player_id, sampled, band_hi, ovr15) VALUES(?,?,?,?)", (nid,) + lift)
+        if rare:
+            cur.execute("CREATE TABLE IF NOT EXISTS vy3_rare95(player_id INTEGER PRIMARY KEY, v3_pot INTEGER, pot INTEGER, "
+                        "kind TEXT, year INTEGER, vt INTEGER)")
+            cur.execute("INSERT OR REPLACE INTO vy3_rare95 VALUES(?,?,?,?,?,?)", (nid,) + rare + (year, vt))
+            V3_LOG["rare95"] += 1
         ros.append((nid, pos, ovr))
         out.append((nid, max(0, int(age) - e)))
         V3_LOG[f"pot_{('normal', 'good', 'special')[k]}"] += 1

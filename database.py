@@ -5996,6 +5996,7 @@ def init_db(load=True):
     _migrate_sia_unique_country()   # [2026-11] 개인상 중복 판정에 나라 포함 — 같은 이름 대회 상 누락 (1회성, 아래 참고)
     _migrate_backfill_intl_continent()   # 대륙컵 continent 컬럼 1회성 백필 (1회성, 아래 참고)
     _migrate_phantom_career_entries()   # 유령 재직기록(길이0·0경기) 정리 (1회성, 아래 참고)
+    _migrate_preseason_stub_career_entries()   # [2026-11-28] 재계약 뒤 프리시즌 이적으로 남은 1주짜리 줄 정리(1회성)
     _migrate_orphaned_ai_players()   # 이름 지어놓고 통째로 사라진 고아 ai_players 복구 (1회성, 아래 참고)
     compact_existing_match_archive()   # 기존 세이브 match_results_archive 요약+정리 (1회성, 아래 참고)
     _migrate_ensure_military_world()   # [2026-10] 병역 시스템: 기존 세이브에 군데스리가 국가·리그·팀 추가 (기능 켜졌을 때만)
@@ -7466,6 +7467,77 @@ def _migrate_history_db_split_v2():
         except sqlite3.OperationalError:
             pass
     print(f"[MIGRATE] history.db 분리 2차 완료 {_t_mig.perf_counter()-_t0:.2f}s")
+
+
+def is_preseason_stub_entry(c, row, end_week):
+    """[2026-11-28 신설, 신민용 리포트: 재계약 뒤 프리시즌 오퍼로 이적하면 경력표에 "2003-01-01~01-07 RB 라이프치히
+    0경기(연장 4년)" 같은 1주짜리 줄이 남는다] 연도가 바뀌면 같은 팀 재직이 새 연도 줄(1주차 시작)로 이어지는데,
+    프리시즌 오퍼(1주차)를 받아 2주차(MY_PRESEASON_MOVE_WEEK)에 떠나면 그 새 줄이 경기 하나 없이 1주 만에 닫혀 남는다.
+    이 줄이 그런 "프리시즌 껍데기"인지 판정한다(난수·게임 상태 변경 없음, 조회만).
+    row: career_entries 한 행(sqlite Row/dict). end_week: 그 줄이 끝나는(끝난) 주차 — 열린 줄이면 지금 주차.
+    조건(전부): 시작 연도의 프리시즌 이동 주차 이전에 시작해 그 주차 안에 끝남 · 리그 출전 0 · 같은 팀의 직전 줄이
+    전년도 52주차에 닫힘(= 연도 전환으로 이어진 같은 재직) · 그 기간에 이 팀 소속으로 뛴 리그 외 경기 0."""
+    from constants import MY_PRESEASON_MOVE_WEEK as _PMW
+    y = row["start_year"] or 0
+    sw = row["start_week"] or 1
+    if not y or sw > _PMW or (end_week or 0) > _PMW:
+        return False
+    if row["end_year"] and row["end_year"] != y:
+        return False
+    if (row["matches"] or 0) > 0:
+        return False
+    prev = c.execute("""SELECT end_year, end_week FROM career_entries
+        WHERE team_id=? AND end_year>0 AND id<>?
+        ORDER BY end_year DESC, end_week DESC, id DESC LIMIT 1""", (row["team_id"], row["id"])).fetchone()
+    if not prev or prev["end_year"] != y - 1 or (prev["end_week"] or 0) < 52:
+        return False
+    for tbl, tour in (("cup_matches", "cup_tournaments"), ("cl_matches", "cl_tournaments"),
+                      ("el_matches", "el_tournaments"), ("ecl_matches", "ecl_tournaments"),
+                      ("sc_matches", "sc_tournaments")):
+        try:
+            hit = c.execute(f"""SELECT 1 FROM {tbl} m JOIN {tour} t ON m.tournament_id=t.id
+                WHERE t.year=? AND m.week BETWEEN ? AND ? AND m.my_played=1 AND m.my_team_id=? LIMIT 1""",
+                            (y, sw, end_week, row["team_id"])).fetchone()
+        except sqlite3.OperationalError:
+            hit = None
+        if hit:
+            return False
+    return True
+
+
+def _migrate_preseason_stub_career_entries():
+    """[2026-11-28 신설] 위 is_preseason_stub_entry에 걸리는, 이미 닫혀 남아 있는 1주짜리 줄을 지우고 그 줄의 떠난 경로
+    (exit_type·임대 상대)를 같은 팀 직전 줄(전년도 줄)로 옮긴다 — 이번에 game_engine.join_team이 새로 만들지 않게
+    고쳤지만 예전 플레이로 생긴 줄은 세이브에 남아 있으므로. 그 줄에만 있던 재계약 표시(연장·계약 연수)는 함께 사라진다
+    (게임 로그에는 남아 있음). meta 플래그로 세이브당 1회."""
+    conn = get_conn(); c = conn.cursor()
+    try:
+        done = c.execute("SELECT value FROM meta WHERE key='career_entries_preseason_stub_v1'").fetchone()
+    except sqlite3.OperationalError:
+        return
+    if done and done["value"] == "1":
+        return
+    try:
+        n = 0
+        rows = c.execute("SELECT * FROM career_entries WHERE end_year>0 AND start_year=end_year "
+                         "ORDER BY id").fetchall()
+        for r in rows:
+            if not is_preseason_stub_entry(c, r, r["end_week"]):
+                continue
+            prev = c.execute("""SELECT id, exit_type FROM career_entries
+                WHERE team_id=? AND end_year>0 AND id<>?
+                ORDER BY end_year DESC, end_week DESC, id DESC LIMIT 1""", (r["team_id"], r["id"])).fetchone()
+            if r["exit_type"] and prev and not prev["exit_type"]:
+                c.execute("UPDATE career_entries SET exit_type=?, loan_partner_team=COALESCE(?, loan_partner_team) "
+                          "WHERE id=?", (r["exit_type"], r["loan_partner_team"] or None, prev["id"]))
+            c.execute("DELETE FROM career_entries WHERE id=?", (r["id"],))
+            n += 1
+        c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('career_entries_preseason_stub_v1','1')")
+        conn.commit()
+        if n:
+            print(f"[MIGRATE] career_entries 프리시즌 1주짜리 줄 {n}건 정리")
+    except sqlite3.OperationalError as e:
+        print(f"[MIGRATE] career_entries 프리시즌 1주짜리 줄 정리 건너뜀: {e}")
 
 
 def _migrate_phantom_career_entries():

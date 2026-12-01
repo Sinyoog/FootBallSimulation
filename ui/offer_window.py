@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QPushButton, QFrame, QScrollArea, QWidget, QComboBox
 )
 from PyQt6.QtCore import Qt, QTimer
-from game_engine import fmt_money, get_difficulty
+from game_engine import fmt_money, fmt_weekly_salary, get_difficulty
 from ui.center_panel import show_toast
 
 STYLE = """
@@ -752,7 +752,7 @@ class OfferWindow(QDialog):
                          "color:#ffd700;font-size:12px;font-weight:bold;"); r += 1
         _sal = self.offer_salaries[idx]
         # [2026-11-13 신민용] "연 5.1천만원 / (주 98만원)" 두 줄로 — 저절로 줄바꿈되면 괄호 중간에서 끊겼다.
-        _sal_txt = "무급" if _sal == 0 else f"연 {fmt_money(_sal)}\n(주 {fmt_money(max(1, _sal // 52))})"
+        _sal_txt = "무급" if _sal == 0 else f"연 {fmt_money(_sal)}\n(주 {fmt_weekly_salary(_sal)})"
         self._kv_row(kv, r, "연봉", _sal_txt, need, "color:#00cc44;font-size:12px;font-weight:bold;"); r += 1
         # [2026-07] 이적료 — 무소속(FA)이면 0이라 줄 자체를 안 그린다.
         _fee = offer.get("transfer_fee", 0)

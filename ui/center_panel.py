@@ -3236,7 +3236,23 @@ class CenterPanel(QWidget):
             eclm["cl_kind"] = "conference"
             return eclm
         from competition import cup_engine
-        return cup_engine.get_my_cup_match(week, day=day, p=p, st=st, include_played=include_played)
+        cum = cup_engine.get_my_cup_match(week, day=day, p=p, st=st, include_played=include_played)
+        if cum:
+            return cum
+        # [2026-11-30 버그수정, 신민용 리포트: "다음 주 일정에 챔스 2차전만 뜨고 1차전은 안 뜬다 — 유로파·컨퍼런스도"]
+        # 다음 라운드 대진은 이전 라운드가 끝나는 주의 마지막 날에야 생겨서, 그 전 주에 보는 다음 주 1차전은 경기 행이
+        # 없다 — 아직 살아 있으면 "(미정)"으로 보여준다(competition_common.get_my_pending_ko_match). 실제 경기 행이
+        # 생기면 위 get_my_*_match가 먼저 걸리므로 겹치지 않는다. 날짜는 위 게이트(_week_intl_cl_day) 그대로.
+        if include_played:
+            return None
+        for _kind, _fn in (("champions", champions_engine.get_my_pending_cl_stage),
+                           ("europa", europa_engine.get_my_pending_el_stage),
+                           ("conference", conference_engine.get_my_pending_ecl_stage)):
+            _pend = _fn(week, day=day, p=p, st=st)
+            if _pend:
+                _pend["cl_kind"] = _kind
+                return _pend
+        return None
 
     # ── 액션 ─────────────────────────────────────
 

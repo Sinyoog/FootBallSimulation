@@ -1448,7 +1448,9 @@ def _award_cl_awards(t, my_tid, mode="finish"):
     _list_kinds = ("챔피언스리그 베스트11", "챔피언스리그 시즌MVP", "챔피언스리그 영플레이어",
                    "챔피언스리그 득점왕", "챔피언스리그 골든글러브")
     if mode == "best11_only":
-        awards = [a for a in awards if a[0] in _list_kinds
+        # [2026-11-29 신민용 확정] 골든글러브는 은퇴 시점에도 명단과 같은 v3.2로 정한다(game_engine.
+        # _settle_my_club_cup_early) — 예전 판정(클린시트 최다)으로는 주지 않는다.
+        awards = [a for a in awards if a[0] in _list_kinds and a[0] != "챔피언스리그 골든글러브"
                   and not conn.execute("SELECT 1 FROM awards WHERE year=? AND award_type=? AND league_name=? "
                                        "AND is_mine=1", (year, a[0], t["name"])).fetchone()]
     else:
@@ -1687,3 +1689,8 @@ def get_my_cl_matches():
             "my_played": m.get("my_played", 0),
         })
     return out
+
+def get_my_pending_cl_stage(week, day=None, p=None, st=None):
+    """[2026-11-30 버그수정] 다음 라운드 1차전이 아직 안 만들어졌을 때 "(미정)" 표시 — competition_common.get_my_pending_ko_match."""
+    from competition.competition_common import get_my_pending_ko_match
+    return get_my_pending_ko_match(CHAMPIONS_CFG, week, day=day, p=p, st=st)

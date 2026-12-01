@@ -76,6 +76,19 @@ _COMP_COLORS = {
 }
 _DEFAULT_BOX_COLOR = "#3d7a99"  # kind 정보 없는 구버전 로그용 폴백(예전 고정색)
 
+# [2026-11-28 신설, 신민용 요청: "경기 필터를 했을 때 위에 전체 | 리그 | 컵 | 대항전 | 국제로 나눠지게 하고
+# 거기에 맞는 것만 뜨게 — 기본 상태는 전체"] "경기" 탭 아래 하위 필터. 경기 헤더 마커의 kind로 나눈다.
+#   리그 = 리그 + 승강 플레이오프, 컵 = 국내컵·3·4부 컵·국내 슈퍼컵,
+#   대항전 = 챔스·유로파·컨퍼런스·(대륙) 슈퍼컵·클럽 월드컵, 국제 = 국가대표 A매치·U-23 올림픽.
+# kind가 없는 구버전 로그 상자는 "전체"에서만 보인다.
+_MATCH_SUB_OF_KIND = {
+    "league": "league", "po": "league",
+    "cup": "cup", "lower_cup": "cup", "domestic_sc": "cup",
+    "cl": "cont", "europa": "cont", "conference": "cont", "supercup": "cont", "cwc": "cont",
+    "intl": "intl", "olympic": "intl",
+}
+_MATCH_SUB_MODES = (("all", "전체"), ("league", "리그"), ("cup", "컵"), ("cont", "대항전"), ("intl", "국제"))
+
 
 def _box_bg(hex_color: str, alpha: float = 0.15) -> str:
     """대회 테두리색을 은은한 반투명 배경색으로 변환(rgba)."""
@@ -310,6 +323,7 @@ def _news_group_html(g) -> str:
 # [2026-11 변경] 버튼이 줄을 꽉 채우도록(같은 폭으로 늘어남) 좌우 여백을 없애고, 플레이어 패널
 # 탭 버튼(전체/기본/시즌/신체/스탯)처럼 11px 굵게. 색(선택=파랑)은 예전 그대로.
 _LOG_HEADER_H = 26
+_LOG_SUB_H = 22   # [2026-11-28] 경기 탭 하위 필터 줄 높이
 _LOG_MODE_BTN_QSS = """
 QPushButton {
     background:#232323; color:#999; border:1px solid #333;
@@ -435,6 +449,27 @@ class LogPanel(QWidget):
         self._mode_buttons[self._filter_mode].setChecked(True)
         lay.addWidget(header_w)
 
+        # [2026-11-28 신설] "경기" 탭 하위 필터 [전체 | 리그 | 컵 | 대항전 | 국제] — 경기 탭일 때만 보인다.
+        # 게임을 켤 때마다 "전체"로 시작한다(신민용 요청: 기본 상태는 전체).
+        self._match_sub = "all"
+        self._sub_w = QWidget()
+        sub_row = QHBoxLayout(self._sub_w)
+        sub_row.setContentsMargins(0, 0, 0, 2)
+        sub_row.setSpacing(3)
+        self._sub_buttons = {}
+        for sub_key, sub_label in _MATCH_SUB_MODES:
+            b = QPushButton(sub_label)
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setFixedHeight(_LOG_SUB_H)
+            b.setStyleSheet(_LOG_MODE_BTN_QSS)
+            b.clicked.connect(lambda _checked, k=sub_key: self._set_match_sub(k))
+            sub_row.addWidget(b, 1)
+            self._sub_buttons[sub_key] = b
+        self._sub_buttons["all"].setChecked(True)
+        self._sub_w.setVisible(self._filter_mode == "match")
+        lay.addWidget(self._sub_w)
+
         self.te = QTextBrowser()
         self.te.setReadOnly(True)
         self.te.setOpenLinks(False)              # 링크 클릭을 직접 처리(외부 브라우저 X)
@@ -515,7 +550,22 @@ class LogPanel(QWidget):
             return
         self._filter_mode = mode
         self._save_filter_mode()
+        self._sub_w.setVisible(mode == "match")
         self._render_full()
+
+    def _set_match_sub(self, sub: str):
+        """[2026-11-28 신설] 경기 탭 하위 필터(전체/리그/컵/대항전/국제) — 캐시만 다시 걸러 그린다."""
+        if sub == self._match_sub:
+            return
+        self._match_sub = sub
+        if self._initialized:
+            self._render_full()
+
+    def _group_shown(self, g) -> bool:
+        """경기 탭 하위 필터를 통과하는 상자인가. 경기 탭이 아니거나 "전체"면 항상 True."""
+        if self._filter_mode != "match" or self._match_sub == "all":
+            return True
+        return bool(g.get("match")) and _MATCH_SUB_OF_KIND.get(g.get("kind")) == self._match_sub
 
     # ── 필터 선택 저장/복원 ─────────────────────────
     # [2026-08 신설, 신민용 요청: "뉴스를 선택하고 게임을 끄면 다시 켰을
@@ -619,7 +669,9 @@ class LogPanel(QWidget):
             texts = [text for text, log_type in self._year_entries
                      if _passes_filter(text, log_type, self._filter_mode)]
             groups, _ = _group_day_lines(texts)
-            shown = reversed(groups) if self._sort_desc else groups
+            # [2026-11-28] 경기 탭 하위 필터 — 보여줄 상자만 거르고, "마지막 상자" 상태는 거르기 전 기준.
+            visible = [g for g in groups if self._group_shown(g)]
+            shown = reversed(visible) if self._sort_desc else visible
             chunk_html = "".join(_day_group_html(g) for g in shown)
             self._last_group = groups[-1] if groups else None
         self.te.setHtml(f'<div style="font-family:\'Malgun Gothic\',monospace;'
@@ -735,13 +787,18 @@ class LogPanel(QWidget):
             return
         if groups:
             # [2026-11] 정렬이 켜져 있으면 새 상자들도 거꾸로 이어 붙여 맨 앞에 끼워 넣는다.
-            shown = list(reversed(groups)) if self._sort_desc else groups
             if self._filter_mode == "news":
+                shown = list(reversed(groups)) if self._sort_desc else groups
                 chunk_html = "".join(_news_group_html(g) for g in shown)
                 self._last_news_key = groups[-1]["key"]
             else:
+                # [2026-11-28] 경기 탭 하위 필터 — 새 상자 중 통과한 것만 붙인다(마지막 상자 상태는 거르기 전 기준).
+                visible = [g for g in groups if self._group_shown(g)]
+                shown = list(reversed(visible)) if self._sort_desc else visible
                 chunk_html = "".join(_day_group_html(g) for g in shown)
                 self._last_group = groups[-1]
+            if not chunk_html:
+                return
             # QTextBrowser.append()은 기존 내용을 다시 파싱/렌더링하지 않고
             # 끝에 새 블록만 덧붙인다 — 여기가 "증분" 갱신의 핵심.
             # (정렬 켜짐이면 맨 앞에 끼워 넣는다 — _add_groups_html)

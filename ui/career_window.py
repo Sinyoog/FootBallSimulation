@@ -173,6 +173,11 @@ QHeaderView::section { background:#252525; color:#888; border:none; padding:4px;
 QTableWidget::item { padding: 4px 8px; }
 """
 
+# [2026-11-29 신민용 확정] 유료로 들어온 행 — 곧장 임대를 나가도 이적란에 들어온 경로와 영입 이적료를
+# 우선 표시한다(예전엔 이적/오퍼/구매만 봐서 판매추진·정원 정리 매각·완전 이적은 임대 표시 뒤에 금액이 붙었다).
+_PAID_IN_TYPES = ("이적", "오퍼", "구매", "판매추진", "정원 정리 매각", "완전 이적")
+
+
 class CareerWindow(QDialog):
     def __init__(self, lang="ko", parent=None):
         super().__init__(parent)
@@ -753,7 +758,7 @@ class CareerWindow(QDialog):
             # 행(이적/오퍼/구매 + 실제 이적료 있음)이면, 들어온 이유(이적료
             # 포함)를 우선한다 — 임대 나간 사실은 받는 팀 행에 "임대(진행중)"
             # 으로 이미 뜨니 여기서 또 보여줄 필요가 없다.
-            if (exit_t == "임대" and in_type in ("이적", "오퍼", "구매")
+            if (exit_t == "임대" and in_type in _PAID_IN_TYPES
                     and e.get("transfer_fee", 0)):
                 _exit_disp = ""
                 exit_t = ""
@@ -925,8 +930,11 @@ class CareerWindow(QDialog):
         visible = [e for e in entries if not _is_empty_short(e)]
         tbl = self._make_table(len(visible), cols)
 
-        from game_engine import get_full_history_extras_for_period, team_matches_played_in_window
+        from game_engine import (get_full_history_extras_for_window, career_entry_windows,
+                                 team_matches_played_in_window)
         _nat = get_player().get("nationality", "")
+        # [2026-11-28] 줄마다 유효 주차 구간 — 전체 줄(숨긴 줄 포함) 기준으로 겹치지 않게 나눈다.
+        _windows = career_entry_windows(entries)
         # [2026-08 신설, 15순위] 팀 이력 탭과 동일한 방식(birth_year 기준).
         _birth_year = get_player().get("birth_year")
         for i, e in enumerate(visible):
@@ -956,9 +964,12 @@ class CareerWindow(QDialog):
             # 진행 중인 스틴트일수록 이 창(extras)이 놓치는 기간이 커진다.
             # team_matches_played_in_window와 동일하게, 진행 중이면 현재
             # 연도까지로 맞춘다.
-            _extras_end_year = ey if ey else get_state().get("current_year", sy or 0)
-            extras = get_full_history_extras_for_period(
-                e.get("team_id", 0), _nat, sy or 0, _extras_end_year)
+            # [2026-11-28 수정, 신민용 리포트: 2003년 시즌 전에 떠난 라이프치히 줄에 13경기(레알 소속 챔스 1경기·
+            # 이적 뒤 라이프치히 일정·말라위 국대 4경기)가 붙음] 예전엔 리그 외 대회를 "그 팀 · 그 해(연도만)"로 찾았다.
+            # 이제 이 줄의 유효 주차 구간 안 경기만, 클럽 대회 출전은 내 소속팀이 이 팀일 때만, 국대는 그 주차의 줄
+            # 하나에만 센다(game_engine.career_entry_windows / get_full_history_extras_for_window).
+            _sk, _ek = _windows.get(e.get("id"), (0, 0))
+            extras = get_full_history_extras_for_window(e.get("team_id", 0), _nat, _sk, _ek)
 
             # 출전: 리그 출전/분모 + 그 외 대회 출전/분모 (팀 이력의 '22/24'와 동일 원리)
             _league_total = team_matches_played_in_window(

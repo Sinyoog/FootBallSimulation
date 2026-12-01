@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPainter, QBrush, QColor, QPen
 
-from game_engine import (get_player, get_team_rank, get_team_rank_with_zone_color, fmt_money,
+from game_engine import (get_player, get_team_rank, get_team_rank_with_zone_color, fmt_money, fmt_weekly_salary,
                          is_hard_mode, is_easy_mode, get_season_all_competition_appearances,
                          _get_season_total_matches, team_matches_played_in_window, get_state)
 from constants import (ALL_STATS, STAT_KO, STAT_EN, _LEGACY_TALENT_ALIAS,
@@ -573,7 +573,8 @@ class PlayerPanel(QWidget):
         # [2026-07 수정, 신민용 지적: "축구는 월급이 아니라 주급으로 얘기하지
         # 않나"] 실제 축구는 유럽 기준 관례상 항상 '주급'으로 얘기한다
         # (손흥민 주급 X억 식) — 월급 표기를 주급으로 바꾼다.
-        weekly = max(1, salary // 52) if salary > 0 else 0
+        # [2026-11 버그수정] 주급은 원 단위로 연봉/52 — 예전 max(1, salary//52)는 저연봉에서 연봉과 같은 값이 떴다.
+        weekly_txt = fmt_weekly_salary(salary)
 
         # 국적 표시 (복수국적: 본 국적 맨 앞 + ★, 나머지 병기)
         _nats = []
@@ -584,14 +585,16 @@ class PlayerPanel(QWidget):
         _committed = p.get("intl_committed", "") or ""
         if _committed and any(n == _committed for n, f in _nats):
             _nats.sort(key=lambda nf: 0 if nf[0] == _committed else 1)
+        # [2026-11-27 변경, 신민용 요청] 국기 이모지는 빼고 나라 이름만(윈도에서 "LR 라이베리아"처럼 글자로 보였다),
+        # 국적이 여럿이면 " / "로 잇지 않고 한 줄에 하나씩 — 값 칸이 줄 수만큼 세로로 늘어난다(_info_row 줄바꿈).
         if _nats:
             _parts = []
             for _n, _f in _nats:
                 _mark = "★" if (_committed and _n == _committed) else ""
-                _parts.append(f"{_f} {_n}{_mark}")
-            _nat_str = "  /  ".join(_parts)
+                _parts.append(f"{_n}{_mark}")
+            _nat_str = "\n".join(_parts)
         else:
-            _nat_str = f"{p.get('flag','')} {p.get('nationality','')}"
+            _nat_str = p.get('nationality', '') or ""
 
         rows = [
             ("나이",   f"{p['age']}세 ({p.get('birth_year', p['current_year'] - p['age'])}년생)"),
@@ -635,7 +638,7 @@ class PlayerPanel(QWidget):
                   else f"[{p.get('agent_grade','없음')}등급]"
         rows.append(("에이전트", _ag_txt))
         rows.append(("연봉",   "무급" if salary == 0 else
-                     f"연 {fmt_money(salary)}  [주 {fmt_money(weekly)}]"))
+                     f"연 {fmt_money(salary)}  [주 {weekly_txt}]"))
         rows.append(("총자산", fmt_money(p.get("total_assets",0))))
         for k, v in rows:
             if isinstance(v, _SubSplitRow):
@@ -692,7 +695,7 @@ class PlayerPanel(QWidget):
         self.season_top_lay.addWidget(_info_row("리그", league_name))
         self.season_top_lay.addWidget(_info_row(
             "연봉", "무급" if salary == 0 else
-            f"연 {fmt_money(salary)}  [주 {fmt_money(weekly)}]"))
+            f"연 {fmt_money(salary)}  [주 {weekly_txt}]"))
         if not _hard:
             if _has_team:
                 _mt2 = p.get("manager_type", "베테랑 신뢰")
@@ -934,7 +937,9 @@ def _manager_tactic_texts(team_id):
 
 
 def _my_cont_goal_text(p):
-    """[2026-11 구단 목표 2단계] 내 소속팀의 올해 클럽 대항전 목표 문구(club_goals.cont_goal_text). 실패하면 '--'."""
+    """[2026-11 구단 목표 2단계] 내 소속팀의 올해 클럽 대항전 목표 문구. 실패하면 '--'.
+    [2026-11-28 신민용 요청] 목표와 대회 이름을 두 줄로 — "16강 진출\nCAF 아프리카 클럽 챌린지컵"
+    (호출부가 앞에 "클럽 대항전 : "을 붙여 첫 줄이 "클럽 대항전 : 16강 진출", 둘째 줄이 대회 이름)."""
     try:
         import club_goals as _cg
         from database import get_conn as _gc
@@ -945,9 +950,13 @@ def _my_cont_goal_text(p):
             return "--"
         conn = _gc()
         try:
-            return _cg.cont_goal_text(conn, tid, yr)
+            part = _cg.cont_goal_parts(conn, tid, [yr]).get(int(yr))
         finally:
             conn.close()
+        if not part:
+            return "--"
+        goal, name = part
+        return f"{goal}\n{name}" if name else goal
     except Exception:
         return "--"
 

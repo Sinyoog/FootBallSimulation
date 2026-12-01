@@ -199,6 +199,39 @@ def _winner_of(m) -> int:
     return m["home_team_id"] if m["home_score"] > m["away_score"] else m["away_team_id"]
 
 
+def _team_seed(rule_by_id, by_key, mid, team_id, _depth=0):
+    """team_id가 match mid에 들어온 원래 자리(standing)를 따라가 (side 순서, offset)을 돌려준다 —
+    작을수록 시드가 높다(upper가 lower보다 먼저, 같은 쪽이면 offset 0 = 리그 순위가 가장 좋은 팀).
+    못 찾으면 맨 뒤 시드."""
+    m_def, row = rule_by_id.get(mid), by_key.get(mid)
+    if not m_def or not row or _depth > 8:
+        return (9, 99)
+    for field in ("home", "away"):
+        if row[f"{field}_team_id"] != team_id:
+            continue
+        src = m_def[field]
+        if src["type"] == "standing":
+            return (0 if src["side"] == "upper" else 1, src["offset"])
+        return _team_seed(rule_by_id, by_key, src["match"], team_id, _depth + 1)
+    return (9, 99)
+
+
+def _seeded_pair(rule_by_id, by_key, m_def):
+    """seeded_home 경기의 (홈, 원정) — 두 참조 경기가 다 끝났을 때만, 시드 높은 팀이 홈. 아직이면 None."""
+    teams = []
+    for field in ("home", "away"):
+        src = m_def[field]
+        if src["type"] == "standing":
+            return None   # seeded_home은 winner끼리 경기용(현재 LF) — standing이 섞이면 선언 그대로 둔다
+        ref = by_key.get(src["match"])
+        if not ref or ref["home_score"] == -1:
+            return None
+        w = _winner_of(ref)
+        teams.append((_team_seed(rule_by_id, by_key, src["match"], w), w))
+    teams.sort(key=lambda t: t[0])
+    return teams[0][1], teams[1][1]
+
+
 def _finalize_boundary_match(conn, t, m, year: int, p=None) -> None:
     """boundary(승강 결정) match 하나가 끝났을 때, 실제 승격/강등을 확정한다.
     승자는 upper_league_id로, 패자는 lower_league_id로 — 이게 승강 PO의
@@ -283,6 +316,16 @@ def _finalize_boundary_match(conn, t, m, year: int, p=None) -> None:
             """INSERT INTO promotion_log(year,team_name,from_tier,to_tier,league_name,
                                           from_league_id,to_league_id,team_id) VALUES(?,?,?,?,?,?,?,?)""",
             _log_inserts)
+        # [2026-11-30 승격 재구성 시점 이동] PO로 실제 리그가 바뀐 팀은 오프시즌에 리스케일만 한다(재구성 없음,
+        # 인원 그대로) — 예약만 남긴다(ai_lifecycle.promo_rebuild_reserve_po, 그 해 43주가 새 방식일 때만).
+        try:
+            from ai_lifecycle import promo_rebuild_reserve_po
+            if winner_prev_lid != upper_lid:
+                promo_rebuild_reserve_po(conn, year, winner, "po_up", upper_lid)
+            if loser_prev_lid != lower_lid:
+                promo_rebuild_reserve_po(conn, year, loser, "po_down", lower_lid)
+        except Exception:
+            pass
 
     # 로그용 "원래 소속" 비교가 끝난 뒤에야 실제로 옮긴다(순서 중요 —
     # 먼저 옮기면 위 winner_prev_lid/loser_prev_lid가 이미 새 값이 되어버려
@@ -408,13 +451,22 @@ def process_po_week(week: int, day=None) -> None:
         if not rule:
             continue
         by_key = {r["match_key"]: r for r in rows}
+        rule_by_id = {d["id"]: d for d in rule["matches"]}
         for m_def in rule["matches"]:
             mid = m_def["id"]
             cur = by_key.get(mid)
             if not cur:
                 continue
             changed = {}
+            if m_def.get("seeded_home") and cur["home_team_id"] == 0 and cur["away_team_id"] == 0:
+                # [2026-11 신민용 확정] 순위 높은 쪽 홈 — 두 승자가 다 정해질 때까지 기다렸다가 시드로 홈을 정한다.
+                _seeded = _seeded_pair(rule_by_id, by_key, m_def)
+                if _seeded is None:
+                    continue   # 참조 경기 중 하나가 아직 안 끝남
+                changed["home_team_id"], changed["away_team_id"] = _seeded
             for field in ("home", "away"):
+                if m_def.get("seeded_home") and changed:
+                    break
                 src = m_def[field]
                 if src["type"] != "winner":
                     continue

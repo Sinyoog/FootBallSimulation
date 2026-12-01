@@ -230,6 +230,11 @@ QHeaderView::section { background:#252525; color:#888; border:none; padding:4px;
 """
 
 
+# [2026-11-29 신민용 확정] 유료로 들어온 행 — 곧장 임대를 나가도 이적란에 들어온 경로와 영입 이적료를
+# 우선 표시한다(예전엔 이적/오퍼/구매만 봐서 판매추진·정원 정리 매각·완전 이적은 임대 표시 뒤에 금액이 붙었다).
+_PAID_IN_TYPES = ("이적", "오퍼", "구매", "판매추진", "정원 정리 매각", "완전 이적")
+
+
 class RetireWindow(QDialog):
     def _get_career_matches(self):
         """[2026-08 성능 수정, 신민용 리포트: "재능 좋은 선수로 오래 뛰면
@@ -824,7 +829,7 @@ class RetireWindow(QDialog):
             # 행(이적/오퍼/구매 + 실제 이적료 있음)이면, 들어온 이유(이적료
             # 포함)를 우선한다 — 임대 나간 사실은 받는 팀 행에 "임대(진행중)"
             # 으로 이미 뜨니 여기서 또 보여줄 필요가 없다.
-            if (exit_t == "임대" and in_type in ("이적", "오퍼", "구매")
+            if (exit_t == "임대" and in_type in _PAID_IN_TYPES
                     and e.get("transfer_fee", 0)):
                 _exit_disp = ""
                 exit_t = ""
@@ -1024,8 +1029,11 @@ class RetireWindow(QDialog):
         visible = [e for e in entries if not _is_empty_short(e)]
         tbl = self._make_table(len(visible), cols)
 
-        from game_engine import get_full_history_extras_for_period, team_matches_played_in_window
+        from game_engine import (get_full_history_extras_for_window, career_entry_windows,
+                                 team_matches_played_in_window)
         _nat = get_player().get("nationality", "")
+        # [2026-11-28] career_window._club_totals_tab과 같은 유효 주차 구간
+        _windows = career_entry_windows(entries)
         # [2026-08 신설, 15순위 연장] career_window.py의 _club_totals_tab과 동일.
         _birth_year = get_player().get("birth_year")
         for i, e in enumerate(visible):
@@ -1048,9 +1056,9 @@ class RetireWindow(QDialog):
             # (진행 중)일 때 "ey or sy or 0"은 end_year를 start_year 그 해
             # 하나로 뭉개버려서 실제로 열린 컵/챔스/클럽WC/국가대표 경기 대부분을
             # 놓쳤다. 진행 중이면 현재 연도까지로 맞춘다.
-            _extras_end_year = ey if ey else get_state().get("current_year", sy or 0)
-            extras = get_full_history_extras_for_period(
-                e.get("team_id", 0), _nat, sy or 0, _extras_end_year)
+            # [2026-11-28 수정] career_window._club_totals_tab과 같은 기준 — 줄의 유효 주차 구간 안 경기만.
+            _sk, _ek = _windows.get(e.get("id"), (0, 0))
+            extras = get_full_history_extras_for_window(e.get("team_id", 0), _nat, _sk, _ek)
 
             _league_total = team_matches_played_in_window(
                 e.get("team_id", 0), e.get("league_name", ""), sy, sw, ey, ew) or 0
@@ -1694,7 +1702,7 @@ class RetireWindow(QDialog):
                 # (임대)"보다 더 중요한 정보다 — 임대 나간 사실 자체는
                 # 어차피 받는 팀(다음 행)에서 "임대(진행중)"으로 보이므로
                 # 여기서 또 보여줄 필요가 없다.
-                if (exit_t == "임대" and in_type in ("이적", "오퍼", "구매")
+                if (exit_t == "임대" and in_type in _PAID_IN_TYPES
                         and e.get("transfer_fee", 0)):
                     _exit_disp = ""
                     exit_t = ""
@@ -1802,11 +1810,12 @@ class RetireWindow(QDialog):
                 # [2026-07 신설 → 재작성, 신민용 지적: "전체 이력도 포지션
                 # 마다 다르게, 출전도 분모 포함해서" — career_window.py/
                 # retire_window.py의 "전체 이력" 표와 동일 로직.]
-                from game_engine import get_full_history_extras_for_period, team_matches_played_in_window
-                # [2026-07 버그수정, 위와 동일한 원인/수정]
-                _extras3_end_year = ey if ey else get_state().get("current_year", sy or 0)
-                _extras3 = get_full_history_extras_for_period(
-                    e.get("team_id", 0), p.get("nationality", ""), sy or 0, _extras3_end_year)
+                from game_engine import (get_full_history_extras_for_window, career_entry_windows,
+                                         team_matches_played_in_window)
+                # [2026-11-28 수정] 전체 이력 표와 같은 기준 — 줄의 유효 주차 구간 안 경기만.
+                _sk3, _ek3 = career_entry_windows(entries).get(e.get("id"), (0, 0))
+                _extras3 = get_full_history_extras_for_window(
+                    e.get("team_id", 0), p.get("nationality", ""), _sk3, _ek3)
                 _league_total3 = team_matches_played_in_window(
                     e.get("team_id", 0), lg, sy, sw, ey, ew) or 0
                 _grand_played = m + _extras3["matches_played"]

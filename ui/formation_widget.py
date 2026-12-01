@@ -3874,6 +3874,20 @@ class PlayerStatPopup(QDialog):
             pass
         info_tbl.horizontalHeader().setStretchLastSection(True)
         info_tbl.setFixedHeight(22 * len(info_rows) + 4)
+        # [2026-11-29 신민용 요청: "현재 팀이 FC 인테르나치오날레 밀라노처럼 길면 'FC 인테르나치오날레...'로
+        # 잘린다 — 가장 긴 글씨에 맞춰 창 가로가 길어지게"] 표의 기본 크기 힌트는 글자 길이와 무관해서 값 칸이
+        # 창 최소폭(260)에 맞춰 잘렸다. 항목 칸은 내용 폭으로, 값 칸은 가장 긴 값(굵은 이름 포함)의 실제 글자 폭으로
+        # 재서 표 최소폭을 정한다 — 창(adjustSize/WASD 전환 때의 키우기)이 이 폭을 따라 넓어진다.
+        try:
+            info_tbl.resizeColumnToContents(0)
+            _val_w = 0
+            for _r in range(info_tbl.rowCount()):
+                _it = info_tbl.item(_r, 1)
+                if _it is not None and _it.text():
+                    _val_w = max(_val_w, QFontMetrics(_it.font()).horizontalAdvance(_it.text()))
+            info_tbl.setMinimumWidth(info_tbl.columnWidth(0) + _val_w + 24)
+        except Exception:
+            pass
         if (_rename_pid is not None or self._ovr_edit_pid is not None
                 or self._nat_edit_pid is not None):
             info_tbl.setCursor(Qt.CursorShape.PointingHandCursor)

@@ -27,7 +27,24 @@ _pending_transfer_type: str = ""  # join_team → _save_career_entry 전달용. 
 # [2026-10 신설] 임대 후 완전 이적처럼 "합의된 이적료"가 따로 있는 이벤트용 —
 # _ensure_career_entry가 새 커리어 행을 만들 때 시장가 재계산 대신 이 값을 쓰고
 # 바로 비운다(None=평소처럼 자동 계산).
+# [2026-11-29 신민용 확정 — 커리어 기록 이적료] 오퍼·고가 매각·정원 정리 매각·판매 추진(대체·강제)도
+# join_team이 합의 금액을 여기에 넣는다(예전엔 임대 후 완전 이적만 넣어서, 오퍼는 AI용 추정값이,
+# 정원 정리·판매 추진은 0원이 기록됐다). None = 전달 안 됨(합의 0원과 구분), 새 커리어 행을 만들 때 항상 비운다.
 _pending_transfer_fee = None
+_PAID_TRANSFER_TYPES = ("오퍼", "판매추진", "정원 정리 매각", "완전 이적", "이적", "팔림")
+
+
+def _agreed_transfer_fee(transfer_type, offer):
+    """유료 이동이면 offer에 실린 합의 이적료(천원), 아니면 None(입단·임대·연장 등은 0원으로 기록된다)."""
+    if transfer_type not in _PAID_TRANSFER_TYPES or not offer:
+        return None
+    fee = offer.get("transfer_fee")
+    if fee is None:
+        return None
+    try:
+        return max(0, int(fee))
+    except (TypeError, ValueError):
+        return None
 
 # [2026-07 신설, 신민용+GPT 검토: "강등 프리미엄이 이적시장/노쇠화로
 # 상쇄되는지 확인하고 싶다 — 근데 상시 DB 저장은 과하다"] 평소엔 완전히
@@ -63,7 +80,7 @@ def _relegation_debug_snapshot(team_id, stage, season=None, extra=""):
     print(f"[RELEGATION-DEBUG] {line}")
     try:
         with open(_RELEGATION_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+            f.write(line + "\r\n")
     except Exception:
         pass
 
@@ -179,7 +196,14 @@ def fmt_money(amount_k: int) -> str:
         return "0원"
     if amount_k == 0:
         return "0원"
-    won = amount_k * 1000
+    return fmt_won(amount_k * 1000)
+
+
+def fmt_won(won) -> str:
+    """원 단위 금액 → 표시 문자열(fmt_money와 같은 단위 규칙). 1만원 미만은 원 단위 그대로(반올림)."""
+    won = int(round(won))
+    if won <= 0:
+        return "0원"
     if won >= 1000000000000:    # 1조 이상
         jo  = won // 1000000000000
         eok = (won % 1000000000000) // 100000000
@@ -193,6 +217,15 @@ def fmt_money(amount_k: int) -> str:
     if won >= 10000:            # 1만 이상
         return f"{won//10000:,}만원"
     return f"{won:,}원"
+
+
+def fmt_weekly_salary(salary_k: int) -> str:
+    """[2026-11 버그수정, 신민용 리포트: "연 1,000원인데 [주 1,000원]으로 뜬다"] 연봉(천원 단위) → 주급 표시.
+    예전엔 max(1, salary//52)(천원 단위)라 연봉이 52천원 미만이면 주급이 1천원으로 올라가 연봉과 같게(또는 더 크게)
+    보였다. 원 단위로 나눠 표시한다(연 1,000원 → 주 19원)."""
+    if salary_k <= 0:
+        return "0원"
+    return fmt_won(salary_k * 1000 / 52)
 
 
 def get_player():
@@ -1425,15 +1458,23 @@ def _calc_clean_sheets(c, tid, season, matches=None):
       선수가 안 뛴 경기의 무실점은 그 선수 기록이 아니므로 출전수로 캡한다."""
     if matches is not None and matches <= 0:
         return 0
-    row = c.execute("SELECT league_id FROM teams WHERE id=?", (tid,)).fetchone()
-    if not row:
-        return 0
+    # [2026-11-29 버그수정, 신민용 리포트: "1987 JREL 골든글러브 — 40경기 4실점인데 못 받았다"] 예전엔 팀의 지금
+    # 리그(teams.league_id)로 경기 결과를 찾았다. 승강 처리(43주)가 시상·커리어 기록보다 먼저라, 승격·강등한 팀은
+    # 다음 시즌 리그에서 이번 시즌 경기를 찾아 0건 → 클린시트 0이 됐다(내 선수 커리어 클린시트·리그 골든글러브·
+    # 야신상 클린시트 칸). 승무패(_team_wdl_from_results 호출부)와 같은 규칙으로, 그 시즌 실제로 뛴 리그를 쓰고
+    # 그 시즌 경기가 없을 때만 예전처럼 지금 리그로 대신한다.
+    lid = _team_league_id_for_season(c, tid, season)
+    if lid is None:
+        row = c.execute("SELECT league_id FROM teams WHERE id=?", (tid,)).fetchone()
+        if not row:
+            return 0
+        lid = row["league_id"]
     q = c.execute(
         """SELECT COUNT(*) as cnt FROM match_results
            WHERE league_id=? AND season=? AND home_score>=0
            AND ((home_team_id=? AND away_score=0)
              OR (away_team_id=? AND home_score=0))""",
-        (row["league_id"], season, tid, tid)).fetchone()
+        (lid, season, tid, tid)).fetchone()
     cs = q["cnt"] if q else 0
     if matches is not None:
         cs = min(cs, matches)
@@ -1918,6 +1959,13 @@ def finalize_season_for_retire():
     #    시즌 통계는 아직 살아있다. 이미 이 연도에 내 수상이 기록돼
     #    있으면(중복 호출/시즌종료 후) 건너뛴다.
     _award_tid, _award_tid_matches = _primary_club_this_season(p)
+    # [2026-11-29 버그수정] "이미 이 해 수상이 기록돼 있으면 건너뜀"(은퇴 창을 다시 열 때 리그 상 중복 방지)을 아래
+    # 대회 수상 확정보다 먼저 본다 — 예전엔 대회(국제대회·챔스 베스트 11 등) 수상을 먼저 넣은 뒤 이 검사를 해서, 대회
+    # 상을 하나라도 받으면 리그 개인상 판정 자체가 건너뛰어졌다.
+    _conn = get_conn()
+    _dup = _conn.execute(
+        "SELECT 1 FROM awards WHERE year=? AND is_mine=1 LIMIT 1", (year,)).fetchone()
+    _conn.close()
     # [2026-10] 국제대회 내 베스트 11은 시즌 종료 때 명단으로 정하는데, 시즌 중 은퇴면 그때가
     # 안 온다 — 같은 규칙으로 지금 정한다(리그 출전 수와 무관하게 대표팀으로 뛴 대회만).
     try:
@@ -1928,17 +1976,20 @@ def finalize_season_for_retire():
         _settle_my_cl_best11_early(year)
     except Exception as _xi_e:
         print(f"[AWARD] {year} 챔스 베스트 11(은퇴 시점) 판정 실패(건너뜀): {_xi_e}")
+    # [2026-11-29 신민용 확정] 끝난 리그·국내컵·하위컵·챔스·유로파·컨퍼런스·클럽월드컵 — 시즌 종료 명단과 같은 규칙
+    # (골든글러브 v3.2, 클럽월드컵은 상 전부)으로 지금 정한다. 그 해 AI 기록이 아직 없으면(43주 전) None = 상 없음.
+    _gg_league_ret = None
     try:
-        _settle_my_cwc_awards_early(year)
+        _gg_league_ret = _settle_my_club_cup_early(year, p)
     except Exception as _xi_e:
-        print(f"[AWARD] {year} 클럽 월드컵 MVP·영플레이어(은퇴 시점) 판정 실패(건너뜀): {_xi_e}")
+        print(f"[AWARD] {year} 골든글러브·클럽월드컵(은퇴 시점) 판정 실패(건너뜀): {_xi_e}")
+        _gg_league_ret = {} if _season_records_archived(year) else None
     _min_matches_for_awards = max(6, round(0.35 * _league_full_season_matches(p, team_id=_award_tid)))
     _award_matches_total = p.get("award_matches", p.get("season_matches", 0))
-    if _award_matches_total >= _min_matches_for_awards:
-        _conn = get_conn()
-        _dup = _conn.execute(
-            "SELECT 1 FROM awards WHERE year=? AND is_mine=1 LIMIT 1", (year,)).fetchone()
-        _conn.close()
+    # [2026-11-29 신민용 확정: "시즌 중 은퇴면 끝난 대회 아니면 상을 못 받는다"] 리그가 끝나 그 해 기록이 만들어진
+    # (43주 승강 처리 때) 뒤에만 리그 개인상을 준다 — 팀이 있으면 은퇴는 리그가 끝난 뒤(44주~)에만 되므로 그대로고,
+    # 팀 없이 시즌 중에 은퇴하는 경우만 리그 상이 없다.
+    if _award_matches_total >= _min_matches_for_awards and _gg_league_ret is not None:
         if not _dup:
             _rc = p.get("award_rating_cnt", p.get("season_rating_cnt", 0))
             _rs = p.get("award_rating_sum", p.get("season_rating_sum", 0.0))
@@ -1955,6 +2006,7 @@ def finalize_season_for_retire():
                     season_rating=season_avg_rating,
                     season_cs=_season_cs,
                     season_goals_against=p.get("award_goals_against", p.get("season_goals_against", 0)),
+                    retire_gg_league=_gg_league_ret,
                 )
             except Exception as e:
                 print("finalize_season_for_retire 수상 오류:", e)
@@ -2065,6 +2117,10 @@ def _ensure_career_entry(p, st):
     #    잔류 시즌 줄은 '재직중'(빈 값)으로 둔다.
     #    → 플래그가 '비어있지 않으면' 곧 방금 발생한 입단/이적/오퍼 이벤트.
     tt_e     = _pending_transfer_type
+    # [2026-11-29] 합의 이적료는 유형과 같은 시점에 꺼내고 바로 비운다 — 아래에서 예외가 나도, 유형이
+    # 무료(입단·임대·연장)라 쓰지 않아도, 다음 이적이나 다음 시즌 재직 행으로 넘어가지 않는다.
+    _agreed_fee_e = _pending_transfer_fee if tt_e else None
+    _pending_transfer_fee = None
     if tt_e:
         # 입단/이적/오퍼 이벤트 줄 → 유형·연수 표시, 그리고 즉시 소비
         c_yrs_e = p.get("contract_years", 0)
@@ -2094,9 +2150,11 @@ def _ensure_career_entry(p, st):
     # 0으로 저장되고 있었다 — "이적"/"오퍼"와 동일하게 취급한다.
     _transfer_fee_e = 0
     # [2026-10 신설] 임대 후 완전 이적 — 제안 때 합의된 이적료를 그대로 쓴다.
-    if tt_e == "완전 이적":
-        _transfer_fee_e = int(_pending_transfer_fee or 0)
-        _pending_transfer_fee = None
+    # [2026-11-29 신민용 확정] 유료 이동 전부(오퍼·정원 정리 매각·판매추진·완전 이적) — 합의 금액이 전달됐으면
+    # 유형과 관계없이 그 금액을 그대로 기록한다(0원 합의도 0원). 금액이 전달되지 않은 예외적인 오퍼만
+    # 예전처럼 추정값으로 대신한다.
+    if tt_e in _PAID_TRANSFER_TYPES and _agreed_fee_e is not None:
+        _transfer_fee_e = _agreed_fee_e
     elif tt_e in ("이적", "오퍼", "팔림"):
         _country_e = c.execute(
             "SELECT cn.name FROM leagues l JOIN countries cn ON l.country_id=cn.id WHERE l.id=?",
@@ -4421,7 +4479,7 @@ def _rotate_live_log(reason="", keep_prev_if_tiny=False):
                     open(path, "w", encoding="utf-8").close()
         if reason:
             with open(path, "a", encoding="utf-8") as f:
-                f.write("=== live_sim.log 새로 시작 (%s) ===\n" % reason)
+                f.write("=== live_sim.log 새로 시작 (%s) ===\r\n" % reason)
     except Exception:
         pass
 
@@ -4461,7 +4519,7 @@ def _live_debug(msg):
             except OSError:
                 pass
         with open(path, "a", encoding="utf-8") as f:
-            f.write("[%s] %s\n"
+            f.write("[%s] %s\r\n"
                     % (datetime.datetime.now().strftime("%m-%d %H:%M:%S"), msg))
     except Exception:
         pass
@@ -9259,13 +9317,18 @@ def _pay_salary(p, week):
     이제 salary//52를 매주 지급하는 '주급' 체계로 바꾼다."""
     salary = p.get("salary",0)
     if salary <= 0: return
-    # weekly가 0이 되지 않도록 최솟값 1천원 보장
-    # (F급 tier2~3 등 초저연봉: salary=3~100천원 → salary//52=0 → 무급 표시 버그)
-    weekly = max(1, salary // 52)
     # 에이전트 수수료: 개별 계약 수수료율(agent_fee_rate)이 있으면 그것,
     # 없으면(0) 등급 기본값. 같은 등급이라도 계약마다 수수료가 다를 수 있다.
     fee = p.get("agent_fee_rate", 0) or AGENT_FEE_RATE.get(p.get("agent_grade", AGENT_NONE), 0)
-    net = max(1, int(weekly * (1-fee)))  # 수수료 후도 최소 1천원
+    # [2026-11 버그수정, 신민용 리포트: "연 1,000원인데 주급도 1,000원"] 예전엔 주급 최소 1천원 보장
+    # (max(1, salary//52), 수수료 후도 max(1,…))이라 연봉 52천원 미만이면 1년에 연봉의 최대 52배를 받았다.
+    # 이제 수수료를 뺀 연 실수령액을 52주에 나눠 누적 지급(1~week주 합 = floor(실수령 연액 × week/52)) —
+    # 천원 단위 정수라 저연봉이면 몇 주에 한 번 1천원씩, 1년 합계는 실수령 연액과 같다.
+    _net_year = salary * (1 - fee)
+    _w = max(1, min(52, int(week or 1)))
+    net = int(_net_year * _w / 52) - int(_net_year * (_w - 1) / 52)
+    if net <= 0:
+        return
     assets   = p.get("total_assets",   0) + net
     earnings = p.get("total_earnings", 0) + net  # 이슈10: 누적 수입
     update_player(total_assets=assets, total_earnings=earnings)
@@ -9594,7 +9657,7 @@ def _calc_sale_push_score(p, cur_year):
         awards = conn.execute(
             "SELECT award_type FROM awards WHERE year=? AND is_mine=1", (cur_year,)).fetchall()
         for a in awards:
-            at = a["award_type"] or ""
+            at = _award_effect_name(a["award_type"] or "")
             for key, delta in _SALE_PUSH_AWARD_SCORE.items():
                 if key in at:
                     score += delta
@@ -9702,9 +9765,9 @@ def _weekly_sale_push_check(p, cur_year, cur_week):
             update_player(sale_push_active=1, sale_push_start_year=cur_year,
                           sale_push_start_week=cur_week, sale_push_low_score_weeks=0)
             if _show_notice:
-                reason_lines = "\n".join(_SALE_PUSH_REASON_TEXT.get(r, "") for r in reasons)
+                reason_lines = "\r\n".join(_SALE_PUSH_REASON_TEXT.get(r, "") for r in reasons)
                 _intensity = _sale_push_intensity_text(score)
-                add_log(f"📋 구단 동향\n{_intensity}\n{reason_lines}",
+                add_log(f"📋 구단 동향\r\n{_intensity}\r\n{reason_lines}",
                         "event", cur_year, cur_week)
         else:
             # 계속 판매추진 상태 — 저점수 연속주차 카운터만 리셋
@@ -10122,7 +10185,7 @@ def reject_sale_push_proposal():
 
     _msg = f"🚫 {proposal['team_name']}로의 이적 제안을 거절했습니다."
     if _pressure_text:
-        _msg += f"\n⚠️ {_pressure_text}"
+        _msg += f"\r\n⚠️ {_pressure_text}"
     add_log(_msg, "event", cur_year, cur_week)
     return True
 
@@ -12702,235 +12765,168 @@ def league_total_games_by_name(league_name: str):
     return max(1, (n_teams - 1) * legs)
 
 
-def get_full_history_extras_for_period(team_id, nationality, start_year, end_year):
-    """[2026-07 신설 → 재작성 → 재확장 → 2026-08 승강PO 추가, 신민용 요청:
-    "테이블 컬럼에 추가해서 ㄱㄱ"] '전체 이력' 탭/표용 리그 외(컵+챔스+
-    유로파+컨퍼런스+슈퍼컵+클럽월드컵+승강PO+국가대표) 합산.
-    처음엔 컵대회/클럽월드컵에 슈팅·유효슈팅·기회창출·드리블·차단·패스%가
-    저장 안 된다고 판단했었는데 다시 보니 챔스/국제전은 이미 저장하고
-    있었고(cl_matches/intl_matches에 my_shots 등 컬럼 존재), _player_perf가
-    계산까지 해준 detail을 cup_engine.py/club_world_cup_engine.py만 버리고
-    있었다 — cup_matches/cwc_matches에도 같은 컬럼을 추가하고 그 두 엔진의
-    UPDATE문도 detail을 저장하도록 고쳐서, 이제 4개 대회 전부 동일하게
-    집계할 수 있다.
-    반환 필드: matches_available/matches_played, goals/assists,
-    rating_sum/rating_cnt(가중평균용), saves/goals_against/clean_sheets,
-    shots/shots_on/key_passes/dribbles/blocks, pass_acc_sum/pass_acc_cnt
-    (평균 낼 때 나누는 용도 — 0인 경기까지 나누면 왜곡되므로 값 있는
-    경기 수로만 나눈다), red_cards(컵+챔스+클럽월드컵+국가대표 합산
-    퇴장 횟수 — my_absence_reason이 'red_card' 또는 'second_yellow'(경고
-    누적 퇴장)인 경기 수를 셈), yellow_cards(같은 범위 옐로카드 합산 —
-    my_yellow_cards 컬럼을 그대로 합산)."""
+# [2026-11-28 신설, 신민용 리포트: "RB 라이프치히 2003 줄에 경기 뛴 기록이 있다 — 2003년 시즌 전에 이적했는데"]
+# '전체 이력' 기간 판정 — 커리어 줄마다 "그 줄이 유효한 주차 구간"을 반열린 구간 [시작, 끝)으로 정한다.
+# 키 = 연도*100 + 주차(1~52). 예전 합산은 리그 외 대회를 "그 팀 · 그 해"(연도만)로 찾아서
+#   ① 시즌 중 이적·1주짜리 줄에 그 해 남은 팀 일정이 통째로 붙고
+#   ② 다른 팀 소속으로 옛 팀을 상대한 경기까지 옛 팀 줄에 들어가고
+#   ③ 국가대표 경기가 그 해의 모든 클럽 줄에 중복으로 붙었다.
+# 이제 모든 대회(분모·승무패·출전·선발·골·어시 등 전부)에 같은 구간 조건을 쓰고, 클럽 대회 출전은 내 소속팀
+# (my_team_id)까지 맞아야 센다. 국가대표 경기는 구간이 겹치지 않으므로 그 주차에 유효한 줄 하나에만 붙는다.
+HIST_KEY_OPEN = 999999
+
+
+def career_week_key(year, week):
+    return int(year or 0) * 100 + int(week or 0)
+
+
+def career_entry_windows(entries):
+    """커리어 줄 목록 → {id: (시작 키, 끝 키)} — 반열린 구간 [시작, 끝).
+    · 시작 = 그 줄의 시작 연도·주차.
+    · 끝 = 닫힌 줄이면 종료 주차 바로 다음 주, 진행 중(end_year=0)이면 열린 끝.
+    · 다음 줄이 그보다 먼저(같은 주차 포함) 시작하면 다음 줄 시작에서 끊는다 — 이적 주차의 경기는 새 팀 줄 몫
+      (예약 이적은 그 주 처리 맨 앞에서 실행된다). 같은 주차에 시작한 줄이 둘이면 앞 줄은 빈 구간.
+    · 줄 사이 공백(무소속 기간)은 어느 줄에도 속하지 않는다."""
+    order = sorted(entries, key=lambda e: (e.get("start_year") or 0, e.get("start_week") or 1, e.get("id") or 0))
+    out = {}
+    for i, e in enumerate(order):
+        s = career_week_key(e.get("start_year"), e.get("start_week") or 1)
+        ey, ew = e.get("end_year") or 0, e.get("end_week") or 0
+        end = HIST_KEY_OPEN if not ey else career_week_key(ey, ew or 52) + 1
+        if i + 1 < len(order):
+            nxt = order[i + 1]
+            ns = career_week_key(nxt.get("start_year"), nxt.get("start_week") or 1)
+            end = min(end, ns)
+        out[e.get("id")] = (s, max(s, end))
+    return out
+
+
+def get_full_history_extras_for_window(team_id, nationality, s_key, e_key):
+    """'전체 이력' 탭/표용 리그 외(컵+챔스+유로파+컨퍼런스+슈퍼컵+클럽월드컵+승강PO+국가대표) 합산 —
+    커리어 줄 하나의 유효 구간 [s_key, e_key)(career_entry_windows) 안의 경기만.
+    · 분모(matches_available)·승무패: 그 구간에 그 팀이 치른 경기(국대는 그 나라 경기).
+    · 출전·선발·골·어시·선방·평점·세부 스탯·카드: 그 구간 경기 중 내가 뛴 경기. 클럽 대회는 내 소속팀(my_team_id)이
+      그 팀일 때만(값이 없는 예전 기록은 구간 조건만). 클럽월드컵·승강PO는 my_team_id 칸이 없어 구간 조건만 쓰고,
+      승강PO는 주차 칸이 없어 일자(day)를 주차로 바꿔 판정한다.
+    반환 필드는 예전 get_full_history_extras_for_period와 같다."""
+    from constants import day_to_week
     conn = get_conn(); c = conn.cursor()
-    avail_m = played_m = goals = assists = 0
-    rating_sum = rating_cnt = 0.0
-    saves = goals_against = clean_sheets = 0
-    shots = shots_on = key_passes = dribbles = blocks = 0
-    pass_acc_sum = 0.0; pass_acc_cnt = 0
-    # [2026-08 신설, 신민용 리포트: "전체 이력엔 그 해 컵대회/챔스/월드컵
-    # 등 대회 레드카드가 안 잡힌다"] my_absence_reason='red_card'는
-    # 퇴장이 발생한 바로 그 경기 행에 이미 저장돼 있다(cup_engine.py 등
-    # _apply_red_card_dismissal 호출부에서 my_played=1과 함께 기록) —
-    # my_player.total_red_cards_all(커리어 통산 합계)은 이미 정확했지만,
-    # '전체 이력' 표(기간별 합산)는 이 필드를 아예 안 읽고 있었다.
-    red_cards = 0
-    yellow_cards = 0
-    # [2026-11 신설] 선발 출전 수 — my_started가 NULL(이 컬럼이 생기기 전 경기)이면 모름으로 표시한다.
-    starts = 0
-    starts_unknown = False
+    tot = {"matches_available": 0, "matches_played": 0, "goals": 0, "assists": 0,
+           "rating_sum": 0.0, "rating_cnt": 0, "saves": 0, "goals_against": 0, "clean_sheets": 0,
+           "shots": 0, "shots_on": 0, "key_passes": 0, "dribbles": 0, "blocks": 0,
+           "pass_acc_sum": 0.0, "pass_acc_cnt": 0, "wins": 0, "draws": 0, "losses": 0,
+           "red_cards": 0, "yellow_cards": 0, "starts": 0, "starts_unknown": False}
     _RED_REASONS = ("red_card", "second_yellow")
-    # [2026-07 신설, 신민용 리포트: "전체 이력에 승패 표시가 사라졌어"]
-    # 팀 이력의 승무패(e.wins/draws/losses)는 '내가 뛴 경기'가 아니라
-    # '그 시즌 그 팀의 전적'(match_results 전체)이다 — 여기서도 같은
-    # 원칙으로, 컵/챔스/클럽WC는 내가 안 뛴 경기까지 포함해 그 팀의
-    # 승무패를 세고, 국가대표도 마찬가지로 그 나라 대표팀 전적을 센다.
-    team_w = team_d = team_l = 0
+    if s_key >= e_key:
+        conn.close()
+        return tot
+    y0, y1 = s_key // 100, min(e_key // 100, 9999)
 
-    for tbl, tour_tbl in (("cup_matches", "cup_tournaments"),
-                          ("cl_matches", "cl_tournaments"),
-                          ("el_matches", "el_tournaments"),
-                          ("ecl_matches", "ecl_tournaments"),
-                          ("sc_matches", "sc_tournaments"),
-                          ("cwc_matches", "cwc_tournaments")):
-        avail_row = c.execute(
-            f"""SELECT COUNT(*) n FROM {tbl} m JOIN {tour_tbl} t ON m.tournament_id=t.id
-                WHERE (m.home_team_id=? OR m.away_team_id=?) AND t.year BETWEEN ? AND ?""",
-            (team_id, team_id, start_year, end_year)).fetchone()
-        avail_m += avail_row["n"] or 0
+    def _in(year, week):
+        k = career_week_key(year, week)
+        return s_key <= k < e_key
 
-        wdl_rows = c.execute(
-            f"""SELECT m.home_team_id, m.home_score, m.away_score
-                FROM {tbl} m JOIN {tour_tbl} t ON m.tournament_id=t.id
-                WHERE m.home_score>=0 AND (m.home_team_id=? OR m.away_team_id=?)
-                  AND t.year BETWEEN ? AND ?""",
-            (team_id, team_id, start_year, end_year)).fetchall()
-        for wr in wdl_rows:
-            my_score = wr["home_score"] if wr["home_team_id"] == team_id else wr["away_score"]
-            opp_score = wr["away_score"] if wr["home_team_id"] == team_id else wr["home_score"]
-            if my_score > opp_score: team_w += 1
-            elif my_score == opp_score: team_d += 1
-            else: team_l += 1
+    def _add_team_result(my_score, opp_score):
+        if my_score is None or opp_score is None or my_score < 0:
+            return
+        if my_score > opp_score: tot["wins"] += 1
+        elif my_score == opp_score: tot["draws"] += 1
+        else: tot["losses"] += 1
 
-        rows = c.execute(
-            f"""SELECT m.home_team_id, m.home_score, m.away_score, m.my_goals,
-                       m.my_assists, m.my_saves, m.my_rating, m.my_shots,
-                       m.my_shots_on, m.my_key_passes, m.my_dribbles,
-                       m.my_blocks, m.my_pass_acc, m.my_absence_reason, m.my_yellow_cards,
-                       m.my_started
-                FROM {tbl} m JOIN {tour_tbl} t ON m.tournament_id=t.id
-                WHERE m.my_played=1 AND (m.home_team_id=? OR m.away_team_id=?)
-                  AND t.year BETWEEN ? AND ?""",
-            (team_id, team_id, start_year, end_year)).fetchall()
-        for r in rows:
-            played_m += 1
-            if r["my_started"] is None:
-                starts_unknown = True
-            else:
-                starts += r["my_started"]
-            goals += r["my_goals"] or 0
-            assists += r["my_assists"] or 0
-            if r["my_rating"]:
-                rating_sum += r["my_rating"]; rating_cnt += 1
-            saves += r["my_saves"] or 0
-            conceded = r["away_score"] if r["home_team_id"] == team_id else r["home_score"]
-            conceded = max(0, conceded or 0)
-            goals_against += conceded
-            if conceded == 0:
-                clean_sheets += 1
-            shots += r["my_shots"] or 0
-            shots_on += r["my_shots_on"] or 0
-            key_passes += r["my_key_passes"] or 0
-            dribbles += r["my_dribbles"] or 0
-            blocks += r["my_blocks"] or 0
-            if r["my_pass_acc"]:
-                pass_acc_sum += r["my_pass_acc"]; pass_acc_cnt += 1
-            if r["my_absence_reason"] in _RED_REASONS:
-                red_cards += 1
-            yellow_cards += r["my_yellow_cards"] or 0
-
-    # [2026-08 신설, 신민용 요청: "승강PO도 팀 이력에는 아니더라도
-    # 전체 이력에는 포함되어야지"] po_matches는 슛/드리블 등 세부 스탯
-    # 컬럼이 원래 없는 얕은 테이블이라(intl_matches 수준) 위 6개 테이블과
-    # 같은 SELECT를 그대로 못 쓴다 — 있는 컬럼만 따로 집계한다(슈팅류
-    # 누적치는 그대로 0으로 둠, 다른 대회 값에 영향 없음). "팀 이력" 표
-    # (career_entries 재직기간별)는 여전히 PO를 포함하지 않는다 — 그건
-    # career_entries.red_cards처럼 "리그 전용" 스냅샷 성격이라 별개.
-    avail_row = c.execute(
-        """SELECT COUNT(*) n FROM po_matches m JOIN po_tournaments t ON m.tournament_id=t.id
-            WHERE (m.home_team_id=? OR m.away_team_id=?) AND t.year BETWEEN ? AND ?""",
-        (team_id, team_id, start_year, end_year)).fetchone()
-    avail_m += avail_row["n"] or 0
-
-    wdl_rows = c.execute(
-        """SELECT m.home_team_id, m.home_score, m.away_score
-            FROM po_matches m JOIN po_tournaments t ON m.tournament_id=t.id
-            WHERE m.home_score>=0 AND (m.home_team_id=? OR m.away_team_id=?)
-              AND t.year BETWEEN ? AND ?""",
-        (team_id, team_id, start_year, end_year)).fetchall()
-    for wr in wdl_rows:
-        my_score = wr["home_score"] if wr["home_team_id"] == team_id else wr["away_score"]
-        opp_score = wr["away_score"] if wr["home_team_id"] == team_id else wr["home_score"]
-        if my_score > opp_score: team_w += 1
-        elif my_score == opp_score: team_d += 1
-        else: team_l += 1
-
-    rows = c.execute(
-        """SELECT m.home_team_id, m.home_score, m.away_score, m.my_goals,
-                   m.my_assists, m.my_saves, m.my_rating, m.my_absence_reason, m.my_yellow_cards,
-                   m.my_started
-            FROM po_matches m JOIN po_tournaments t ON m.tournament_id=t.id
-            WHERE m.my_played=1 AND (m.home_team_id=? OR m.away_team_id=?)
-              AND t.year BETWEEN ? AND ?""",
-        (team_id, team_id, start_year, end_year)).fetchall()
-    for r in rows:
-        played_m += 1
+    def _add_played(r, conceded, detail):
+        tot["matches_played"] += 1
         if r["my_started"] is None:
-            starts_unknown = True
+            tot["starts_unknown"] = True
         else:
-            starts += r["my_started"]
-        goals += r["my_goals"] or 0
-        assists += r["my_assists"] or 0
+            tot["starts"] += r["my_started"]
+        tot["goals"] += r["my_goals"] or 0
+        tot["assists"] += r["my_assists"] or 0
         if r["my_rating"]:
-            rating_sum += r["my_rating"]; rating_cnt += 1
-        saves += r["my_saves"] or 0
-        conceded = r["away_score"] if r["home_team_id"] == team_id else r["home_score"]
+            tot["rating_sum"] += r["my_rating"]; tot["rating_cnt"] += 1
+        tot["saves"] += r["my_saves"] or 0
         conceded = max(0, conceded or 0)
-        goals_against += conceded
+        tot["goals_against"] += conceded
         if conceded == 0:
-            clean_sheets += 1
-        if r["my_absence_reason"] in _RED_REASONS:
-            red_cards += 1
-        yellow_cards += r["my_yellow_cards"] or 0
-
-    if nationality:
-        avail_row = c.execute(
-            """SELECT COUNT(*) n FROM intl_matches m JOIN intl_tournaments t ON m.tournament_id=t.id
-               WHERE (m.home=? OR m.away=?) AND t.year BETWEEN ? AND ?""",
-            (nationality, nationality, start_year, end_year)).fetchone()
-        avail_m += avail_row["n"] or 0
-
-        wdl_rows = c.execute(
-            """SELECT m.home, m.home_score, m.away_score
-               FROM intl_matches m JOIN intl_tournaments t ON m.tournament_id=t.id
-               WHERE m.home_score>=0 AND (m.home=? OR m.away=?)
-                 AND t.year BETWEEN ? AND ?""",
-            (nationality, nationality, start_year, end_year)).fetchall()
-        for wr in wdl_rows:
-            my_score = wr["home_score"] if wr["home"] == nationality else wr["away_score"]
-            opp_score = wr["away_score"] if wr["home"] == nationality else wr["home_score"]
-            if my_score > opp_score: team_w += 1
-            elif my_score == opp_score: team_d += 1
-            else: team_l += 1
-
-        rows = c.execute(
-            """SELECT m.home, m.home_score, m.away_score, m.my_goals,
-                      m.my_assists, m.my_saves, m.my_rating, m.my_shots,
-                      m.my_shots_on, m.my_key_passes, m.my_dribbles,
-                      m.my_blocks, m.my_pass_acc, m.my_absence_reason, m.my_yellow_cards,
-                      m.my_started
-               FROM intl_matches m JOIN intl_tournaments t ON m.tournament_id=t.id
-               WHERE m.my_played=1 AND (m.home=? OR m.away=?)
-                 AND t.year BETWEEN ? AND ?""",
-            (nationality, nationality, start_year, end_year)).fetchall()
-        for r in rows:
-            played_m += 1
-            if r["my_started"] is None:
-                starts_unknown = True
-            else:
-                starts += r["my_started"]
-            goals += r["my_goals"] or 0
-            assists += r["my_assists"] or 0
-            if r["my_rating"]:
-                rating_sum += r["my_rating"]; rating_cnt += 1
-            saves += r["my_saves"] or 0
-            conceded = r["away_score"] if r["home"] == nationality else r["home_score"]
-            conceded = max(0, conceded or 0)
-            goals_against += conceded
-            if conceded == 0:
-                clean_sheets += 1
-            shots += r["my_shots"] or 0
-            shots_on += r["my_shots_on"] or 0
-            key_passes += r["my_key_passes"] or 0
-            dribbles += r["my_dribbles"] or 0
-            blocks += r["my_blocks"] or 0
+            tot["clean_sheets"] += 1
+        if detail:
+            tot["shots"] += r["my_shots"] or 0
+            tot["shots_on"] += r["my_shots_on"] or 0
+            tot["key_passes"] += r["my_key_passes"] or 0
+            tot["dribbles"] += r["my_dribbles"] or 0
+            tot["blocks"] += r["my_blocks"] or 0
             if r["my_pass_acc"]:
-                pass_acc_sum += r["my_pass_acc"]; pass_acc_cnt += 1
-            if r["my_absence_reason"] in _RED_REASONS:
-                red_cards += 1
-            yellow_cards += r["my_yellow_cards"] or 0
+                tot["pass_acc_sum"] += r["my_pass_acc"]; tot["pass_acc_cnt"] += 1
+        if r["my_absence_reason"] in _RED_REASONS:
+            tot["red_cards"] += 1
+        tot["yellow_cards"] += r["my_yellow_cards"] or 0
+
+    _DETAIL = ("m.my_shots, m.my_shots_on, m.my_key_passes, m.my_dribbles, m.my_blocks, m.my_pass_acc")
+    _BASE = ("m.home_score, m.away_score, m.my_played, m.my_goals, m.my_assists, m.my_saves, m.my_rating, "
+             "m.my_absence_reason, m.my_yellow_cards, m.my_started")
+    # 클럽 대회(주차·my_team_id 있음) / 클럽월드컵(주차만)
+    for tbl, tour_tbl, has_tid in (("cup_matches", "cup_tournaments", True),
+                                   ("cl_matches", "cl_tournaments", True),
+                                   ("el_matches", "el_tournaments", True),
+                                   ("ecl_matches", "ecl_tournaments", True),
+                                   ("sc_matches", "sc_tournaments", True),
+                                   ("cwc_matches", "cwc_tournaments", False)):
+        rows = c.execute(
+            f"""SELECT t.year, m.week, m.home_team_id, {_BASE}, {_DETAIL}{', m.my_team_id' if has_tid else ''}
+                FROM {tbl} m JOIN {tour_tbl} t ON m.tournament_id=t.id
+                WHERE (m.home_team_id=? OR m.away_team_id=?) AND t.year BETWEEN ? AND ?""",
+            (team_id, team_id, y0, y1)).fetchall()
+        for r in rows:
+            if not _in(r["year"], r["week"]):
+                continue
+            home = r["home_team_id"] == team_id
+            mine, opp = (r["home_score"], r["away_score"]) if home else (r["away_score"], r["home_score"])
+            tot["matches_available"] += 1
+            _add_team_result(mine, opp)
+            if r["my_played"] != 1:
+                continue
+            if has_tid and r["my_team_id"] and r["my_team_id"] != team_id:
+                continue   # 다른 팀 소속으로 이 팀을 상대한 경기
+            _add_played(r, opp, True)
+    # 승강PO — 주차 칸이 없어 일자(day)를 주차로 바꿔 판정, my_team_id 칸 없음
+    rows = c.execute(
+        f"""SELECT t.year, m.day, m.home_team_id, {_BASE}
+            FROM po_matches m JOIN po_tournaments t ON m.tournament_id=t.id
+            WHERE (m.home_team_id=? OR m.away_team_id=?) AND t.year BETWEEN ? AND ?""",
+        (team_id, team_id, y0, y1)).fetchall()
+    for r in rows:
+        if not _in(r["year"], day_to_week(r["day"] or 1)):
+            continue
+        home = r["home_team_id"] == team_id
+        mine, opp = (r["home_score"], r["away_score"]) if home else (r["away_score"], r["home_score"])
+        tot["matches_available"] += 1
+        _add_team_result(mine, opp)
+        if r["my_played"] == 1:
+            _add_played(r, opp, False)
+    # 국가대표 — 구간이 줄끼리 겹치지 않으므로 그 주차에 유효한 줄 하나에만 붙는다
+    if nationality:
+        rows = c.execute(
+            f"""SELECT t.year, m.week, m.home, {_BASE}, {_DETAIL}
+               FROM intl_matches m JOIN intl_tournaments t ON m.tournament_id=t.id
+               WHERE (m.home=? OR m.away=?) AND t.year BETWEEN ? AND ?""",
+            (nationality, nationality, y0, y1)).fetchall()
+        for r in rows:
+            if not _in(r["year"], r["week"]):
+                continue
+            home = r["home"] == nationality
+            mine, opp = (r["home_score"], r["away_score"]) if home else (r["away_score"], r["home_score"])
+            tot["matches_available"] += 1
+            _add_team_result(mine, opp)
+            if r["my_played"] == 1:
+                _add_played(r, opp, True)
     conn.close()
-    return {
-        "matches_available": avail_m, "matches_played": played_m,
-        "goals": goals, "assists": assists,
-        "rating_sum": rating_sum, "rating_cnt": rating_cnt,
-        "saves": saves, "goals_against": goals_against, "clean_sheets": clean_sheets,
-        "shots": shots, "shots_on": shots_on, "key_passes": key_passes,
-        "dribbles": dribbles, "blocks": blocks,
-        "pass_acc_sum": pass_acc_sum, "pass_acc_cnt": pass_acc_cnt,
-        "wins": team_w, "draws": team_d, "losses": team_l,
-        "red_cards": red_cards, "yellow_cards": yellow_cards,
-        "starts": starts, "starts_unknown": starts_unknown,
-    }
+    return tot
+
+
+def get_full_history_extras_for_period(team_id, nationality, start_year, end_year):
+    """[2026-11-28 호환용] 예전 연도 단위 호출 — 연도 전체를 한 구간으로 보고 위 함수를 부른다.
+    '전체 이력' 표시는 career_entry_windows + get_full_history_extras_for_window를 쓴다."""
+    return get_full_history_extras_for_window(team_id, nationality, career_week_key(start_year, 1),
+                                              career_week_key((end_year or start_year) + 1, 1))
 
 
 def format_apps_with_starts(played, total, starts):
@@ -15478,7 +15474,11 @@ def _get_award_recognition_bonus_map(c, year):
                 _CONTINENTAL_CUP_WEIGHT_RATIO.get(r["tour_continent"], 1.0)
             base *= weight
         if r["award_kind"] == "골든볼":
-            base *= _BALLON_BALL_RANK_RATIO.get(r["rank"], 0.0)   # 실버볼 0.5 · 브론즈볼 0.2
+            if r["category"] == "club":
+                # [2026-11-29 신민용 확정] 클럽월드컵 골든볼은 예전 클럽월드컵 MVP와 같은 가산(1위만) — 실버·브론즈볼 가산 없음.
+                base *= 1.0 if r["rank"] == 1 else 0.0
+            else:
+                base *= _BALLON_BALL_RANK_RATIO.get(r["rank"], 0.0)   # 실버볼 0.5 · 브론즈볼 0.2
         if base:
             out[r["player_id"]] = round(out.get(r["player_id"], 0.0) + base, 4)
     # [2026-11 제거, 신민용 확정] 올림픽 개인상 가산(competition.olympics.ballon_award_bonus — 함수도 2026-11 정리 때 삭제) — 올림픽은 성인 개인상에 넣지
@@ -16291,6 +16291,324 @@ def _award_entry_from_pool(x, total_score=None):
         "stat_goals": x.get("goals") or 0, "stat_assists": x.get("assists") or 0,
         "stat_saves": x.get("saves") or 0, "stat_goals_conceded": x.get("goals_conceded") or 0,
     }
+
+
+# ==============================================================
+# [2026-11-29 신설, 신민용 확정] 골든글러브 v3.2 — 계산은 golden_glove.py(측정 도구와 같은 모듈), 여기서는 입력만
+# 모은다: 그 대회 GK 기록(AI = 대회별 기록 표·국가대표 명단 표, 내 선수 = 그 대회 경기 표의 내 출전 경기) · 팀의 그 대회
+# 경기 수·만난 상대·진출 단계 · 상대 공격진(클럽 = 야신상과 같은 _yashin_team_attack, 국가대표 = 그 대회 명단) · GK 시즌 OVR.
+# 진출 단계 라벨·상대 목록은 오프라인 측정(gg_measure)과 같은 규칙이다(같은 세이브에서 수상자·점수가 같아야 한다 — R1).
+# ==============================================================
+def _gg_struct(rows, kind, winner):
+    """rows: [(home, away, home_score, away_score, round_name, round_idx)] 끝난 경기 →
+    ({팀: {"m", "ga", "opp": [상대]}}, {팀: 단계 라벨}, has_r16). kind: 'cup'(국내컵·하위컵) / 'club' / 'intl'."""
+    teams = {}
+    for h, a, hs, as_, _rn, _ri in rows:
+        if hs is None or hs < 0:
+            continue
+        for me, opp, conc in ((h, a, as_), (a, h, hs)):
+            if me is None:
+                continue
+            d = teams.setdefault(me, {"m": 0, "ga": 0, "opp": []})
+            d["m"] += 1
+            d["ga"] += conc
+            d["opp"].append(opp)
+    stage = {}
+    has_r16 = any(r[4] == "16강" for r in rows)
+    if kind == "cup":
+        r16 = [r[5] for r in rows if r[4] == "16강"]
+        r16_idx = min(r16) if r16 else None
+        last = {}
+        for h, a, _hs, _as, rn, ri in rows:
+            for t in (h, a):
+                if t is not None and (t not in last or (ri or 0) > (last[t][1] or 0)):
+                    last[t] = (rn, ri)
+        for t, (rn, ri) in last.items():
+            if t == winner:
+                stage[t] = "우승"
+            elif rn == "결승":
+                stage[t] = "준우승"
+            elif rn in ("4강", "3·4위전"):
+                stage[t] = "4강"
+            elif rn in ("8강", "16강"):
+                stage[t] = rn
+            elif r16_idx is not None and ri == r16_idx - 1:
+                stage[t] = "32강"
+            else:
+                stage[t] = None
+    else:
+        sset = {}
+        for h, a, _hs, _as, rn, _ri in rows:
+            sset.setdefault(h, set()).add(rn)
+            sset.setdefault(a, set()).add(rn)
+        tp_w = None
+        if kind == "intl":
+            for h, a, hs, as_, rn, _ri in rows:
+                if rn == "TP":
+                    tp_w = h if (hs, 0) > (as_, 0) else a
+        for t, st in sset.items():
+            if kind == "club":
+                if t == winner:
+                    lab = "우승"
+                elif "F" in st:
+                    lab = "준우승"
+                else:
+                    lab = None
+                    for k, nm in (("SF", "4강"), ("QF", "8강"), ("R16", "16강"), ("PO", "플레이오프"), ("league", "리그페이즈")):
+                        if k in st:
+                            lab = nm
+                            break
+            else:
+                if t == winner:
+                    lab = "우승"
+                elif "F" in st:
+                    lab = "준우승"
+                elif "TP" in st:
+                    lab = "3위" if t == tp_w else "4위"
+                elif "SF" in st:
+                    lab = "4위"
+                elif "QF" in st:
+                    lab = "8강"
+                elif "R16" in st:
+                    lab = "16강"
+                else:
+                    lab = "조별"
+            stage[t] = lab
+    return teams, stage, has_r16
+
+
+def _gg_rows(c, m_table, tour_id, kind):
+    """대회 끝난 경기 행 — 국내컵·하위컵은 라운드 이름·순번, 클럽·국가대표는 stage."""
+    if kind == "cup":
+        q = f"""SELECT home_team_id, away_team_id, home_score, away_score, round_name, round_idx
+                FROM {m_table} WHERE tournament_id=? AND home_score != -1"""
+    elif kind == "intl":
+        q = f"""SELECT home, away, home_score, away_score, stage, 0 FROM {m_table}
+                WHERE tournament_id=? AND home_score != -1"""
+    else:
+        q = f"""SELECT home_team_id, away_team_id, home_score, away_score, stage, 0 FROM {m_table}
+                WHERE tournament_id=? AND home_score != -1"""
+    return [tuple(r) for r in c.execute(q, (tour_id,)).fetchall()]
+
+
+def _gg_my_opponents(c, m_table, tour_id, team, kind):
+    """내 선수가 실제 출전한 경기의 상대(팀 id, 국가대표는 나라 이름)."""
+    if kind == "intl":
+        rows = c.execute(f"SELECT home, away FROM {m_table} WHERE tournament_id=? AND my_played=1", (tour_id,)).fetchall()
+    else:
+        rows = c.execute(f"SELECT home_team_id, away_team_id FROM {m_table} WHERE tournament_id=? AND my_played=1",
+                         (tour_id,)).fetchall()
+    return [(r[1] if r[0] == team else r[0]) for r in rows]
+
+
+def _gg_intl_attack(c, year, tour_id):
+    """{나라: 상대 공격진 값} — 그 대회 국가대표 명단의 공격 자원(그 시즌 포지션·OVR) — ai_lifecycle._gk_attack_rating."""
+    from ai_lifecycle import _gk_attack_rating, _GK_ATT_POS
+    by_c = {}
+    # 시즌 종료 전(U-23 올림픽은 본선이 끝나자마자 시상)에는 그 해 OVR 이력이 아직 없다 — 그때만 지금 OVR로 대신한다.
+    _has_hist = c.execute("SELECT 1 FROM hist.ai_player_ovr_history WHERE year=? LIMIT 1", (year,)).fetchone() is not None
+    for pid, country, pos in c.execute(
+            """SELECT s.player_id, s.country, COALESCE(s.position, ph.position, ap.position, r.position)
+               FROM intl_squad s
+               LEFT JOIN hist.ai_player_position_history ph ON ph.player_id = s.player_id AND ph.year = ?
+               LEFT JOIN ai_players ap ON ap.id = s.player_id
+               LEFT JOIN ai_players_retired r ON r.id = s.player_id
+               WHERE s.tournament_id=?""", (year, tour_id)).fetchall():
+        if pos in _GK_ATT_POS:
+            if _has_hist:
+                o = c.execute("SELECT ovr FROM hist.ai_player_ovr_history WHERE player_id=? AND year=?",
+                              (pid, year)).fetchone()
+            else:
+                o = c.execute("SELECT ovr FROM ai_players WHERE id=?", (pid,)).fetchone()
+            by_c.setdefault(country, []).append((o[0] if o else 0) or 0)
+    return {k: _gk_attack_rating(v) for k, v in by_c.items()}
+
+
+def _gg_entries(c, year, pool, team_key, teams, stage, att, my_opp=None):
+    """pool(_club_comp_squad_pool·_intl_award_pool·리그 후보)의 GK → golden_glove entry 목록.
+    team_key: 'team_id'(클럽) / 'stage_key'(국가대표 = 나라). teams·stage: _gg_struct, att: {팀: 공격진 값}."""
+    out = []
+    for x in pool:
+        if x.get("position") not in GK_POS:
+            continue
+        t = x.get(team_key)
+        d = teams.get(t)
+        if not d:
+            continue
+        me = x.get("player_id") == _SIA_MY_PLAYER_ID
+        opps = my_opp if (me and my_opp is not None) else d["opp"]
+        out.append({"pid": x["player_id"], "team": t, "apps": x.get("matches") or 0, "team_m": d["m"],
+                    "sv": x.get("saves") or 0, "gc": x.get("goals_conceded") or 0, "cs": x.get("cs") or 0,
+                    "rating": x.get("rating") or 0.0, "ovr": _yashin_gk_ovr(c, year, x["player_id"]),
+                    "opp_att": [att[o] for o in opps if att.get(o) is not None], "stage": stage.get(t),
+                    "_pool": x})
+    return out
+
+
+def _gg_award_entry(res):
+    """golden_glove 수상 결과 → _save_individual_award_rows entry(점수·세부 점수·형식 표시 'gg_v3')."""
+    import golden_glove as _GG
+    e = _award_entry_from_pool(res["entry"]["_pool"])
+    e.update(_GG.award_fields(res))
+    return e
+
+
+def _gg_removed_pool(c, year, comp=None):
+    """[2026-11-29] 시상 전에 정리돼(은퇴 등) 현역 표(ai_players)에 없는 GK — 야신상(_compute_yashin_top10)과 같은 원칙으로
+    골든글러브 후보에 넣는다(시즌 중 뛴 기록이 있는데 시상 직전 은퇴했다고 빠지지 않게 — 측정과 같은 후보 집합).
+    comp None = 리그(그 시즌 기록 표·팀), 'cup'·'lower_cup'·'cl'·'cwc' = 대회별 기록(팀은 그 시즌 기록 표의 팀, 'cl'은
+    시즌 중 이적생이면 상반기 팀). 다른 상의 후보에는 넣지 않는다. 반환: pool 원소 형태 dict 목록."""
+    out = []
+    try:
+        if comp is None:
+            rows = c.execute(
+                """SELECT h.player_id, h.team_id, r.position, h.matches, h.saves, h.goals_conceded, h.clean_sheets,
+                          h.rating, h.goals, h.assists, r.age
+                   FROM hist.ai_player_season_stats h JOIN ai_players_retired r ON r.id = h.player_id
+                   LEFT JOIN ai_players ap ON ap.id = h.player_id
+                   WHERE h.year=? AND ap.id IS NULL""", (year,)).fetchall()
+        else:
+            rows = c.execute(
+                """SELECT b.player_id, s.team_id, COALESCE(ph.position, r.position), b.matches, b.saves, b.goals_conceded,
+                          b.clean_sheets, b.rating, b.goals, b.assists, r.age
+                   FROM hist.ai_player_season_stats_by_comp b JOIN ai_players_retired r ON r.id = b.player_id
+                   LEFT JOIN ai_players ap ON ap.id = b.player_id
+                   LEFT JOIN hist.ai_player_season_stats s ON s.player_id = b.player_id AND s.year = b.year
+                   LEFT JOIN hist.ai_player_position_history ph ON ph.player_id = b.player_id AND ph.year = b.year
+                   WHERE b.year=? AND b.competition=? AND ap.id IS NULL""", (year, comp)).fetchall()
+    except sqlite3.OperationalError:
+        return out
+    fh = _get_mid_season_first_half_teams(c, year) if comp == "cl" else {}
+    for pid, tid, pos, m, sv, gc, cs, rt, g, a, age in rows:
+        if pos not in GK_POS:
+            continue
+        out.append({"player_id": pid, "team_id": fh.get(pid) or tid, "position": pos, "matches": m or 0,
+                    "saves": sv or 0, "goals_conceded": gc or 0, "cs": cs or 0, "rating": rt or 0.0,
+                    "goals": g or 0, "assists": a or 0, "age": age, "stage_key": fh.get(pid) or tid})
+    return out
+
+
+def _gg_select_cups(c, year, comp_key, m_table, tournaments, entries_by_t, pool_by_team):
+    """국내컵(comp_key='cup') 또는 하위컵('lower_cup') — 그 해 대회 전부 → {대회 id: golden_glove 결과}."""
+    import golden_glove as _GG
+    structs, all_teams = [], set()
+    for t in tournaments:
+        teams, stage, has_r16 = _gg_struct(_gg_rows(c, m_table, t["id"], "cup"), "cup", t["winner_team_id"])
+        structs.append((t, teams, stage, has_r16))
+        all_teams.update(teams)
+    att = _yashin_team_attack(c, year, list(all_teams))
+    removed = _gg_removed_pool(c, year, comp_key)
+    comps = []
+    for t, teams, stage, has_r16 in structs:
+        pool = _club_comp_squad_pool(c, entries_by_t.get(t["id"], []), year, comp_key, t["my_team_id"], t["id"],
+                                     m_table, pool_by_team=pool_by_team)
+        pool = pool + [x for x in removed if x["team_id"] in teams]
+        my_opp = (_gg_my_opponents(c, m_table, t["id"], t["my_team_id"], "cup") if t["my_team_id"] else None)
+        comps.append({"key": t["id"], "kind": comp_key, "has_r16": has_r16,
+                      "ents": _gg_entries(c, year, pool, "team_id", teams, stage, att, my_opp)})
+    return _GG.select(comps) if comps else {}
+
+
+def _gg_select_club(c, year):
+    """챔스·유로파·컨퍼런스(대륙별) + 클럽월드컵 — {(접두어, 대회 id): golden_glove 결과}."""
+    import golden_glove as _GG
+    specs = []
+    for prefix in list(_CLUB_COMP_TIER_LABEL) + ["cwc"]:
+        for t in c.execute(f"SELECT id, my_team_id, winner_team_id FROM {prefix}_tournaments "
+                           "WHERE year=? AND status='done'", (year,)).fetchall():
+            team_ids = [r["team_id"] for r in c.execute(
+                f"SELECT team_id FROM {prefix}_entries WHERE tournament_id=?", (t["id"],)).fetchall()]
+            teams, stage, _r16 = _gg_struct(_gg_rows(c, f"{prefix}_matches", t["id"], "club"), "club", t["winner_team_id"])
+            specs.append((prefix, t, team_ids, teams, stage))
+    if not specs:
+        return {}
+    att = _yashin_team_attack(c, year, list({tm for sp in specs for tm in sp[3]}))
+    removed = {"cl": _gg_removed_pool(c, year, "cl"), "cwc": _gg_removed_pool(c, year, "cwc")}
+    comps = []
+    for prefix, t, team_ids, teams, stage in specs:
+        _comp = "cwc" if prefix == "cwc" else "cl"
+        pool = _club_comp_squad_pool(c, team_ids, year, _comp, t["my_team_id"], t["id"], f"{prefix}_matches")
+        pool = pool + [x for x in removed[_comp] if x["team_id"] in teams]
+        my_opp = (_gg_my_opponents(c, f"{prefix}_matches", t["id"], t["my_team_id"], "club") if t["my_team_id"] else None)
+        comps.append({"key": (prefix, t["id"]), "kind": "cwc" if prefix == "cwc" else "club",
+                      "ents": _gg_entries(c, year, pool, "team_id", teams, stage, att, my_opp)})
+    return _GG.select(comps)
+
+
+def _gg_intl_comp(c, year, t, kind):
+    """국가대표 대회 하나 → golden_glove comp(kind: 'intl' / 'olympic')."""
+    pool = _intl_award_pool(c, t["id"])
+    # [2026-11-29] 대회 명단에 기록이 있는데 시상 전 정리된(현역 표에 없는) GK도 후보로(_intl_award_pool은 현역 표와 묶는다).
+    for r in c.execute(
+            """SELECT s.player_id, s.country, COALESCE(s.position, ph.position, rr.position), s.appearances, s.saves,
+                      s.goals_conceded, s.clean_sheets, s.rating, s.goals, s.assists, rr.age
+               FROM intl_squad s JOIN ai_players_retired rr ON rr.id = s.player_id
+               LEFT JOIN ai_players ap ON ap.id = s.player_id
+               LEFT JOIN hist.ai_player_position_history ph ON ph.player_id = s.player_id AND ph.year = ?
+               WHERE s.tournament_id=? AND s.appearances>0 AND ap.id IS NULL""", (year, t["id"])).fetchall():
+        if r[2] in GK_POS:
+            pool.append({"player_id": r[0], "team_id": None, "stage_key": r[1], "position": r[2], "matches": r[3] or 0,
+                         "saves": r[4] or 0, "goals_conceded": r[5] or 0, "cs": r[6] or 0, "rating": r[7] or 0.0,
+                         "goals": r[8] or 0, "assists": r[9] or 0, "age": r[10]})
+    teams, stage, _r16 = _gg_struct(_gg_rows(c, "intl_matches", t["id"], "intl"), "intl", t["winner"])
+    att = _gg_intl_attack(c, year, t["id"])
+    me = next((x for x in pool if x.get("player_id") == _SIA_MY_PLAYER_ID), None)
+    my_opp = (_gg_my_opponents(c, "intl_matches", t["id"], me.get("stage_key"), "intl") if me else None)
+    return {"key": t["id"], "kind": kind, "ents": _gg_entries(c, year, pool, "stage_key", teams, stage, att, my_opp)}
+
+
+def _gg_select_intl(c, year, tournaments, kind="intl"):
+    """월드컵·대륙컵·지역컵(그 해 전부, kind='intl') 또는 U-23 올림픽(kind='olympic') → {대회 id: 결과}."""
+    import golden_glove as _GG
+    comps = [_gg_intl_comp(c, year, t, kind) for t in tournaments]
+    return _GG.select(comps) if comps else {}
+
+
+def _gg_select_league(c, year, leagues, teams_by_league, fsm_by_league, cands_by_league, my_ctx_list):
+    """전 세계 리그 → {리그 id: golden_glove 결과}. 후보 = 그 리그 GK(_collect_all_league_candidates) + 그 리그에서 뛴
+    내 선수(my_ctx — 승격·강등 시즌도 그 시즌 리그 기준 클린시트, _calc_clean_sheets 2026-11-29 수정).
+    상대 = 같은 리그 다른 팀, team_m = 그 리그 풀시즌 경기 수."""
+    import golden_glove as _GG
+    att = _yashin_team_attack(c, year, [t for ts in teams_by_league.values() for t in ts])
+    # 리그 후보(_collect_all_league_candidates)는 출전 0경기를 '풀시즌'으로 채운다(예전 MVP 계열 가정) — 골든글러브는
+    # 실제 출전 수로 자격·출전 비율을 본다(측정과 같음). 그 시즌 기록 표의 리그 출전 수로 바꿔 넣는다.
+    raw_m = {r[0]: (r[1] or 0) for r in c.execute(
+        "SELECT player_id, matches FROM hist.ai_player_season_stats WHERE year=?", (year,)).fetchall()}
+    lg_of = {t: lid for lid, ts in teams_by_league.items() for t in ts}
+    removed = {}
+    for x in _gg_removed_pool(c, year):
+        if x["team_id"] in lg_of:
+            removed.setdefault(lg_of[x["team_id"]], []).append(x)
+    comps = []
+    for lg in leagues:
+        lid = lg["id"]
+        tids = teams_by_league.get(lid)
+        if not tids:
+            continue
+        fsm = fsm_by_league[lid]
+        pool = [dict(x, matches=raw_m.get(x["player_id"], 0)) for x in cands_by_league.get(lid, [])
+                if x.get("position") in GK_POS] + removed.get(lid, [])
+        for _mc in my_ctx_list or ():
+            if _mc.get("league_id") == lid and _mc.get("position") in GK_POS:
+                pool.append({"player_id": _SIA_MY_PLAYER_ID, "team_id": _mc.get("team_id"), "position": _mc.get("position"),
+                             "age": _mc.get("age", 25), "goals": _mc.get("goals", 0), "assists": _mc.get("assists", 0),
+                             "rating": _mc.get("rating", 6.0), "cs": _mc.get("cs", 0), "saves": _mc.get("saves", 0),
+                             "goals_conceded": _mc.get("goals_conceded", 0), "matches": _mc.get("matches", fsm)})
+        if not pool:
+            continue
+        teams = {t: {"m": fsm, "ga": 0, "opp": [o for o in tids if o != t]} for t in tids}
+        comps.append({"key": lid, "kind": "league", "ents": _gg_entries(c, year, pool, "team_id", teams, {}, att)})
+    return _GG.select(comps) if comps else {}
+
+
+def _gg_apply(extra, comp_key, gg_res):
+    """extra['goalkeeper']를 v3.2 수상자(pool 원소)로 바꾸고 저장용 결과를 싣는다. 자격 GK가 없으면 수상자 없음."""
+    if extra is None:
+        return extra
+    r = (gg_res or {}).get(comp_key) or []
+    extra["goalkeeper"] = r[0]["entry"]["_pool"] if r else None
+    extra["goalkeeper_gg"] = r[0] if r else None
+    return extra
 
 
 # ==============================================================
@@ -19270,7 +19588,9 @@ def _save_club_comp_award_rows(c, year, award_prefix, mvp, scorer, category="clu
             entries.append((_kn("올해의 수비수"), 1, _award_entry_from_pool(d, total_score=_rs(d))))
         gk = extra.get("goalkeeper")
         if gk:
-            entries.append((_kn("골든글러브"), 1, _award_entry_from_pool(gk)))
+            # [2026-11-29] v3.2(golden_glove.py) 수상자면 새 점수·세부 점수·형식 표시('gg_v3')로 저장한다.
+            _ggr = extra.get("goalkeeper_gg")
+            entries.append((_kn("골든글러브"), 1, _gg_award_entry(_ggr) if _ggr else _award_entry_from_pool(gk)))
     _save_individual_award_rows(c, year, category, award_prefix, entries,
                                  league_country=league_country, sink=sink)
 
@@ -19449,6 +19769,8 @@ def _compute_club_comp_individual_awards(year):
         # 읽어 모든 대회에 그대로 썼다 — 시즌 중 이적하면 그 값이 대회
         # 참가팀과 달라져 내가 후보에서 빠졌다(_club_comp_squad_pool 주석
         # 참고). 이제 대회 테이블의 my_team_id를 대회마다 따로 넘긴다.
+        # [2026-11-29 신민용 확정] 골든글러브 v3.2 — 그 해 챔스·유로파·컨퍼런스·클럽월드컵을 한꺼번에 채점한다.
+        _gg_res = _gg_select_club(c, year)
         for prefix, label in _CLUB_COMP_TIER_LABEL.items():
             t_table, e_table, m_table = f"{prefix}_tournaments", f"{prefix}_entries", f"{prefix}_matches"
             tournaments = c.execute(
@@ -19474,6 +19796,7 @@ def _compute_club_comp_individual_awards(year):
                 _v11 = _mvp_v11_apply(pool, _stage_f, _denom, "team_id", extra, what=f"{year} {award_prefix}")
                 if _v11 is not None and _v11[0]:
                     mvp, _sv_sf, _sv_dn = _v11[0][0], _v11[1], _v11[2]
+                _gg_apply(extra, (prefix, t["id"]), _gg_res)
                 _save_club_comp_award_rows(c, year, award_prefix, mvp, scorer, extra=extra,
                                             stage_factor=_sv_sf, part_denom=_sv_dn)
                 # [2026-10] 내 챔스 베스트 11도 이 명단 그대로 — 예전 판정(champions_engine.
@@ -19485,36 +19808,25 @@ def _compute_club_comp_individual_awards(year):
                 if prefix == "cl":
                     _my_new += _insert_my_list_awards(
                         c, year, _my_club_list_awards("cl", t["name"], year, t["name"], mvp, extra, scorer))
+                # [2026-11-29 신민용 확정] 내 유로파·컨퍼런스 골든글러브도 명단(v3.2) 그대로 경력에(챔스와 같은 꼴의 이름).
+                else:
+                    _my_new += _insert_my_list_awards(
+                        c, year, _my_comp_gg_award(t["name"], f"{label} 골든글러브", extra))
 
         # 클럽월드컵 — 대륙 구분 없는 단일 대회.
         cwc_tournaments = c.execute(
             "SELECT id, my_team_id, winner_team_id FROM cwc_tournaments "
             "WHERE year=? AND status='done'", (year,)).fetchall()
+        # [2026-11-29 신민용 확정] 클럽월드컵 상 체계를 월드컵처럼 — 골든볼·실버볼·브론즈볼(MVP 1~3위)·골든부트·도움왕·
+        # 영플레이어상·올해의 수비수·골든글러브(+베스트11). 선정 규칙은 예전 그대로(_cwc_award_lists).
         for t in cwc_tournaments:
-            team_ids = [r["team_id"] for r in c.execute(
-                "SELECT team_id FROM cwc_entries WHERE tournament_id=?", (t["id"],)).fetchall()]
-            pool = _club_comp_squad_pool(c, team_ids, year, "cwc", t["my_team_id"], t["id"], "cwc_matches")
-            _stage_f = _tournament_stage_factor_for(c, "cwc_matches", t["id"], t["winner_team_id"])
-            _denom = _team_comp_match_counts(c, year, "cwc")
-            mvp, scorer = _pick_club_comp_mvp_and_scorer(pool, _stage_f, _denom)
-            extra = _pick_comp_extra_winners(pool, stage_factor=_stage_f, part_denom=_denom)
-            # [2026-11] 베스트11 = 새 채점(그 대회 기록만).
-            _comp_xi_tournament(c, extra, pool, "cwc", _cx_ovr, _denom, "team_id", _stage_f, "cwc_matches", t["id"],
-                                f"{year} 클럽월드컵")
-            # [2026-11] MVP·영플레이어·올해의 수비수 = V11.
-            _sv_sf, _sv_dn = _stage_f, _denom
-            _v11 = _mvp_v11_apply(pool, _stage_f, _denom, "team_id", extra, what=f"{year} 클럽월드컵")
-            if _v11 is not None and _v11[0]:
-                mvp, _sv_sf, _sv_dn = _v11[0][0], _v11[1], _v11[2]
+            mvp, mvp_extra, scorer, extra, _sv_sf, _sv_dn = _cwc_award_lists(c, year, t, _cx_ovr, _gg_res)
             _save_club_comp_award_rows(c, year, "클럽월드컵", mvp, scorer, extra=extra,
+                                        kind_rename=_WC_AWARD_KIND_RENAME, mvp_extra=mvp_extra,
                                         stage_factor=_sv_sf, part_denom=_sv_dn)
-            # [2026-10] 내 클럽 월드컵 베스트 11도 이 명단 그대로(예전 이름 그대로 경력에).
-            if _me_in_best11(extra):
-                _my_new += _insert_my_list_awards(
-                    c, year, [("클럽 월드컵 베스트11", "클럽 월드컵", f"{year} 클럽 월드컵 베스트11")])
-            # [2026-11] 내 클럽 월드컵 MVP·영플레이어·올해의 수비수·득점왕·골든글러브도 이 명단 그대로.
+            # 내 클럽월드컵 수상도 이 명단 그대로 경력에.
             _my_new += _insert_my_list_awards(
-                c, year, _my_club_list_awards("cwc", "클럽 월드컵", year, "클럽 월드컵", mvp, extra, scorer))
+                c, year, _my_cwc_list_awards(year, ([mvp] + list(mvp_extra or [])) if mvp else [], scorer, extra))
 
         # 슈퍼컵 — CL/EL/ECL과 동일하게 대륙별로 동시에 여러 개 열림.
         # [2026-11] 슈퍼컵 베스트11은 예전 선정 그대로(1~2경기라 새 채점 대상이 아님, 신민용 확정).
@@ -19531,6 +19843,8 @@ def _compute_club_comp_individual_awards(year):
             mvp, scorer = _pick_club_comp_mvp_and_scorer(pool, _stage_f, _denom)
             extra = _pick_comp_extra_winners(pool, stage_factor=_stage_f, part_denom=_denom)
             award_prefix = f"{t['continent']} 슈퍼컵" if t["continent"] else "슈퍼컵"
+            # [2026-11-29 신민용 확정] 대륙 슈퍼컵(1~2경기)은 골든글러브를 주지 않는다 — 다른 상은 그대로.
+            _gg_apply(extra, None, None)
             _save_club_comp_award_rows(c, year, award_prefix, mvp, scorer, extra=extra,
                                         stage_factor=_stage_f, part_denom=_denom)
         conn.commit()
@@ -19569,6 +19883,7 @@ def _compute_cup_individual_awards(year):
     # 경로(재계산/QA 도구)에서 stale 분모를 쓰지 않도록 확실히 막는다.
     _clear_comp_match_count_cache()
     _cx_ovr = None      # [2026-11] 베스트11 새 채점용 그 시즌 OVR
+    _my_new = []
     conn = get_conn(); c = conn.cursor()
     try:
         # [2026-09 버그수정] 클럽 대항전과 동일 — 대회 테이블의 my_team_id를
@@ -19602,6 +19917,9 @@ def _compute_cup_individual_awards(year):
                               for r in c.execute("SELECT id, name FROM countries").fetchall()}
             if _cx_ovr is None:   # [2026-11] 베스트11 새 채점용 그 시즌 OVR(국내컵·하부컵 공용, 한 번)
                 _cx_ovr = _comp_xi_safe(lambda: _comp_xi_ovr_map(c, year), f"{year} OVR") or {}
+            # [2026-11-29 신민용 확정] 골든글러브 v3.2 — 그 해 같은 종류(국내컵 / 하위컵) 대회를 한꺼번에 채점한다
+            # (실점·클린시트 축소 목표 = 그 종류 자격 GK 평균). 아래 대회 루프는 그 결과로 골든글러브만 바꾼다.
+            _gg_res = _gg_select_cups(c, year, comp_key, m_table, tournaments, _entries_by_t, _pool_by_team)
             _sink = []      # 대회마다 executemany를 돌리지 않고 한 번에 모아 넣는다
             for t in tournaments:
                 team_ids = _entries_by_t.get(t["id"], [])
@@ -19630,9 +19948,13 @@ def _compute_cup_individual_awards(year):
                 # 어느 나라인지 바로 안 보일 수 있어 별도 국가 필터가
                 # 필요하다는 게 신민용 요청이었다).
                 country_name = _country_names.get(t["country_id"])
+                _gg_apply(extra, t["id"], _gg_res)
                 _save_club_comp_award_rows(c, year, t["name"], mvp, scorer, category=category,
                                             extra=extra, league_country=country_name, sink=_sink,
                                             stage_factor=_sv_sf, part_denom=_sv_dn)
+                # [2026-11-29 신민용 확정] 내 국내컵·하위컵 골든글러브도 세계 기록실 명단(v3.2) 그대로 경력에 넣는다.
+                _my_new += _insert_my_list_awards(
+                    c, year, _my_comp_gg_award(t["name"], f"{t['name']} 골든글러브", extra))
             if _sink:
                 # [2026-09 신설, 히스토리 비동기 writer] 즉시 커밋 대신 큐에만
                 # 넘긴다 — sink 누적 순서(=최종 삽입 순서)는 그대로 보존된다.
@@ -19644,6 +19966,8 @@ def _compute_cup_individual_awards(year):
         raise
     finally:
         conn.close()
+    for atype, detail in _my_new:
+        add_log(f"🏅 {atype} 수상! ({detail})", "event")
 
 
 # ═════════════════════════════════════════════════════════════
@@ -19811,7 +20135,83 @@ def _my_intl_list_awards(t, year, ranked3, extra):
         rows.append(("영플레이어상" if is_wc else f"{name} 영플레이어상", name, f"{year} {name} 영플레이어"))
     if _is_me((extra or {}).get("defender")):
         rows.append((f"{name} 올해의 수비수", name, f"{year} {name} 올해의 수비수"))
+    # [2026-11-29 신민용 확정] 골든글러브도 명단(v3.2) 기준 — 예전 intl_engine 대회 종료 판정(클린시트 최다)은 이 대회
+    # 종류에서 쓰지 않는다. 이름·설명은 예전 판정과 같다.
+    gk = (extra or {}).get("goalkeeper")
+    if _is_me(gk):
+        rows.append(("골든글러브" if is_wc else f"{name} 골든글러브", name, f"{gk.get('cs') or 0} 클린시트"))
     return rows
+
+
+def _my_comp_gg_award(league_name, atype, extra):
+    """[2026-11-29 신설, 신민용 확정] 국내컵·하위컵·유로파·컨퍼런스 — 그 대회 명단(v3.2) 골든글러브 수상자가 나면 경력 행
+    [(atype, 대회명, "N 클린시트")]. 다른 대회의 경력 골든글러브와 같은 꼴(_my_club_list_awards)."""
+    gk = (extra or {}).get("goalkeeper")
+    return [(atype, league_name, f"{gk.get('cs') or 0} 클린시트")] if _is_me(gk) else []
+
+
+_CWC_BALL_NAMES = ("골든볼", "실버볼", "브론즈볼")
+
+
+def _cwc_award_lists(c, year, t, cx_ovr, gg_res):
+    """[2026-11-29 신설, 신민용 확정: "클럽월드컵도 월드컵처럼"] 클럽월드컵 한 대회의 명단 — 시즌 종료
+    (_compute_club_comp_individual_awards)와 시즌 중 은퇴(_settle_my_club_cup_early)가 같이 쓴다.
+    선정은 예전과 같다(MVP·영플레이어·올해의 수비수 = V11, 득점왕·도움왕, 베스트11 새 채점, 골든글러브 v3.2) —
+    더해지는 것은 월드컵과 같은 MVP 2·3위(실버볼·브론즈볼, V11 순위 2·3위)뿐.
+    반환 (mvp, mvp_extra(2·3위), scorer, extra, 단계 함수, 분모)."""
+    team_ids = [r["team_id"] for r in c.execute(
+        "SELECT team_id FROM cwc_entries WHERE tournament_id=?", (t["id"],)).fetchall()]
+    pool = _club_comp_squad_pool(c, team_ids, year, "cwc", t["my_team_id"], t["id"], "cwc_matches")
+    _stage_f = _tournament_stage_factor_for(c, "cwc_matches", t["id"], t["winner_team_id"])
+    _denom = _team_comp_match_counts(c, year, "cwc")
+    mvp, scorer = _pick_club_comp_mvp_and_scorer(pool, _stage_f, _denom)
+    extra = _pick_comp_extra_winners(pool, stage_factor=_stage_f, part_denom=_denom)
+    # [2026-11] 베스트11 = 새 채점(그 대회 기록만).
+    _comp_xi_tournament(c, extra, pool, "cwc", cx_ovr, _denom, "team_id", _stage_f, "cwc_matches", t["id"],
+                        f"{year} 클럽월드컵")
+    # 실버·브론즈볼 — 월드컵과 같은 방식(V11이 실패하면 예전 MVP 점수 순위 2·3위).
+    mvp_extra = _pick_top_n_mvp(pool, 3, _stage_f, _denom, "team_id")[1:] if pool else None
+    # [2026-11] MVP·영플레이어·올해의 수비수 = V11.
+    _sv_sf, _sv_dn = _stage_f, _denom
+    _v11 = _mvp_v11_apply(pool, _stage_f, _denom, "team_id", extra, what=f"{year} 클럽월드컵")
+    if _v11 is not None and _v11[0]:
+        mvp, _sv_sf, _sv_dn = _v11[0][0], _v11[1], _v11[2]
+        mvp_extra = _v11[0][1:3]
+    _gg_apply(extra, ("cwc", t["id"]), gg_res)
+    return mvp, mvp_extra, scorer, extra, _sv_sf, _sv_dn
+
+
+def _my_cwc_list_awards(year, ranked3, scorer, extra):
+    """[2026-11-29 신설] 클럽월드컵 명단에서 내가 받은 상 → 경력 행 [(award_type, "클럽 월드컵", detail)] — 이름은
+    "클럽 월드컵 " + 골든볼/실버볼/브론즈볼·베스트11·영플레이어상·올해의 수비수·골든부트·도움왕·골든글러브
+    (예전 경력 이름 "클럽 월드컵 MVP/득점왕/영플레이어"는 이 시즌부터 새 이름, 과거 행은 그대로)."""
+    pre = "클럽 월드컵"
+    ex = extra or {}
+    rows = []
+    for i, x in enumerate((ranked3 or [])[:3]):
+        if _is_me(x):
+            rows.append((f"{pre} {_CWC_BALL_NAMES[i]}", pre, f"{year} {pre} {_CWC_BALL_NAMES[i]}"))
+    if _me_in_best11(ex):
+        rows.append((f"{pre} 베스트11", pre, f"{year} {pre} 베스트11"))
+    for won, nm, dt in ((ex.get("young"), f"{pre} 영플레이어상", f"{year} {pre} 영플레이어상"),
+                        (ex.get("defender"), f"{pre} 올해의 수비수", f"{year} {pre} 올해의 수비수"),
+                        (scorer, f"{pre} 골든부트", f"{(scorer or {}).get('goals') or 0}골"),
+                        (ex.get("assist"), f"{pre} 도움왕", f"{(ex.get('assist') or {}).get('assists') or 0}도움"),
+                        (ex.get("goalkeeper"), f"{pre} 골든글러브",
+                         f"{(ex.get('goalkeeper') or {}).get('cs') or 0} 클린시트")):
+        if _is_me(won):
+            rows.append((nm, pre, dt))
+    return rows
+
+
+# [2026-11-29] 클럽월드컵 새 경력 이름 → 예전 이름 — 경력 수상을 읽어 효과를 주는 곳(이적 판단·발롱도르 가산)이
+# 예전과 같은 값을 주도록(이름만 바뀌고 같은 상). 새로 생긴 실버·브론즈볼·도움왕은 예전에 없던 상이라 효과 없음.
+_CWC_LEGACY_AWARD_NAME = {"클럽 월드컵 골든볼": "클럽 월드컵 MVP", "클럽 월드컵 골든부트": "클럽 월드컵 득점왕",
+                          "클럽 월드컵 영플레이어상": "클럽 월드컵 영플레이어"}
+
+
+def _award_effect_name(atype):
+    return _CWC_LEGACY_AWARD_NAME.get(atype, atype)
 
 
 def _me_in_best11(extra):
@@ -19842,24 +20242,124 @@ def _settle_my_cl_best11_early(year):
         _cl._award_cl_awards(t, t["my_team_id"], mode="best11_only")
 
 
-def _settle_my_cwc_awards_early(year):
-    """[2026-11 신설] 시즌 중 은퇴 — 클럽 월드컵 MVP·영플레이어·득점왕·골든글러브는 시즌 종료 때 명단으로 정하는데(챔스와 같은
-    이유로) 은퇴하면 그때가 안 온다. 명단이 없으면 이 경우만 예전 판정(club_world_cup_engine._award_cwc_awards,
-    mode="list_early")으로 정한다 — _settle_my_cl_best11_early와 같은 원칙."""
-    from competition import club_world_cup_engine as _cwc
+def _season_records_archived(year):
+    """그 해 리그·국내컵·클럽 대항전 AI 기록이 만들어졌는가(43주 승강 처리 때 hist에 저장)."""
+    from database import history_drain
+    history_drain()
     conn = get_conn()
     try:
-        rows = [dict(r) for r in conn.execute(
-            """SELECT id, my_team_id FROM cwc_tournaments WHERE year=? AND status='done'
-               AND my_team_id IS NOT NULL AND my_team_id<>0""", (year,)).fetchall()]
-        if not rows or conn.execute(
-                """SELECT 1 FROM hist.season_individual_awards WHERE year=? AND category='club'
-                   AND competition='클럽월드컵' AND award_kind='MVP' LIMIT 1""", (year,)).fetchone():
-            return
-        for t in rows:
-            _cwc._award_cwc_awards(conn, t["id"], year, t["my_team_id"], mode="list_early")
+        return bool(conn.execute("SELECT 1 FROM hist.ai_player_season_stats WHERE year=? LIMIT 1", (year,)).fetchone())
     finally:
         conn.close()
+
+
+def _my_award_ctx_list(p, year, cur, season_avg_rating):
+    """리그 개인상 세계 계산에 넣는 내 컨텍스트 — 시즌 종료(_end_of_season 1.42단계)와 같은 꼴."""
+    out = []
+    for _ctx_lid, _ctx_sp in _season_league_splits(p, year, cur).items():
+        if not _ctx_sp["matches"]:
+            continue
+        out.append({
+            "league_id": _ctx_lid, "team_id": _ctx_sp["team_id"],
+            "position": p.get("position", "ST"), "age": p.get("age", 25),
+            "goals": _ctx_sp["goals"], "assists": _ctx_sp["assists"],
+            "rating": _ctx_sp["rating"] or season_avg_rating,
+            "cs": _ctx_sp["cs"], "matches": _ctx_sp["matches"],
+            "saves": _ctx_sp["saves"], "goals_conceded": _ctx_sp["goals_against"],
+            "rating_eligible": _ctx_sp["is_final"],
+        })
+    return out
+
+
+def _gg_league_inputs(c, year):
+    """리그 골든글러브 입력 — 시즌 종료(_compute_league_individual_awards)와 같은 리그·팀·풀시즌·후보."""
+    leagues = c.execute(
+        """SELECT l.id AS id, l.name AS name, l.tier AS tier, cn.name AS country
+           FROM leagues l JOIN countries cn ON l.country_id=cn.id""").fetchall()
+    _team_league_map = _team_league_id_map_for_year(c, year)
+    _teams_by_league = {}
+    for _tr in c.execute("SELECT id, league_id FROM teams" + _VY.where_not_vt(c) + " ORDER BY id").fetchall():
+        _lid = _team_league_map.get(_tr["id"], _tr["league_id"])
+        _teams_by_league.setdefault(_lid, []).append(_tr["id"])
+    _fsm_by_league = {}
+    for _lid, _tids in _teams_by_league.items():
+        _n = len(_tids) or 20
+        _fsm_by_league[_lid] = max(1, (_n - 1) * _league_legs(_lid, _n))
+    _cands_by_league = _collect_all_league_candidates(c, year, _fsm_by_league, team_league_map=_team_league_map)
+    return leagues, _teams_by_league, _fsm_by_league, _cands_by_league
+
+
+def _settle_my_club_cup_early(year, p):
+    """[2026-11-29 신설, 신민용 확정] 시즌 중 은퇴(finalize_season_for_retire) — 그 해 끝난 리그·국내컵·하위컵·챔스·
+    유로파·컨퍼런스의 골든글러브와 클럽월드컵 상 전부를 시즌 종료 명단과 같은 규칙·같은 입력으로 지금 정해, 내가 받았으면
+    경력에 넣는다(리그 골든글러브는 _process_awards가 넣도록 {리그 id: 수상자}를 돌려준다).
+    - 그 해 AI 기록(43주 승강 처리 때 저장)이 아직 없으면 None — 끝나지 않은 시즌이라 상을 주지 않는다(추정하지 않음).
+    - 클럽월드컵 AI 기록은 시즌 종료(52→1주) 때 만들어지므로, 대회가 끝났고 아직 없으면 시즌 종료와 같은 생성 함수
+      (ai_lifecycle._snapshot_season_ratings, 클럽월드컵만)로 지금 만든다 — 난수는 (세계·연도·대회)로 정해지는
+      전용 생성기라 시즌 종료 때 만들 값과 같고, 다른 대회·시즌 기록은 건드리지 않는다. 시즌 종료는 이미 있으면 다시
+      만들지 않는다(_end_of_season 1.4단계).
+    - 끝나지 않은 대회(status != 'done')는 명단 자체가 없어 상이 없다."""
+    from database import history_drain
+    if not _season_records_archived(year):
+        return None
+    _clear_comp_match_count_cache()
+    new = []
+    conn = get_conn(); c = conn.cursor()
+    try:
+        cwc = c.execute("SELECT id, my_team_id, winner_team_id FROM cwc_tournaments WHERE year=? AND status='done'",
+                        (year,)).fetchall()
+        if cwc and not c.execute("SELECT 1 FROM hist.ai_player_season_stats_by_comp WHERE year=? AND competition='cwc' "
+                                 "LIMIT 1", (year,)).fetchone():
+            from ai_lifecycle import _snapshot_season_ratings
+            _snapshot_season_ratings(c, year, include_league=False, competitions=("cwc",))
+            conn.commit()
+            history_drain()
+        # 리그 — 시즌 종료와 같은 후보·같은 내 컨텍스트.
+        _rc = p.get("season_rating_cnt", 0)
+        _rs = p.get("season_rating_sum", 0.0)
+        _avg = round(_rs / _rc, 2) if _rc else 6.0
+        leagues, _tbl, _fsm, _cands = _gg_league_inputs(c, year)
+        _lg = _gg_select_league(c, year, leagues, _tbl, _fsm, _cands, _my_award_ctx_list(p, year, c, _avg))
+        league_w = {lid: (res[0]["entry"]["pid"] if res else None) for lid, res in _lg.items()}
+        # 국내컵·하위컵.
+        for comp_key, t_table, e_table, m_table in (("cup", "cup_tournaments", "cup_entries", "cup_matches"),
+                                                    ("lower_cup", "lower_cup_tournaments", "lower_cup_entries",
+                                                     "lower_cup_matches")):
+            tournaments = c.execute(f"SELECT id, name, country_id, my_team_id, winner_team_id FROM {t_table} "
+                                    "WHERE year=? AND status='done'", (year,)).fetchall()
+            if not tournaments:
+                continue
+            _ebt = {}
+            for t in tournaments:
+                _ebt[t["id"]] = [r["team_id"] for r in c.execute(
+                    f"SELECT team_id FROM {e_table} WHERE tournament_id=?", (t["id"],)).fetchall()]
+            _res = _gg_select_cups(c, year, comp_key, m_table, tournaments, _ebt, _club_comp_pool_by_team(c, year, comp_key))
+            for t in tournaments:
+                new += _insert_my_list_awards(c, year, _my_comp_gg_award(
+                    t["name"], f"{t['name']} 골든글러브", _gg_apply({}, t["id"], _res)))
+        # 챔스·유로파·컨퍼런스(+클럽월드컵은 같은 채점 묶음).
+        _club = _gg_select_club(c, year)
+        for prefix, label in _CLUB_COMP_TIER_LABEL.items():
+            for t in c.execute(f"SELECT id, name FROM {prefix}_tournaments WHERE year=? AND status='done'",
+                               (year,)).fetchall():
+                new += _insert_my_list_awards(c, year, _my_comp_gg_award(
+                    t["name"], f"{label} 골든글러브", _gg_apply({}, (prefix, t["id"]), _club)))
+        # 클럽월드컵 — 상 전부(내가 뛴 대회만).
+        _cx_ovr = None
+        for t in cwc:
+            if not t["my_team_id"]:
+                continue
+            if _cx_ovr is None:
+                _cx_ovr = _comp_xi_safe(lambda: _comp_xi_ovr_map(c, year), f"{year} OVR") or {}
+            mvp, mvp_extra, scorer, extra, _sf, _dn = _cwc_award_lists(c, year, t, _cx_ovr, _club)
+            new += _insert_my_list_awards(
+                c, year, _my_cwc_list_awards(year, ([mvp] + list(mvp_extra or [])) if mvp else [], scorer, extra))
+        conn.commit()
+    finally:
+        conn.close()
+    for atype, detail in new:
+        add_log(f"🏅 {atype} 수상! ({detail})", "event")
+    return league_w
 
 
 def _settle_my_intl_best11_early(year):
@@ -19870,6 +20370,7 @@ def _settle_my_intl_best11_early(year):
     _clear_comp_match_count_cache()
     conn = get_conn(); c = conn.cursor()
     new = []
+    _gg_early = None
     try:
         ph = ",".join("?" * len(_MY_XI_FROM_LIST_INTL_KINDS))
         for t in c.execute(
@@ -19888,6 +20389,13 @@ def _settle_my_intl_best11_early(year):
                                               part_denom=_denom, part_key="stage_key")
             if _me_in_best11(extra):
                 new += _insert_my_list_awards(c, year, [_my_intl_best11_award(t, year)])
+            # [2026-11-29] 골든글러브 v3.2 — 그 해 끝난 같은 종류 대회 전부를 시즌 종료 명단과 같은 규칙으로 채점한다
+            # (대회 명단 기록은 대회 종료 때 이미 저장돼 있다). 내가 수상자면 아래 _my_intl_list_awards가 경력에 넣는다.
+            if _gg_early is None:
+                _gg_early = _gg_select_intl(c, year, c.execute(
+                    f"""SELECT id, name, kind, winner FROM intl_tournaments WHERE year=? AND status='done'
+                        AND kind IN ({ph})""", (year, *_MY_XI_FROM_LIST_INTL_KINDS)).fetchall())
+            _gg_apply(extra, t["id"], _gg_early)
             # [2026-11] MVP(볼)·영플레이어상·올해의 수비수도 명단과 같은 규칙(V11)으로 지금 정한다.
             _v11 = _mvp_v11_apply(pool, _stage_f, _denom, "stage_key", extra, what=f"{year} {t['name']}(은퇴)")
             _rank3 = (_v11[0][:3] if (_v11 is not None and _v11[0])
@@ -19930,6 +20438,8 @@ def _compute_intl_individual_awards(year):
             """SELECT id, name, kind, winner FROM intl_tournaments
                WHERE year=? AND status='done' AND kind IN ('world','continent','region')""",
             (year,)).fetchall()
+        # [2026-11-29 신민용 확정] 골든글러브 v3.2 — 그 해 월드컵·대륙컵·지역컵을 한꺼번에 채점한다.
+        _gg_res = _gg_select_intl(c, year, tournaments)
         for t in tournaments:
             pool = _intl_award_pool(c, t["id"])
             # [2026-09 신설] 월드컵/대륙컵도 같은 함수를 쓴다 — 키만
@@ -19957,6 +20467,7 @@ def _compute_intl_individual_awards(year):
             if _v11 is not None and _v11[0]:
                 mvp, _sv_sf, _sv_dn = _v11[0][0], _v11[1], _v11[2]
                 mvp_extra = _v11[0][1:3] if t["kind"] == "world" else None
+            _gg_apply(extra, t["id"], _gg_res)
             _save_club_comp_award_rows(
                 c, year, t["name"], mvp, scorer, category="intl", extra=extra, kind_rename=kind_rename,
                 mvp_extra=mvp_extra, stage_factor=_sv_sf,
@@ -20057,6 +20568,8 @@ def _compute_league_individual_awards(year, my_ctx=None):
         _cx_ovr = _comp_xi_safe(lambda: _comp_xi_ovr_map(c, year), f"{year} OVR") or {}
         _cx_ranks = _comp_xi_safe(lambda: _comp_xi_league_ranks(c, year), f"{year} 리그 순위") or {}
         _sink = []
+        # [2026-11-29 신민용 확정] 골든글러브 v3.2 — 그 해 전 세계 리그를 한꺼번에 채점한다(리그 기록만, 리그 경기 50% 자격).
+        _gg_res = _gg_select_league(c, year, leagues, _teams_by_league, _fsm_by_league, _cands_by_league, _my_ctx_list)
         for lg in leagues:
             league_id, lname, tier, country = lg["id"], lg["name"], lg["tier"], lg["country"]
             _league_team_ids = _teams_by_league.get(league_id)
@@ -20155,8 +20668,9 @@ def _compute_league_individual_awards(year, my_ctx=None):
                 entries.append(("영플레이어", 1, _award_entry_from_pool(_young)))
             if extra_gt["defender"]:
                 entries.append(("올해의 수비수", 1, _award_entry_from_pool(extra_gt["defender"])))
-            if extra["goalkeeper"]:
-                entries.append(("골든글러브", 1, _award_entry_from_pool(extra["goalkeeper"])))
+            _gg_r = _gg_res.get(league_id) or []
+            if _gg_r:
+                entries.append(("골든글러브", 1, _gg_award_entry(_gg_r[0])))
 
             by_team = {}
             for x in _role_pool:
@@ -21038,7 +21552,7 @@ def _process_goal_awards(c, p, year, tid, league_id, lname, grade, tier, cands, 
 
 
 def _process_awards(p, year, season_goals, season_assists, season_rating, season_cs, season_goals_against=0,
-                     use_archived_ai_stats=False):
+                     use_archived_ai_stats=False, retire_gg_league=None):
     """시즌 종료 시 개인 수상 산정. 내 선수 실제 성적 + AI 추정 비교.
 
     [득점왕/도움왕 최소 기준]
@@ -21276,6 +21790,10 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
             if _gg_list:
                 if p.get("position") == "GK" and any(
                         r[0] == "골든글러브" and r[1] == _SIA_MY_PLAYER_ID for r in _gg_list):
+                    my_awards.append(("골든글러브", f"{_sp['cs']} 클린시트", None, _l_label))
+            elif retire_gg_league is not None:
+                # [2026-11-29 신민용 확정] 시즌 중 은퇴 — 명단과 같은 v3.2 판정 결과({리그 id: 수상자})로만 준다.
+                if p.get("position") == "GK" and retire_gg_league.get(_lid) == _SIA_MY_PLAYER_ID:
                     my_awards.append(("골든글러브", f"{_sp['cs']} 클린시트", None, _l_label))
             elif (p.get("position") == "GK" and _sp["cs"] >= 10
                     and _gk_quality_ok(_sp["saves"], _sp["goals_against"],
@@ -21516,7 +22034,7 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
             _oa_rows = c.execute(
                 "SELECT award_type FROM awards WHERE year=? AND is_mine=1", (year,)).fetchall()
             for _oa in _oa_rows:
-                _at = _oa["award_type"]
+                _at = _award_effect_name(_oa["award_type"])
                 if "시즌MVP" in _at:                       # 챔피언스리그 시즌MVP
                     _other_bonus += 3.0
                 elif _at == "골든볼" or ("MVP" in _at and _at != "MVP"):  # 월드컵 골든볼/유로 MVP 등
@@ -22099,7 +22617,12 @@ def _end_of_season(p, year, progress_cb=None):
     _te0 = _time_eos.perf_counter()
     conn0 = get_conn()
     from ai_lifecycle import _snapshot_season_ratings, _snapshot_intl_season_ratings
-    _snapshot_season_ratings(conn0.cursor(), year, include_league=False, competitions=("cwc",))
+    # [2026-11-29] 시즌 중 은퇴(_settle_my_club_cup_early)가 이미 같은 함수로 만든 해면 다시 만들지 않는다(같은 값·중복 방지).
+    from database import history_drain as _hd_cwc
+    _hd_cwc()
+    if not conn0.execute("SELECT 1 FROM hist.ai_player_season_stats_by_comp WHERE year=? AND competition='cwc' LIMIT 1",
+                         (year,)).fetchone():
+        _snapshot_season_ratings(conn0.cursor(), year, include_league=False, competitions=("cwc",))
     _te1 = _time_eos.perf_counter()
     # [2026-09 신설, 신민용 지적: "국제대회 개인 활약도 발롱도르에 반영해야
     # 한다"] 국가대표(월드컵/대륙컵 등) 평점/골/어시 스냅샷도 위 클럽 스냅샷과
@@ -22455,6 +22978,13 @@ def _end_of_season(p, year, progress_cb=None):
         print(f"[AI생애주기 오류] {year}년: {_e}")
         _tb.print_exc()
         add_log(f"⚠ 이적시장 처리 중 오류: {_e}", "event", year, 52)
+        # [2026-11-28] 진로 시장 보류 목록(virtual_youth._SA_HOLD)은 한 오프시즌 안에서만 쓴다 — 중간에 멈췄으면 여기서 비운다
+        # (남은 24세는 다음 오프시즌 24세 정리가 기존 규칙대로 지운다).
+        try:
+            import virtual_youth as _VY_hold
+            _VY_hold.hold_reset()
+        except Exception:
+            pass
 
     # [2026-10 U-23 올림픽 2단계] U-23 감독 — 클럽 감독 시장(위 run_ai_offseason 안) 뒤에
     # 정리·평가·선임(competition/oly_manager). 꺼져 있으면 아무것도 안 한다.
@@ -23340,7 +23870,7 @@ def pop_military_notices():
         _pr = get_player()
         if _pr and int(_pr.get("military_retire_pending") or 0) == 2:
             update_player(military_retire_pending=0)
-            _military_notices.append(("retire", "복무를 모두 마쳤습니다.\n예약한 대로 선수 생활을 마칩니다."))
+            _military_notices.append(("retire", "복무를 모두 마쳤습니다.\r\n예약한 대로 선수 생활을 마칩니다."))
     except Exception:
         pass
     out = list(_military_notices)
@@ -23371,7 +23901,7 @@ def _repair_underage_enlistment():
                       **base, **_my_manager_type_kw(back))
     else:
         update_player(current_team_id=0, current_league_id=0, salary=0, contract_years=0, contract_end_year=0, **base)
-    _military_notices.append(("forced", "20세 미만인데 잘못 처리된 입대를 되돌렸습니다.\n"
+    _military_notices.append(("forced", "20세 미만인데 잘못 처리된 입대를 되돌렸습니다.\r\n"
                                         + ("원소속팀으로 복귀합니다." if back else "소속 팀이 없어 FA 상태입니다.")))
 
 
@@ -23751,9 +24281,9 @@ def _my_military_year_end(p, year):
         _my_military_enlist(p, year, tuple(row), forced=forced and not reserved,
                             enlist_age=p.get("age") or 0)   # 나이는 이미 입대 시즌(새 시즌) 나이
         if forced and not reserved:
-            _military_notices.append(("forced", f"31세가 되어 병역 의무로 {row[1]}에 강제 입대합니다.\n"
+            _military_notices.append(("forced", f"31세가 되어 병역 의무로 {row[1]}에 강제 입대합니다.\r\n"
                                                 "복무 2년 · 연봉 0원 · 이적/임대 불가"
-                                                + ("\n해외 구단 소속이라 구단과의 계약은 해지됩니다(제대 후 FA)."
+                                                + ("\r\n해외 구단 소속이라 구단과의 계약은 해지됩니다(제대 후 FA)."
                                                    if _plan_f == "abroad" else "")))
     elif (p.get("age") or 0) == 20:   # 위 forced와 같은 이유 — 나이는 이미 새 시즌 나이
         # 20세가 되는 새 시즌 시작에 1초 안내(신민용 확정 문구).
@@ -25498,7 +26028,7 @@ def _process_promotion_relegation(year, season_avg_rating=6.0):
             try:
                 with open("tier_audit.jsonl", "a", encoding="utf-8") as _af:
                     for _row in _wb_audit_rows:
-                        _af.write(_json_audit.dumps(_row, ensure_ascii=False) + "\n")
+                        _af.write(_json_audit.dumps(_row, ensure_ascii=False) + "\r\n")
             except Exception as _audit_e:
                 print(f"[tier_audit] 로그 기록 실패: {_audit_e}")
 
@@ -25643,11 +26173,16 @@ def _process_promotion_relegation(year, season_avg_rating=6.0):
     # 순위·구성은 그대로였다 — ai_lifecycle.apply_squad_turnover_after_
     # movement가 그 팀 하위권 일부를 새 tier 수준 신규 선수로 교체(일부는
     # 그냥 방출)해서 실제 "팀 개편"이 일어나게 한다.
+    # [2026-11-30 승격 재구성 시점 이동, 신민용 확정] 재구성을 여기(43주)서 하지 않고 오프시즌 나이·성장 직전으로
+    # 미룬다 — 43주에 만든 신인이 45주 국가대표·올림픽 소집에 뽑히고, 그 해 클럽 기록 없이 대회 기록만 남던 문제
+    # (포르투갈 2000 U-23 AI80WK 등). 리스케일(위)은 그대로 43주. 여기서는 재구성 대상 팀만 예약한다(저장·불러오기
+    # 사이에도 남도록 DB 표) — 실제 재구성은 ai_lifecycle.promo_rebuild_offseason이 기존 함수
+    # (apply_squad_turnover_after_movement)를 그대로 불러 같은 내용으로 한다.
     try:
-        from ai_lifecycle import apply_squad_turnover_after_movement
-        apply_squad_turnover_after_movement(_rescale_jobs, year)
+        from ai_lifecycle import promo_rebuild_reserve
+        promo_rebuild_reserve(c, year, [_tid for _tid, _ in _rescale_jobs])
     except Exception as _e:
-        add_log(f"[스쿼드 개편 오류] {_e}", "normal", year, 52)
+        add_log(f"[스쿼드 개편 예약 오류] {_e}", "normal", year, 52)
 
     if DEBUG_RELEGATION_TRACKING:
         for _tid in _RELEGATION_DEBUG_TRACK:
@@ -28538,12 +29073,11 @@ def _enrich_offer(o: dict, row, join_prob=None) -> dict:
         )
         # [2026-10 신설, 신민용 확정] 실적 검증도 반영(나이 프리미엄은 검증도만큼만 인정).
         _base_fee = my_transfer_fee(_base_fee, my_age, _my_verification(p, _cur_year))
-        # [2026-07 신설, 신민용 리포트: "K리그에서 판매한 이적료가 너무
-        # 크다"] 위 base_fee는 오직 '사는 팀'의 리그 등급만 반영한다 —
-        # 내가 지금 하위 리그(K리그 등)에 있다는 사실 자체는 여태 전혀
-        # 안 깎였다. 매수팀이 내 현재 리그보다 훨씬 강하면(격차가 크면)
-        # "검증이 덜 된 원석" 할인을 기준가에 직접 적용한다.
-        _base_fee = int(_base_fee * seller_origin_dampen_mult(o.get("grade", "C"), _my_grade))
+        # [2026-11-29 신민용 확정 — 출신 리그 기준 이적료 1단계] 여기서 곱하던 출신 리그 할인
+        # (seller_origin_dampen_mult, 매수팀-내 등급 격차 1당 −8%·최저 0.6)을 없앴다. 약한 리그 불이익은 이미
+        # 위 my_transfer_fee의 실적 검증도 V(시즌 점수 = 출전 × 리그 강도 L² × 부 × 평점)에 들어 있어 두 번 깎이고
+        # 있었다(말라위 출신 0.41×0.6≈0.25배). 이제 출신 리그 영향은 V 하나로만 — 다른 4개 경로(정원 정리·판매 추진
+        # 대체·강제·임대 후 완전 영입)와 같은 기준가가 된다. 오퍼 프리미엄·재오퍼 인상(거래 조건)은 그대로.
         # [2026-07 신설] 오퍼 프리미엄 — 이적 협상 시스템(강제판매 체크
         # 등)이 실제로 의미를 가지려면 제안액이 시장가와 항상 똑같으면
         # 안 된다. 내 현재 리그 등급을 구해서 매수팀 등급과의 격차로
@@ -28683,7 +29217,7 @@ def _get_team_rank_info(c, team_id, ss=None) -> str:
                 pl = c.fetchone()
                 if pl:
                     arrow = "🔼 승격" if pl["to_tier"] < pl["from_tier"] else "🔽 강등"
-                    result += f"\n  ({pl['league_name']}에서 {arrow})"
+                    result += f"\r\n  ({pl['league_name']}에서 {arrow})"
                 return result
     elif cur_week < SECOND_HALF_START:
         # [2026-09 버그수정, 신민용 리포트: "오퍼 카드 순위가 가끔 안 뜬다 —
@@ -28802,7 +29336,7 @@ def _get_team_rank_info(c, team_id, ss=None) -> str:
     pl = c.fetchone()
     if pl:
         arrow = "🔼 승격" if pl["to_tier"] < pl["from_tier"] else "🔽 강등"
-        result += f"\n  ({pl['league_name']}에서 {arrow})"
+        result += f"\r\n  ({pl['league_name']}에서 {arrow})"
 
     return result
 
@@ -29653,6 +30187,7 @@ def _offer_sale_gate(p, offer):
 
 
 def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None):
+    global _pending_transfer_fee
     p = get_player()
 
     # [2026-07 신설, 신민용+GPT 다회 설계 확정: 이적 협상 시스템] "오퍼"
@@ -29700,14 +30235,11 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
         prev_end = p.get("contract_end_year", 0)
         exit_t = "계약만료" if (prev_end and prev_end <= cur_year) else "이적"
         # [2026-08 신설, 3단계: 판매추진 예약이적] 판매추진으로 확정된
-        # 이적은 별도 exit_type("판매추진")으로 구분하고, 할인 적용된
-        # 판매금액(offer["transfer_fee"])을 그대로 커리어에 기록한다 —
-        # 그냥 두면 아래 estimate_transfer_fee()가 할인 없는 시장가를
-        # 새로 계산해버려서 UI에서 보여준 판매금액과 기록이 어긋난다.
-        _sale_push_fee = None
+        # 이적은 별도 exit_type("판매추진")으로 구분한다.
+        # [2026-11-29] 할인 적용된 판매금액은 예전엔 여기서 떠나는 팀 행을 닫을 때 넘겼지만, 그 갱신에는
+        # 이적료 칸이 없어 실제로는 아무 데도 저장되지 않았다. 이제 아래 _pending_transfer_fee로 새 팀 행에 기록한다.
         if transfer_type == "판매추진" and offer:
             exit_t = "판매추진"
-            _sale_push_fee = offer.get("transfer_fee")
         # [2026-08 버그수정, 신민용 리포트: "50주차에 오퍟 수락했는데 선수
         # 검색에 그 해(도착 연도) 이전 팀도 같이 뜬다 — 불필요한 중복
         # 기록"] reserve_join_transfer로 예약된 이적은 "다음 시즌 구간
@@ -29726,8 +30258,23 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
         # 행을 만드는 대신 가장 최근에 닫힌 그 팀 항목에 exit_type만
         # 덧칠한다(정상 케이스—열린 항목이 아직 있는 경우—는 existing이
         # 잡히므로 이 옵션과 무관하게 기존과 동일하게 동작).
+        # [2026-11-28 신설, 신민용 리포트: 재계약 뒤 프리시즌 오퍼로 이적하면 "2003-01-01~01-07 RB 라이프치히 0경기"
+        # 1주짜리 줄이 남는다] 연도 전환으로 이어진 같은 재직 줄이 프리시즌 이동 주차 전에 경기 없이 끝나는 경우
+        # (database.is_preseason_stub_entry)엔 그 줄을 지운다 — 아래 _save_career_entry(allow_insert=False)가 열린 줄이
+        # 없으므로 떠난 경로를 전년도 줄에 덧칠한다. 리그 출전(내 선수 시즌 기록)이 있으면 지우지 않는다.
+        if not (p.get("season_matches") or 0):
+            from database import is_preseason_stub_entry
+            _sc = get_conn()
+            try:
+                _open = _sc.execute("SELECT * FROM career_entries WHERE team_id=? AND end_year=0 "
+                                    "ORDER BY id DESC LIMIT 1", (prev_tid,)).fetchone()
+                if _open and is_preseason_stub_entry(_sc, _open, cur_week):
+                    _sc.execute("DELETE FROM career_entries WHERE id=?", (_open["id"],))
+                    _sc.commit()
+            finally:
+                _sc.close()
         _save_career_entry(p, cur_year, cur_week, force_new=True, exit_type=exit_t,
-                           transfer_fee=_sale_push_fee, allow_insert=False)
+                           allow_insert=False)
         # [2026-07 버그수정, 신민용 리포트: "임대 중에 새 팀으로 오퍼가 오면
         # 임대 개념이 사라져야 하는데 안 그렇다"] 임대 중(loan_from_team_id
         # 세팅됨)에 다른 팀 오퍼를 수락해서 join_team이 또 호출되면, 이
@@ -29806,6 +30353,9 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
     # 중복 global 선언은 "used prior to global declaration" SyntaxError를
     # 유발하므로 여기서는 대입만 한다)
     _pending_transfer_type = transfer_type
+    # [2026-11-29 신민용 확정] 유료 이동이면 합의 이적료를 새 팀 커리어 행으로 넘긴다(무료 이동은 None으로 덮어써
+    # 이전 이적의 금액이 남지 않게 한다). 기록은 _ensure_career_entry가 새 행을 만들 때 한다.
+    _pending_transfer_fee = _agreed_transfer_fee(transfer_type, offer)
 
     # ── [기능1+2] 오퍼 맥락 반영 ─────────────────────────────
     from constants import OFFER_ROLES, OFFER_INTEREST, MANAGER_TYPE_LIST, MANAGER_TYPE_WEIGHTS
@@ -29894,9 +30444,13 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
     # 내보낼 수도 있어서, 먼저 맞추면 쿼터를 한 번 더(불필요하게) 정리하게 된다.
     _enforce_foreign_quota_on_join(team_id, row["country"], p.get("nationality", "") if p else "")
     icon = {"입단":"⭐","오퍼":"✈","방출":"😡"}.get(transfer_type,"⭐")
-    add_log(f"{icon} {row['name']} {transfer_type}!  {row['lname']}({row['tier']}부)"
+    # [2026-11-29 신민용 리포트: "2주에 레알 오퍼와 예약 이적 실행이 같이 떴다"] 이 줄은 오퍼가 온 게 아니라 수락한
+    # 이적이 실제로 이뤄지는 순간의 로그다 — "오퍼!" 대신 "이적!". 연봉도 예전 월급 표기(연봉÷12) 대신 연봉 + 주급.
+    _kind_txt = {"오퍼": "이적"}.get(transfer_type, transfer_type)
+    _sal_txt = "무급" if not salary else f"연봉 {fmt_money(salary)} (주 {fmt_weekly_salary(salary)})"
+    add_log(f"{icon} {row['name']} {_kind_txt}!  {row['lname']}({row['tier']}부)"
             f"  |  {contract_period_text(c_yrs, contract_extra_months(False, cur_week))} 계약"
-            f"  |  월 {fmt_money(salary//12)}{_cap_note}", "news")
+            f"  |  {_sal_txt}{_cap_note}", "news")
     add_log(f"   ↳ 역할: {role} | 감독: {mgr_type} | 구단 목표: {ambition} | 관심: {interest}", "normal")
     if _mgr_changed_msg:   # [2026-10] 오퍼 이후 감독 교체 이력
         add_log(_mgr_changed_msg, "event")
@@ -30063,7 +30617,7 @@ def request_transfer() -> dict:
                 f"(제안 {fmt_money(offer.get('transfer_fee', 0))} < 최소 요구 "
                 f"{fmt_money(int(detail['base_fee'] * detail['min_accept_mult']))})", "news")
         return {"ok": True, "approved": False, "manager_relation": rel,
-                "msg": f"구단이 이적 요청을 거절했습니다. 현 소속팀에 남습니다.\n{_msg_pen}"}
+                "msg": f"구단이 이적 요청을 거절했습니다. 현 소속팀에 남습니다.\r\n{_msg_pen}"}
     add_log(f"🤝 구단이 이적 요청을 받아들여 {_tname}의 제안({fmt_money(offer.get('transfer_fee', 0))})에 "
             f"매각을 승인했습니다.", "news")
     _reset_offer_rejection()
@@ -30071,9 +30625,9 @@ def request_transfer() -> dict:
     _res = reserve_join_transfer(offer.get("team_id"), offer.get("salary", 0), _tname, transfer_type="오퍼", offer=offer)
     if _res is False:
         return {"ok": True, "approved": True, "manager_relation": rel,
-                "msg": f"구단은 승인했지만 이적을 예약할 수 없었습니다(입단한 이적 기간 등).\n{_msg_pen}"}
+                "msg": f"구단은 승인했지만 이적을 예약할 수 없었습니다(입단한 이적 기간 등).\r\n{_msg_pen}"}
     return {"ok": True, "approved": True, "manager_relation": rel,
-            "msg": f"구단이 이적 요청을 받아들였습니다 — {_tname} 이적이 예약됐습니다.\n{_msg_pen}"}
+            "msg": f"구단이 이적 요청을 받아들였습니다 — {_tname} 이적이 예약됐습니다.\r\n{_msg_pen}"}
 
 
 # ── [2026-11-20 신설, 신민용+GPT 확정] 구단 매각 의향: 이적 요청 재평가 · 고가 매각 검토 ──────────

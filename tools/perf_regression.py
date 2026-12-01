@@ -147,15 +147,24 @@ def is_nested(tc):
 def counts_as_flat(tc):
     """{(tid,grp):n} 과 {grp:{tid:n}} 두 형태를 하나로 정규화한다."""
     if is_nested(tc):
-        return {(t, g): v for g, dd in tc.items() for t, v in dd.items()}
+        # [2026-11-29] "__ok__"는 numpy 최적화용 내부 배열(그룹별 사용 가능 여부) — 인원표가 아니라 뺀다
+        # (예전엔 같이 펼쳐져 원본 대조(--baseline)가 배열 비교에서 ValueError로 죽었다).
+        return {(t, g): v for g, dd in tc.items() if not str(g).startswith("__") for t, v in dd.items()}
     return dict(tc)
 
 
-def apply_pick(mod, pick, used, tc, flat=None):
-    """실제 호출부(_retire_and_replace)와 똑같이 상태를 갱신한다."""
+def apply_pick(mod, pick, used, tc, flat=None, pools=None):
+    """실제 호출부(_retire_and_replace)와 똑같이 상태를 갱신한다.
+    [2026-11-29 버그수정, 신민용 지시: "중복 영입 6건 고쳐"] 2026-09 numpy 최적화 뒤로 게임은 used set과 짝으로
+    numpy used 마스크(_np_mark_buy_used)와 포지션그룹 사용 가능 배열(_np_sync_grp_ok)도 같이 갱신하는데
+    (ai_lifecycle._retire_and_replace), 이 테스트는 set만 갱신해서 전세계 검색(numpy) 경로가 이미 뽑힌 선수를
+    또 뽑았다 — 게임 버그가 아니라 테스트가 게임과 다른 상태로 돈 것("중복 영입 방지 FAIL"). 게임과 같게 맞춘다.
+    두 함수가 없는 예전 모듈(--baseline)은 예전처럼 set만 갱신한다."""
     if pick is None:
         return
     used.add(pick["id"])
+    if pools is not None and hasattr(mod, "_np_mark_buy_used"):
+        mod._np_mark_buy_used(pools, pick)
     grp = mod._POS_GROUP.get(pick["position"], "FW")
     tid = pick["team_id"]
     if is_nested(tc):
@@ -165,6 +174,8 @@ def apply_pick(mod, pick, used, tc, flat=None):
     else:
         tc[(tid, grp)] = max(0, tc.get((tid, grp), 1) - 1)
         newv = tc[(tid, grp)]
+    if hasattr(mod, "_np_sync_grp_ok") and is_nested(tc):
+        mod._np_sync_grp_ok(tc, grp, tid, newv)
     if flat is not None:
         flat[(tid, grp)] = newv
 
@@ -262,7 +273,7 @@ def behavior_test(mod, rows, team_info, calls):
                     fail("자국 후보가 있으면 자국에서 영입",
                          (gid, dst_cname, src_cname))
 
-        apply_pick(mod, got, used, tc, flat)
+        apply_pick(mod, got, used, tc, flat, pools=pools)
     return fails, stat
 
 
@@ -297,8 +308,8 @@ def equivalence_test(base, new, rows, team_info, calls):
             mismatch.append((i, ai, bi))
         elif b is not None and not isinstance(b, sqlite3.Row):
             mismatch.append((i, "Row 타입", type(b).__name__))
-        apply_pick(base, a, ub, tb)
-        apply_pick(new, b, un, tn)
+        apply_pick(base, a, ub, tb, pools=pb)
+        apply_pick(new, b, un, tn, pools=pn)
     return mismatch, None
 
 

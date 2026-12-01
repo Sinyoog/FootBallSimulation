@@ -2584,6 +2584,79 @@ def get_my_league_standings(cfg, year, direct_cut, playoff_pool):
     }
 
 
+# [2026-11-30 버그수정, 신민용 리포트: "다음 주 일정에 챔스 2차전만 파란색으로 뜨고 1차전은 안 뜬다 — 유로파·컨퍼런스도
+# 마찬가지"] 토너먼트 다음 라운드 대진은 이전 라운드 2차전이 있는 주의 마지막 날(process_one → advance_round)에야
+# 만들어진다. 다음 라운드 1차전은 항상 그 바로 다음 주라, 이전 라운드 주에 보는 "다음 주 일정"에는 1차전 경기 행이
+# 아직 없어 회색으로 비고(2차전은 1차전 주에 이미 행이 있어 정상 표시), 1차전 주가 되어서야 갑자기 생겼다.
+# intl/CWC/슈퍼컵의 get_my_pending_stage와 같은 방식으로, 내 팀이 아직 살아 있고 다음 라운드 대진이 안 만들어졌으면
+# 그 1차전 주에 "(미정)" 표시용 정보를 돌려준다("pending": True — 화면 표시 전용, 경기 진행 로직은 쓰지 않는다).
+# 대상: 2경기 형식 대회의 PO·32강→16강, 16강→8강, 8강→4강, 4강→결승 + PO 기간에 기다리는 직행 팀의 16강.
+# 리그 스테이지 마지막 주 → PO/32강/16강은 순위가 끝나야 정해져 대상이 아니다.
+_PENDING_KO_NEXT = {"PO": "R16", "R32": "R16", "R16": "QF", "QF": "SF", "SF": "F"}
+
+
+def get_my_pending_ko_match(cfg, week, day=None, p=None, st=None):
+    """내 팀이 week 주에 치를 다음 라운드 1차전(또는 결승)이 아직 안 만들어졌으면 "(미정)" 표시용 dict, 아니면 None."""
+    if not getattr(cfg, "ko_leg_weeks", None):
+        return None
+    from game_engine import get_player, get_state
+    if p is None:
+        p = get_player()
+    if st is None:
+        st = get_state()
+    if not p or not st:
+        return None
+    tid = p.get("current_team_id", 0)
+    if not tid:
+        return None
+    t = my_tournament(cfg, p, st["current_year"])
+    if not t or t.get("status") not in ("playoff", "ko"):
+        return None
+    if not t.get("my_team_id") or t["my_team_id"] != tid or not is_two_leg(cfg, t):
+        return None
+    targets = [s for s in _PENDING_KO_NEXT.values() if cfg.ko_leg_weeks.get(s, (None,))[0] == week]
+    if not targets:
+        return None
+    stage = targets[0]
+    conn = get_conn()
+    try:
+        if conn.execute(f"SELECT 1 FROM {cfg.match_table} WHERE tournament_id=? AND stage=? LIMIT 1",
+                        (t["id"], stage)).fetchone():
+            return None          # 대진이 이미 있다 — 진출했으면 get_my_match가 실제 경기를 보여준다
+        ent = conn.execute(f"SELECT alive FROM {cfg.entry_table} WHERE tournament_id=? AND team_id=?",
+                           (t["id"], tid)).fetchone()
+        if not ent or not ent["alive"]:
+            return None
+        prev = [s for s, n in _PENDING_KO_NEXT.items() if n == stage]
+        ph = ",".join("?" * len(prev))
+        mine = [dict(r) for r in conn.execute(
+            f"""SELECT * FROM {cfg.match_table} WHERE tournament_id=? AND stage IN ({ph})
+                AND (home_team_id=? OR away_team_id=?)""", (t["id"], *prev, tid, tid)).fetchall()]
+    finally:
+        conn.close()
+    if mine:
+        res = tie_result(group_ties(mine)[next(iter(group_ties(mine)))])
+        if res["winner"] is not None and res["winner"] != tid:
+            return None          # 이번 라운드에서 이미 탈락 확정
+    elif not (stage == "R16" and t.get("status") == "playoff"):
+        return None              # 직행 대기(PO 기간)가 아니면 이 라운드에 올라올 길이 없다
+    leg = 1 if len(cfg.ko_leg_weeks.get(stage, ())) == 2 else 0
+    return {
+        "pending": True,
+        "cl": True,                       # 다음 주 미리보기 칸 색(_match_card_color)이 대회 색으로 뜨게
+        "icon": "🏆",                     # 일정 카드 "(미정)" 줄 아이콘 — 실제 대륙대항전 카드와 같은 아이콘
+        "tournament_id": t["id"],
+        "league_name": t["name"],
+        "stage": stage,
+        "stage_ko": stage_label(cfg.stage_ko.get(stage, stage), leg),
+        "leg": leg,
+        "opp": "미정",
+        "opp_flag": "",
+        "is_home": False,
+        "week": week,
+    }
+
+
 def get_my_matches_for_schedule(cfg, year):
     """[2026-08 이동] champions_engine.get_my_champions_matches와 동일."""
     from game_engine import get_player
