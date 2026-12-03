@@ -938,10 +938,9 @@ def simulate_my_po_match(week, p, day=None):
     add_log("─" * 44, "sep")
     add_log(f"⚖ 승강 플레이오프  {week}주차{marker}", "match")
     add_log(f"   {home_disp} {hs}-{as_} {away_disp}  {pso_txt or f'({rs})'}", "match")
-    if p.get("position") == "GK":
-        add_log(f"   평점 {rating:.1f}  선방 {saves}", "match")
-    else:
-        add_log(f"   평점 {rating:.1f}  골 {goals}  어시 {assists}", "match")
+    # [2026-12] 결장(벤치·정지·부상)이면 리그처럼 사유 한 줄 — 예전엔 '평점 0.0 골 0 어시 0'이 찍혔다.
+    from game_engine import log_my_match_stat_line as _lmsl
+    _lmsl(p, not (_suspended or _benched), _benched, rating, goals, assists, saves, absence_reason=_absence_reason)
 
     # 커리어/은퇴창 "🌍 국제전"과 같은 톤으로 개인 PO 경기 기록을 영구 보존
     # (po_matches/po_tournaments는 매년 새로 생기고 지워질 수 있는 대회

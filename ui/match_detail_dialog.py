@@ -106,6 +106,169 @@ def _row(label, value, vcolor="#ffffff"):
 
 
 # ─────────────────────────────────────────
+# [2026-12 신설, 신민용 요청] 타임라인 — 양 팀 골·도움·카드 전부 + 다득점 배너 줄 정리
+#   · 예전엔 내 개인 사건(내 골/도움/실점…)만 떠서, 벤치에 앉은 경기는 "특별한 장면 없음"뿐이었다.
+#     엔진 포제션 로그(possession_log)의 골·카드 기록(득점자/도움/선수 id)과 player_ratings·교체
+#     명단(id→이름)으로 양 팀 장면을 전부 그린다 — 저장 데이터만 읽는다(난수·경기 결과 무관).
+#   · "45' 골 / 45' 해트트릭 완성!!"처럼 다득점 배너가 같은 분에 줄을 하나 더 차지하던 것은 없애고,
+#     해당 골 줄 끝에 "· 🎩 해트트릭"처럼 붙인다.
+#   · 엔진 골 기록이 스코어와 안 맞거나(예전 저장분·폴백 경로) 내 선수 id(-1)가 없는 예전 엔진
+#     기록이면 예전처럼 개인 사건만 보여준다(배너 정리만 적용).
+# ─────────────────────────────────────────
+_MY_SIM_ID = -1   # tactical_engine.MY_SIM_PLAYER_ID / game_engine._SIA_MY_PLAYER_ID와 같은 값
+_BANNER_KEYS = ("멀티골 달성", "해트트릭 완성", "골 하울", "더블 해트트릭", "멀티 어시스트")
+
+
+def _is_banner(text):
+    return any(k in (text or "") for k in _BANNER_KEYS)
+
+
+def _goal_count_tag(n):
+    """같은 경기 n번째 골(득점자 기준)에 붙일 꼬리표 — 1골은 없음."""
+    if n == 2:
+        return " · 🔥 멀티골"
+    if n == 3:
+        return " · 🎩 해트트릭"
+    if n >= 4:
+        return f" · 🎩 {n}골째"
+    return ""
+
+
+def _fold_banners(events):
+    """개인 사건 목록에서 다득점·멀티 도움 배너 줄을 빼고, 같은 분(없으면 가장 가까운) 내 골/도움 줄 끝에
+    짧은 꼬리표로 붙인다. 예전 저장분에도 그대로 적용된다."""
+    evs = [list(e) if isinstance(e, (list, tuple)) and len(e) >= 2 else e for e in (events or [])]
+    banners = [e for e in evs if isinstance(e, list) and _is_banner(str(e[1]))]
+    if not banners:
+        return evs
+    rest = [e for e in evs if not (isinstance(e, list) and _is_banner(str(e[1])))]
+    for b in banners:
+        bt = str(b[1])
+        if "어시스트" in bt:
+            tag, keys = " · 🅰 멀티 도움", ("🅰",)
+        else:
+            if "더블 해트트릭" in bt:
+                tag = " · 👑 더블 해트트릭"
+            elif "해트트릭" in bt:
+                tag = " · 🎩 해트트릭"
+            elif "골 하울" in bt:
+                import re as _re
+                _m = _re.search(r"(\d+)골", bt)
+                tag = f" · 🎩 {_m.group(1)}골" if _m else " · 🎩 다득점"
+            else:
+                tag = " · 🔥 멀티골"
+            keys = ("⚽", "페널티킥 골", "프리킥 골", "세트피스")
+        cands = [e for e in rest if isinstance(e, list) and any(k in str(e[1]) for k in keys)
+                 and "🥅" not in str(e[1])]
+        if not cands:
+            continue          # 붙일 줄이 없으면 배너만 사라진다(정보는 로그 하이라이트에 남음)
+        try:
+            bm = _min_sortkey(b[0])
+            tgt = min(cands, key=lambda e: (abs(_min_sortkey(e[0]) - bm), -_min_sortkey(e[0])))
+        except Exception:
+            tgt = cands[-1]
+        tgt[1] = f"{tgt[1]}{tag}"
+    return rest
+
+
+def _unified_timeline_events(data, payload, events):
+    """엔진 골·카드 기록으로 양 팀 장면을 만든다. 쓸 수 없으면 None(호출부가 예전 방식으로).
+    반환: [(분 코드, 문구, 색)] — 내 개인 사건 중 골·도움·실점·배너 줄을 뺀 나머지도 함께."""
+    try:
+        plog = payload.get("possession_log") or []
+        pr = payload.get("player_ratings") or {}
+        goals = [r for r in plog if isinstance(r, dict) and r.get("outcome") == "goal"]
+        hs, as_ = int(data.get("home_score") or 0), int(data.get("away_score") or 0)
+        if sum(1 for r in goals if r.get("team") == "home") != hs or \
+                sum(1 for r in goals if r.get("team") == "away") != as_:
+            return None
+        if goals and any(r.get("scorer_id") is None for r in goals):
+            return None
+        names = {}
+        for side in ("home", "away"):
+            for e in (pr.get(side) or []):
+                if e and e.get("id") is not None and e.get("name"):
+                    names[e["id"]] = e["name"]
+        for sd in ((payload.get("subs") or {}).values()):
+            for s_ in (sd or []):
+                for k in ("out", "in"):
+                    if s_.get(f"{k}_id") is not None and s_.get(f"{k}_name"):
+                        names.setdefault(s_[f"{k}_id"], s_[f"{k}_name"])
+        played = payload.get("played", True)
+        if played and _MY_SIM_ID not in names:
+            return None       # 예전 전술 엔진 기록 — 내 골이 내 슬롯 AI 이름으로 찍혀 있어 개인 사건으로
+        if _MY_SIM_ID not in names:
+            try:
+                from game_engine import get_player
+                names[_MY_SIM_ID] = (get_player() or {}).get("name") or "나"
+            except Exception:
+                names[_MY_SIM_ID] = "나"
+        from match_sim.tactical_engine import timeline_minute
+        my_side = "home" if data.get("is_home") else "away"
+        tname = {"home": _plain_team_name(data.get("home_name", "")),
+                 "away": _plain_team_name(data.get("away_name", ""))}
+
+        def _nm(pid):
+            return names.get(pid) or "?"
+
+        out = []
+        sc = {"home": 0, "away": 0}
+        per_scorer = {}
+        for r in sorted(goals, key=lambda r: float(r.get("min") or 0)):
+            side = r.get("team")
+            sc[side] += 1
+            sid = r.get("scorer_id")
+            per_scorer[sid] = per_scorer.get(sid, 0) + 1
+            kind, ctx = r.get("kind"), r.get("ctx")
+            head = ("🎯 페널티킥 골" if kind == "pk" else "🎯 프리킥 골" if kind == "fk"
+                    else "⚽ 헤더 골" if ctx in ("header", "corner_header") else "⚽ 골")
+            ast = r.get("assist_id")
+            ast_txt = f" (도움: {_nm(ast)})" if ast is not None else ""
+            txt = (f"{head} — {_nm(sid)}{ast_txt}{_goal_count_tag(per_scorer[sid])}"
+                   f"  · {tname[side]} [{sc['home']}-{sc['away']}]")
+            col = "#ffcc00" if side == my_side else "#ff6666"
+            out.append((timeline_minute(int(float(r.get("min") or 0))), txt, col, float(r.get("min") or 0)))
+        # 카드 — 내 카드는 개인 사건 줄(누적·정지 안내 포함)에 이미 있으니 엔진 기록에서는 뺀다.
+        ycount = {}
+        reds = {(r.get("team"), r.get("player_id")) for r in plog
+                if isinstance(r, dict) and r.get("outcome") == "red" and r.get("reason") == "second_yellow"}
+        for r in sorted((r for r in plog if isinstance(r, dict) and r.get("outcome") in ("yellow", "red")),
+                        key=lambda r: float(r.get("min") or 0)):
+            pid = r.get("player_id")
+            if pid is None or pid == _MY_SIM_ID:
+                continue
+            side = r.get("team")
+            if side not in tname:
+                continue
+            if r.get("outcome") == "yellow":
+                ycount[(side, pid)] = ycount.get((side, pid), 0) + 1
+                if ycount[(side, pid)] >= 2 and (side, pid) in reds:
+                    continue      # 두 번째 경고는 바로 뒤 퇴장 줄이 대신 보여준다
+                txt, col = f"🟨 경고 — {_nm(pid)}  · {tname[side]}", "#d8c860"
+            else:
+                why = " (경고 2회)" if r.get("reason") == "second_yellow" else ""
+                txt, col = f"🟥 퇴장{why} — {_nm(pid)}  · {tname[side]}", "#ff6666"
+            out.append((timeline_minute(int(float(r.get("min") or 0))), txt, col, float(r.get("min") or 0)))
+        # 내 개인 사건 — 골·도움·실점·다득점 배너·팀 득점 문구는 위 줄과 겹치므로 뺀다.
+        from match_sim.match_flow import _classify_personal
+        for ev in (events or []):
+            if not (isinstance(ev, (list, tuple)) and len(ev) >= 2):
+                continue
+            t = str(ev[1])
+            if _is_banner(t) or "🅰" in t or _classify_personal(t) in ("goal_for", "goal_against"):
+                continue
+            try:
+                mk = float(_min_sortkey(ev[0]))
+            except Exception:
+                mk = 0.0
+            out.append((ev[0], t, None, mk))
+        return out
+    except Exception as _e:
+        print(f"[MATCH-DETAIL] 양 팀 타임라인 생성 실패(개인 사건만 표시): {_e}")
+        return None
+
+
+# ─────────────────────────────────────────
 # 경기 통계 패널 (점유율/슈팅/코너/파울/패스성공률)
 # game_engine._derive_match_stats()가 만든 payload["team_stats"]를 그린다.
 # 그 값들은 랜덤이 아니라 최종 스코어 + 내 세부지표를 기준으로 역산된
@@ -1242,6 +1405,17 @@ class MatchDetailDialog(QDialog):
             summary.setStyleSheet("color:#ffcc00;font-size:14px;font-weight:bold;")
             summary.setAlignment(Qt.AlignmentFlag.AlignCenter)
             root.addWidget(summary)
+            # [2026-12 신민용 요청] 경기 중 부상은 타임라인에 따로 줄을 만들지 않고 내 기록 요약 아래에 표시
+            _inj = payload.get("my_injury")
+            if isinstance(_inj, dict) and _inj.get("name"):
+                _it = f"🚑 경기 중 부상 — {_inj.get('name')}"
+                _sub = ", ".join(x for x in (str(_inj.get("tier") or ""),
+                                             f"{_inj.get('days')}일 휴식" if _inj.get("days") else "") if x)
+                inj_lbl = QLabel(_it + (f" ({_sub})" if _sub else ""))
+                inj_lbl.setStyleSheet("color:#ff6666;font-size:12px;font-weight:bold;")
+                inj_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                inj_lbl.setWordWrap(True)
+                root.addWidget(inj_lbl)
 
         # ── 타임라인 (스크롤) ─────────────────────────────────
         scroll = QScrollArea(); scroll.setWidgetResizable(True)
@@ -1255,9 +1429,19 @@ class MatchDetailDialog(QDialog):
         # 구간별로 나눠 각각 시간순 정렬 — 전반 / 후반 / 연장 전반 / 연장 후반.
         # (연장 판정은 _event_phase 주석 참고. 연장이 없는 경기는 ET 목록이
         #  비므로 아래에서 그 구간 자체를 안 그린다 → 예전 화면과 동일.)
+        # [2026-12] 양 팀 골·도움·카드 전부(엔진 기록) + 다득점 배너 줄 정리 — _unified_timeline_events 주석.
+        # 항목 모양: (분 코드, 문구, 색 또는 None, 같은 분 안 정렬 키)
+        _tl = _unified_timeline_events(data, payload, events)
+        if _tl is None:
+            _tl = []
+            for _ev in _fold_banners(events):
+                if isinstance(_ev, (list, tuple)) and len(_ev) >= 2:
+                    _tl.append((_ev[0], str(_ev[1]), None, float(_min_sortkey(_ev[0]))))
+
         def _phase_items(phase):
-            return sorted([(m, t) for m, t in events if _event_phase(m) == phase],
-                          key=lambda x: _min_sortkey(x[0]))
+            _its = sorted([(m, t, c, _k) for m, t, c, _k in _tl if _event_phase(m) == phase],
+                          key=lambda x: (_min_sortkey(x[0]), x[3]))
+            return [(m, t, c) for m, t, c, _k in _its]
 
         fh = _phase_items(PHASE_FIRST)
         sh = _phase_items(PHASE_SECOND)
@@ -1277,8 +1461,10 @@ class MatchDetailDialog(QDialog):
                 e = QLabel("   특별한 장면 없음")
                 e.setStyleSheet("color:#555;font-size:11px;")
                 iv.addWidget(e)
-            for m, t in items:
-                if any(x in t for x in ("⚽","🅰","🎩","🔥","🧤","🧱","🏆","🎯")):
+            for m, t, _c in items:
+                if _c:
+                    color = _c
+                elif any(x in t for x in ("⚽","🅰","🎩","🔥","🧤","🧱","🏆","🎯")):
                     color = "#ffcc00"
                 elif any(x in t for x in ("🛡","🔑","🌪","↗","💪")):
                     color = "#44ccff"   # 수비/창조 활약 — 하늘색
@@ -1302,7 +1488,9 @@ class MatchDetailDialog(QDialog):
         # "번호  이름 (팀)  O 성공 / X 실축(선방)  [홈-원정 누적]". 킥 기록은 shootout.detail(payload["pso"]["kicks"]).
         _pso_tl = payload.get("pso") if isinstance(payload.get("pso"), dict) else None
         if _pso_tl and _pso_tl.get("kicks"):
-            _hn, _an = data.get("home_name", ""), data.get("away_name", "")
+            # [2026-12 신민용 요청] "이름 (🇰🇷대전 하나 시티즌(대한민국))" → "이름 (대전 하나 시티즌)" — 국기·국가 괄호 제거
+            _hn = _plain_team_name(data.get("home_name", ""))
+            _an = _plain_team_name(data.get("away_name", ""))
             hdr = QLabel(f"⏱ 승부차기  ({_hn} {_pso_tl.get('home_goals', 0)} - {_pso_tl.get('away_goals', 0)} {_an})")
             hdr.setStyleSheet("color:#66aaff;font-size:11px;font-weight:bold;padding-top:4px;")
             hdr.setWordWrap(True)

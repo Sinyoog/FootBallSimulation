@@ -475,6 +475,7 @@ class ScheduleWindow(QDialog):
             ("🎗️ 3부·4부컵", [
                 ("내 경기", lambda: self._make_lower_cup_tab(my_view=True), False),
                 ("전체 일정", lambda: self._make_lower_cup_tab(my_view=False), True),
+                ("본선", lambda: self._make_lower_cup_bracket_tab(), False),   # [2026-12] 컵대회와 같은 본선 대진표
             ]),
             ("⚖ 승강 플레이오프", [
                 ("대진표", lambda: self._make_po_tab(), False),
@@ -2581,7 +2582,26 @@ class ScheduleWindow(QDialog):
         t = cup_engine._my_cup_tournament(p, st["current_year"])
         if not t:
             return None
+        return self._cup_bracket_widget(t, p, "cup_matches", "cup_entries", "🎖️", "#c48aff")
 
+    def _make_lower_cup_bracket_tab(self):
+        """[2026-12 신설, 신민용 리포트: "컵 대회는 본선 토너먼트가 뜨는데 3부/4부컵은 안 뜬다"] 3·4부컵도 국내
+        컵대회와 같은 본선 대진표 — 3·4부컵은 국내컵과 같은 라운드 이름 규칙(cup_engine._round_name)을 쓰므로
+        같은 그리기(_cup_bracket_widget)에 표 이름·색만 바꿔 넘긴다. 내 팀이 참가하지 않은 3·4부컵이면 탭 없음."""
+        from competition import lower_cup_engine
+        from game_engine import get_state, get_player
+
+        st = get_state()
+        p = get_player()
+        if not st or not p or not p.get("current_team_id"):
+            return None
+        t = lower_cup_engine._my_lower_cup_tournament(p, st["current_year"])
+        if not t or not self._my_team_in_lower_cup(t["id"], p["current_team_id"]):
+            return None
+        return self._cup_bracket_widget(t, p, "lower_cup_matches", "lower_cup_entries", "🎗️", "#00A6A6")
+
+    def _cup_bracket_widget(self, t, p, match_tbl, entry_tbl, icon, color):
+        """국내컵·3·4부컵 공용 본선 대진표(예전 _make_cup_bracket_tab 본문 — 표 이름·아이콘·색만 인자로)."""
         # cup_engine._round_name의 표준 강수 명칭 전체(챔스처럼 64강까지
         # 갈 수 있는 대형 컵대회도 커버) — is_pure_ko=True일 때만 붙는
         # 이름들이라, 이 이름이 붙어있다는 것 자체가 "이미 본선"이라는 뜻.
@@ -2590,7 +2610,7 @@ class ScheduleWindow(QDialog):
         my_tid = p["current_team_id"]
         conn = get_conn()
         rows = [dict(r) for r in conn.execute(
-            """SELECT * FROM cup_matches WHERE tournament_id=?
+            f"""SELECT * FROM {match_tbl} WHERE tournament_id=?
                AND round_name IN (?,?,?,?,?,?,'3·4위전')
                ORDER BY round_idx ASC, id ASC""",
             (t["id"], *_STANDARD_STAGES)).fetchall()]
@@ -2599,7 +2619,7 @@ class ScheduleWindow(QDialog):
             return None
 
         entries = {r["team_id"]: dict(r) for r in conn.execute(
-            "SELECT * FROM cup_entries WHERE tournament_id=?", (t["id"],)).fetchall()}
+            f"SELECT * FROM {entry_tbl} WHERE tournament_id=?", (t["id"],)).fetchall()}
         conn.close()
 
         def _nm(team_id):
@@ -2655,9 +2675,9 @@ class ScheduleWindow(QDialog):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(10)
 
-        hdr = QLabel(f"🎖️ {t['year']}년 {t['name']}  (본선: {_start_stage}~)" +
+        hdr = QLabel(f"{icon} {t['year']}년 {t['name']}  (본선: {_start_stage}~)" +
                      (f"  —  현재 성적: {t['my_result']}" if t.get("my_result") else ""))
-        hdr.setStyleSheet("color:#c48aff;font-size:14px;font-weight:bold;")
+        hdr.setStyleSheet(f"color:{color};font-size:14px;font-weight:bold;")
         lay.addWidget(hdr)
 
         lbl_t = QLabel("◼ 토너먼트")

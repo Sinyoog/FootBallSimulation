@@ -1128,10 +1128,10 @@ def decline_national_team(tournament_id):
                     if n not in cand_all:
                         cand_all.append(n)
             else:
-                # 올림픽 미선발은 choose 경로처럼 결과 줄을 남기지 않는다(None)
+                # [2026-12] 올림픽 미선발도 choose 경로처럼 결과 줄을 남긴다(예전엔 둘 다 안 남김)
                 _all_cut = all(_outs[n] == "cut" for n in _cands)
                 _res = ("예선 진출 실패" if _all_cut else
-                        (None if r["kind"] in ("oly_qual", "olympic") else "국가대표 미선발"))
+                        ("U-23 올림픽 대표팀 미선발" if r["kind"] in ("oly_qual", "olympic") else "국가대표 미선발"))
                 missed.append((r["id"], r["name"] or "대표팀", _cands, _res))
         conn = get_conn()
         _miss_ids = [m[0] for m in missed]
@@ -1220,9 +1220,11 @@ def decline_national_team_option(tournament_id, nat):
     if year is not None:
         if _out == "yes":
             _save_decline(year, nat, row["name"] or "대표팀")
-        elif not cand and (_out == "cut" or row["kind"] not in ("oly_qual", "olympic")):
+        elif not cand:
+            # [2026-12] 올림픽 미선발도 남긴다(choose 경로와 같게 — 예전엔 올림픽은 컷오프만 남겼다)
             _save_trophy(year, nat, row["name"] or "대표팀",
-                         "예선 진출 실패" if _out == "cut" else "국가대표 미선발")
+                         "예선 진출 실패" if _out == "cut" else
+                         ("U-23 올림픽 대표팀 미선발" if row["kind"] in ("oly_qual", "olympic") else "국가대표 미선발"))
     return True
 
 
@@ -7850,10 +7852,9 @@ def simulate_my_match(week, p, day=None):
         when_txt = f"{week}주차"
     add_log(f"{_comp_icon(t)} {comp_name}  {when_txt}{marker}", "match")
     add_log(f"   {home_disp} {hs}-{as_} {away_disp}  {pso_txt or f'({rs})'}", "match")
-    if p.get("position") == "GK":
-        add_log(f"   평점 {rating:.1f}  선방 {saves}", "match")
-    else:
-        add_log(f"   평점 {rating:.1f}  골 {goals}  어시 {assists}", "match")
+    # [2026-12] 결장(벤치·정지·부상)이면 리그처럼 사유 한 줄 — 예전엔 '평점 0.0 골 0 어시 0'이 찍혔다.
+    from game_engine import log_my_match_stat_line as _lmsl
+    _lmsl(p, _played, _benched, rating, goals, assists, saves, absence_reason=None)
     from game_engine import _log_highlight, _min_sortkey
     _timed = sorted([(int(e[0]), e[1]) if isinstance(e, tuple) else
                      (random.randint(1, 90), str(e)) for e in events],

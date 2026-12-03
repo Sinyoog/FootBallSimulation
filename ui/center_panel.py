@@ -667,7 +667,10 @@ class CenterPanel(QWidget):
         self.btn_transfer_req = QPushButton("📣 이적 요청"); self.btn_transfer_req.setObjectName("actBtn")
         self.btn_standing = QPushButton("📊 순위표");       self.btn_standing.setObjectName("actBtn")
         self.btn_schedule = QPushButton("📅 경기일정");     self.btn_schedule.setObjectName("actBtn")
-        for b in [self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_standing, self.btn_schedule]:
+        # [2026-12 신설, 신민용 요청] 우리팀 — 선수단 이번 시즌 리그 기록(출전·골·어시·선방률)
+        self.btn_my_team = QPushButton("👥 우리팀");        self.btn_my_team.setObjectName("actBtn")
+        for b in [self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_standing, self.btn_schedule,
+                  self.btn_my_team]:
             row1.addWidget(b)
         self.lay.addLayout(row1)
 
@@ -727,6 +730,7 @@ class CenterPanel(QWidget):
         self.btn_transfer_req.clicked.connect(self._do_transfer_request)
         self.btn_standing.clicked.connect(self._do_standings)
         self.btn_schedule.clicked.connect(self._do_schedule)
+        self.btn_my_team.clicked.connect(self._do_my_team)
         self.btn_agent.clicked.connect(self._do_agent)
         self.btn_offer_toggle.clicked.connect(self._do_toggle_offers)
         self.btn_sale_push_toggle.clicked.connect(self._do_toggle_sale_push)
@@ -1432,6 +1436,7 @@ class CenterPanel(QWidget):
         has_team = bool(p.get("current_team_id"))
         self.btn_standing.setEnabled(has_team)
         self.btn_schedule.setEnabled(has_team)
+        self.btn_my_team.setEnabled(has_team)
         # [2026-10 신설] 임대 버튼 — 활성 조건·문구는 엔진 상태(my_loan) 그대로.
         try:
             from ui.loan_window import loan_button_state, loan_button_label
@@ -4619,6 +4624,23 @@ class CenterPanel(QWidget):
             self._world_win = None
         self._world_win.finished.connect(_clear_world)
         self._world_win.show()
+
+    def _do_my_team(self):
+        """[2026-12 신설, 신민용 요청] 우리팀 창 — 같은 종류 창은 하나만(순위표와 같은 방식)."""
+        if getattr(self, "_myteam_win", None) is not None:
+            self._myteam_win.refresh()
+            self._myteam_win.raise_(); self._myteam_win.activateWindow()
+            return
+        p = get_player()
+        if not p or not p.get("current_team_id"):
+            show_toast(self, "⚠  소속 팀이 없습니다"); return
+        from ui.my_team_window import MyTeamWindow
+        self._myteam_win = MyTeamWindow(self)
+
+        def _clear_my_team(*_a):
+            self._myteam_win = None
+        self._myteam_win.finished.connect(_clear_my_team)
+        self._myteam_win.show()
 
     def _do_standings(self):
         # [2026-08 신설, 신민용 요청: "같은 종류의 창은 하나만"] 이미 열려

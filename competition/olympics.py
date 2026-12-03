@@ -1169,6 +1169,11 @@ def choose_national_team(tournament_id, nat):
             store_squad(tournament_id, nat, plan)
             _save_trophy(year, nat, name, "U-23 올림픽 대표팀 후보 탈락")
             add_log(f"📋 {nat} U-23 올림픽 대표팀 후보 탈락", "event")
+        else:
+            # [2026-12 신민용 리포트: "국대 요청을 수락했는데 안 뽑히면 성적에 기록이 안 된다"] 예전엔 후보 탈락
+            # 4명 안에도 못 들면 아무 줄도 남기지 않았다 — A매치 미선발("국가대표 미선발")처럼 성적에 남긴다.
+            _save_trophy(year, nat, name, "U-23 올림픽 대표팀 미선발")
+            add_log(f"📋 {nat} U-23 올림픽 대표팀 미선발", "event")
         return {"nat": nat, "selected": False, "qualified": True, "result": "미선발", "kind": kind,
                 "reserve": bool(plan["me_reserve"])}
 

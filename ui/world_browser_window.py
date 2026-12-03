@@ -15092,7 +15092,9 @@ class WorldBrowserWindow(QDialog):
         self._install_years_wrap(tbl, _YEARS_COL)
         for i, r in enumerate(rows):
             years = ", ".join(str(y) for y in r["years"])
-            team = "은퇴" if r["retired"] else (r["team_name"] or "")
+            # [2026-12 신민용 요청] 은퇴 선수는 "1990~2000 (11년) 은퇴"처럼 뛴 기간까지(기간 기록이 없으면 "은퇴")
+            team = ((f"{r['career_span']} 은퇴" if r.get("career_span") else "은퇴") if r["retired"]
+                    else (r["team_name"] or ""))
             vals = [str(r["rank"]), r["name"], r["nationality"], r.get("position") or "-",
                     f"{r['wins']}회", years, team]
             for j, v in enumerate(vals):
@@ -15417,10 +15419,8 @@ class WorldBrowserWindow(QDialog):
                    (("season_goals", "단일 시즌 최다 득점", "득점",
                      {"all": "season_all_goals", "amatch": "season_amatch_goals", "club": "season_goals"}),
                     ("season_assists", "단일 시즌 최다 도움", "도움",
-                     {"all": "season_all_assists", "amatch": "season_amatch_assists", "club": "season_assists"})),
-                   # [2026-12-01 신설] 역대 승부차기 — 모든 대회(클럽·국가대표), 일반 골·선방과 별개
-                   (("pso_goals", "역대 승부차기 성공", "성공", None),
-                    ("pso_saves", "역대 승부차기 선방", "선방", None)))
+                     {"all": "season_all_assists", "amatch": "season_amatch_assists", "club": "season_assists"})))
+    # [2026-12 삭제, 신민용 요청] "역대 승부차기 성공·선방" 줄은 뺐다(world_browser.get_world_alltime_records도 안 만든다).
     _PSO_RECORD_KEYS = ("pso_goals", "pso_saves")
     _SEASON_RECORD_KEYS = ("season_goals", "season_assists")
 

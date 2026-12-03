@@ -5389,7 +5389,43 @@ def _multi_winner_rows(conn, years_by, min_wins, top_n):
                     "nationality": d.get("nationality") or "", "nat_flag": d.get("nat_flag") or "",
                     "position": d.get("position") or "",
                     "team_name": d.get("team_name") or "", "retired": retired})
+    _attach_retired_spans(conn, out)
     return out
+
+
+def _attach_retired_spans(conn, rows):
+    """[2026-12 신설, 신민용 요청: "은퇴한 선수는 현재 소속에 '은퇴'만 뜨는데 1990~2000 (11년) 은퇴처럼 얼마나 뛰었는지"]
+    은퇴 선수 행에 "career_span"("1990~2000 (11년)")을 단다 — 기간·연수는 _attach_career_periods와 같은 근거(AI는 OVR
+    이력의 첫·마지막 시즌과 시즌 수, 내 선수는 내 OVR 이력). 기록이 없으면 키를 달지 않는다(화면은 예전처럼 "은퇴")."""
+    ret = [r for r in rows if r.get("retired")]
+    if not ret:
+        return
+    spans = {}
+    ai = sorted({r["player_id"] for r in ret if r["player_id"] != MY_PLAYER_ID})
+    try:
+        _yc, _yp = _hist_year_clause(conn)
+        for k in range(0, len(ai), 400):
+            part = ai[k:k + 400]
+            ph = ",".join("?" * len(part))
+            for pid, lo, hi, n in conn.execute(
+                    f"SELECT player_id, MIN(year), MAX(year), COUNT(*) FROM hist.ai_player_ovr_history "
+                    f"WHERE {_yc} AND player_id IN ({ph}) GROUP BY player_id", (*_yp, *part)).fetchall():
+                spans[pid] = (lo, hi, n)
+    except Exception:
+        pass
+    if any(r["player_id"] == MY_PLAYER_ID for r in ret):
+        try:
+            r0 = conn.execute("SELECT MIN(year), MAX(year), COUNT(*) FROM my_player_ovr_history").fetchone()
+            if r0 and r0[0] is not None:
+                spans[MY_PLAYER_ID] = (r0[0], r0[1], r0[2])
+        except Exception:
+            pass
+    for r in ret:
+        sp = spans.get(r["player_id"])
+        if not sp:
+            continue
+        lo, hi, n = sp
+        r["career_span"] = f"{lo}~{hi} ({n}년)" if lo != hi else f"{lo} ({n}년)"
 
 
 def _award_year_list_sql(conn):
@@ -6203,17 +6239,10 @@ def get_world_alltime_records(top_n=RECORD_TOP_N):
                     for k, t in {"caps": caps, "goals": goals, "assists": assists, "all_goals": tg,
                                  "all_assists": ta, "club_goals": cg, "club_assists": ca}.items()}
         out = _record_rows_from_picks(conn, _world_rec_cached(conn, "alltime", top_n, build))
-        # [2026-12-01 신설] 역대 승부차기 성공·선방(shootout_totals — 모든 대회, 일반 골·선방과 별개). 통산은 경기마다
-        # 바로 쌓이므로 시즌 캐시 밖에서 매번 읽는다(선수 한 줄씩이라 가볍다).
-        try:
-            import shootout as _so
-            _pt = _so.world_totals(conn)
-            out.update(_record_rank_lists(conn, {"pso_goals": _pt["goals"], "pso_saves": _pt["saves"]}, top_n))
-        except Exception:
-            out.setdefault("pso_goals", []); out.setdefault("pso_saves", [])
+        # [2026-12 삭제, 신민용 요청] 역대 승부차기 성공·선방 표는 기록실 "세계"에서 뺐다 — 승부차기 기록 자체
+        # (shootout_totals, 경기 상세 킥 기록)는 그대로 쌓인다.
         # [2026-11-27 신민용 요청] 전체·클럽 표도 선수 줄 아래 커리어 기간(첫 시즌~마지막 시즌, 현역은 "~현재") | 연수
-        _attach_career_periods(conn, {k: out[k] for k in ("all_goals", "all_assists", "club_goals", "club_assists",
-                                                          "pso_goals", "pso_saves")})
+        _attach_career_periods(conn, {k: out[k] for k in ("all_goals", "all_assists", "club_goals", "club_assists")})
         # [2026-11-23] A매치 세 표만 선수 줄 아래 국가대표 활동 기간(모든 나라 대표 소집 합산)
         _attach_intl_periods(conn, {k: out[k] for k in ("caps", "goals", "assists")}, None)
         return out

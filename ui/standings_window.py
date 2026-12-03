@@ -2,7 +2,7 @@
 ui/standings_window.py  ─  모달리스, 실시간 갱신
 """
 from PyQt6.QtWidgets import (
-    QDialog, QVBoxLayout, QLabel,
+    QDialog, QVBoxLayout, QHBoxLayout, QLabel, QWidget,
     QTableWidget, QTableWidgetItem, QHeaderView, QPushButton
 )
 from PyQt6.QtCore import Qt, QTimer
@@ -77,8 +77,49 @@ class StandingsWindow(QDialog):
         self._lbl.setStyleSheet("color:#00cc44;font-size:15px;font-weight:bold;")
         self._lay.addWidget(self._lbl)
 
+        # [2026-12-01 신설, 신민용 요청] 순위표 오른쪽에 이번 시즌 리그 득점·도움 순위(1~10위, 실시간 — league_live)
+        _hb = QHBoxLayout()
         self._tbl_holder = QVBoxLayout()
-        self._lay.addLayout(self._tbl_holder)
+        _hb.addLayout(self._tbl_holder, 1)
+        # [2026-12-01] 두 표 너비는 내용(선수 이름·팀 이름 길이)에 맞춰 _fit_rank_tables가 정한다 — 창도 그만큼 넓어진다.
+        self._rank_panel = QWidget()
+        _rp = QVBoxLayout(self._rank_panel)
+        _rp.setContentsMargins(6, 0, 0, 0)
+        _rp.setSpacing(4)
+        _rv = QHBoxLayout()
+        _rv.setContentsMargins(0, 0, 0, 0)
+        _rv.setSpacing(self._RANK_GAP)
+        _rp.addLayout(_rv, 1)
+
+        self._rank_tbls = {}
+
+        for key, title, unit in (("goals", "⚽ 득점 순위", "골"), ("assists", "🅰 도움 순위", "도움")):
+            panel = QWidget()
+            pv = QVBoxLayout(panel)
+            pv.setContentsMargins(0, 0, 0, 0)
+            pv.setSpacing(4)
+
+            lb = QLabel(title)
+            lb.setStyleSheet("color:#00cc44;font-size:12px;font-weight:bold;")
+            pv.addWidget(lb)
+
+            # [2026-12 신민용 요청] 순위 | 선수 | 국적 | 포지션 | 팀 | 골(도움)
+            t = QTableWidget(0, 6)
+            t.setHorizontalHeaderLabels(["순위", "선수", "국적", "포지션", "팀", unit])
+            t.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+            t.verticalHeader().setVisible(False)
+            t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+            t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+
+            pv.addWidget(t, 1)
+            _rv.addWidget(panel)
+            self._rank_tbls[key] = t
+        # 안내 문구는 두 표 아래 한 줄(예전엔 세 번째 칸으로 붙어 표 폭을 잡아먹었다)
+        _note = QLabel("이번 시즌 리그 경기 · 1~10위(같은 기록은 같은 순위 — 그 순위 동점자는 전부 표시)")
+        _note.setStyleSheet("color:#666;font-size:10px;")
+        _rp.addWidget(_note)
+        _hb.addWidget(self._rank_panel)
+        self._lay.addLayout(_hb, 1)
         self._tbl = None
         self._fill_table()
 
@@ -182,6 +223,64 @@ class StandingsWindow(QDialog):
             conn.close()
         self._fill_table()
         self._last_sig = self._compute_sig()
+
+    _RANK_GAP = 8          # 득점 표와 도움 표 사이
+    _RANK_EMPTY_W = 170    # 기록이 없을 때 표 하나 너비
+
+    def _fit_rank_tables(self):
+        """[2026-12-01] 두 순위 표를 내용 너비에 딱 맞추고(가로 스크롤·잘림 없음), 오른쪽 패널 전체 너비를 돌려준다.
+        높이는 행이 다 보이게(동률이 많아 행이 길면 세로 스크롤)."""
+        total = 0
+        for t in self._rank_tbls.values():
+            t.resizeColumnsToContents()
+            w = sum(t.columnWidth(j) for j in range(t.columnCount()))
+            w += t.verticalScrollBar().sizeHint().width() + 2 * t.frameWidth() + 4
+            if t.rowCount() == 1 and t.columnSpan(0, 0) > 1:   # "아직 기록이 없습니다"
+                w = max(w, self._RANK_EMPTY_W)
+            t.setFixedWidth(w)
+            rows = min(t.rowCount(), 15)
+            h = t.horizontalHeader().height() + sum(t.rowHeight(i) for i in range(rows)) + 2 * t.frameWidth() + 2
+            t.setMinimumHeight(h)
+            total += w
+        return total + self._RANK_GAP * (len(self._rank_tbls) - 1) + 6 + 4   # 표 사이 + 패널 왼쪽 여백 + 여유
+
+    def _fill_player_ranks(self):
+        """[2026-12-01 신설] 오른쪽 득점·도움 순위 — league_live.ranking(내 리그 이번 시즌, 1~10위)."""
+        if not getattr(self, "_rank_tbls", None):
+            return
+        try:
+            import league_live as _ll
+            st = get_state() or {}
+            conn = get_conn()
+            try:
+                data = _ll.ranking(conn, self.league_id, st.get("current_year"))
+            finally:
+                conn.close()
+        except Exception as e:
+            print("[STANDINGS] 득점·도움 순위 조회 실패:", e)
+            data = {}
+        for key, t in self._rank_tbls.items():
+            rows = data.get(key) or []
+            t.setRowCount(max(1, len(rows)))
+            if not rows:
+                t.setSpan(0, 0, 1, t.columnCount())
+                it = QTableWidgetItem("아직 기록이 없습니다")
+                it.setForeground(QColor("#666"))
+                t.setItem(0, 0, it)
+                continue
+            t.clearSpans()
+            for i, r in enumerate(rows):
+                _nat = r.get("nationality") or ""   # 국기 이모지는 윈도에서 "KR"처럼 글자로 보여 나라 이름만
+                vals = (str(r["rank"]), r["name"], _nat, r.get("position") or "", r["team_name"], str(r["value"]))
+                for j, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    if j in (0, 3, 5):
+                        it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                    if r.get("is_me"):
+                        it.setBackground(QColor("#1a3a1a"))
+                        it.setForeground(QColor("#00ff66"))
+                    t.setItem(i, j, it)
+        self._rank_w = self._fit_rank_tables()
 
     _CONT_TABLES = (("champions", "cl_tournaments", "cl_entries"),
                     ("europa", "el_tournaments", "el_entries"),
@@ -458,6 +557,9 @@ class StandingsWindow(QDialog):
         tbl.resizeColumnsToContents()
         total_w = sum(tbl.columnWidth(i) for i in range(tbl.columnCount()))
         total_w += tbl.verticalHeader().width() + 40  # 여백
+        # [2026-12-01] 오른쪽 득점·도움 순위 — 내용에 맞춘 실제 너비만큼 창을 넓힌다(표가 잘리지 않게)
+        self._fill_player_ranks()
+        total_w += getattr(self, "_rank_w", 0)
         self.setMinimumWidth(max(620, total_w))
         self.resize(max(self.width(), total_w), self.height())
         _st_t2 = _time_st.perf_counter()

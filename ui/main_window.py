@@ -352,6 +352,7 @@ class MainWindow(QMainWindow):
         # 닫혀있으면 알아서 스킵하므로(비용 0), 열려있을 때만 실제로
         # get_league_standings()가 매일 다시 도는 구조다(1.5~4.5ms 수준).
         self._refresh_aux_window("_standings_win")
+        self._refresh_aux_window("_myteam_win")      # [2026-12] 우리팀 창도 매일(열려 있을 때만)
         # [2026-10 버그수정, 신민용 리포트: "1일 진행으로 했을 때 16강 진행하고 8강이 일정에
         # 뜨는데, 경기 일정에 16강 결과가 안 보이고 나중에 다 끝나야 적용돼 — 승강 플레이오프 등
         # 다른 토너먼트도 그렇고, 나갔다 들어오면 적용된다"] 원인: 하루씩 모드에선 일정 창을

@@ -14018,12 +14018,21 @@ def _blend_real_rows(c, rows_list, comp, year, team_col, team_totals, by_team=Fa
     real = _rs.load(c, comp, year) if not by_team else None
     real_bt = _rs.load_by_team(c, comp, year) if by_team else None
     tcnt = _rs.team_counts(c, comp, year)
-    if not (real or real_bt) and not tcnt:
+    # [2026-12-01 신설] 내 리그 실시간 득점·도움(league_live) — AI끼리 경기에서 경기마다 쌓은 골·도움. 리그 기록의
+    # 골·도움만 "내 경기 실측 + 이 표 + (기록 안 된 경기 몫만) 추정"으로 바꾼다(출전·평점·무실점 등은 예전 그대로).
+    live_bt, lcnt = {}, {}
+    if comp == "league" and by_team:
+        try:
+            import league_live as _ll
+            live_bt, lcnt = _ll.load_by_team(c, year), _ll.team_counts(c, year)
+        except Exception:
+            live_bt, lcnt = {}, {}
+    if not (real or real_bt) and not tcnt and not lcnt:
         return
     _teams_of = {}
     if by_team:
         for i, row in enumerate(rows_list):
-            if row[0] in real_bt:
+            if row[0] in real_bt or row[0] in live_bt:
                 _teams_of.setdefault(row[0], set()).add(str(row[team_col]))
         _is_piece = set(split_of or ())
     for i, row in enumerate(rows_list):
@@ -14040,11 +14049,27 @@ def _blend_real_rows(c, rows_list, comp, year, team_col, team_totals, by_team=Fa
                 rr = None
         else:
             rr = real.get(row[0])
-        if not tr and not rr:
+        lt = lcnt.get(str(row[team_col]), 0) if lcnt else 0
+        if not tr and not rr and not lt:
             continue
-        frac = _rs.rest_fraction(tr, team_totals[i] if i < len(team_totals) else 0)
+        _tt = team_totals[i] if i < len(team_totals) else 0
+        _g_est, _a_est = row[4], row[5]
+        frac = _rs.rest_fraction(tr, _tt)
         row[3], row[4], row[5], row[6], row[7], row[8], row[9] = _rs.blend(
             row[3], row[4], row[5], row[6], row[7], row[8], row[9], rr, frac)
+        if lt:
+            # 골·도움 = 실측 + 실시간 기록 + 추정 × (내 경기도 실시간 기록도 아닌 경기 비율)
+            _lb = live_bt.get(row[0]) or {}
+            _mine = str(row[team_col])
+            _lparts = [_lb.get(_mine)]
+            if i not in _is_piece:
+                _lparts += [v for k, v in _lb.items() if k != _mine and k not in _teams_of.get(row[0], ())]
+            _lv = _rs.merge(*_lparts) or {}
+            _f2 = _rs.rest_fraction(tr + lt, _tt)
+            row[4] = int(round((rr or {}).get("goals", 0) + _lv.get("goals", 0) + _g_est * _f2))
+            row[5] = int(round((rr or {}).get("assists", 0) + _lv.get("assists", 0) + _a_est * _f2))
+            if (row[4] or row[5]) and not row[3]:
+                row[3] = 1   # 골·도움이 있으면 출전 0경기일 수 없다(교체 출전 득점 등)
 
 
 # [2026-11-26 신설] 국가대표 골·도움 출전 보정 지수 = 1 − 0.35(_estimate_ai_season의 (경기 수/38)^0.35) —

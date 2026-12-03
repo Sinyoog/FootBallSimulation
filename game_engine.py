@@ -3543,6 +3543,7 @@ def _sim_all_ai_matches(week, my_league_id, season):
     import controlled_matches as _cm
     _g2_targets = _cm.target_team_ids()
     _g2_lg_names = {}
+    _ll_year = None   # [2026-12-01] 내 리그 실시간 득점·도움 — 처음 필요할 때 연도 조회
     for m in matches:
         is_my_match = (m["home_team_id"] == my_tid or m["away_team_id"] == my_tid)
         if is_my_match and not is_offseason:
@@ -3580,6 +3581,13 @@ def _sim_all_ai_matches(week, my_league_id, season):
             _goal_mult = _get_league_goal_mult(c, m["league_id"])
             hs, as_ = _gen_score(outcome, diff, goal_mult=_goal_mult, top=(ho, ao))
         _accum_team_rec(team_deltas, m["home_team_id"], m["away_team_id"], outcome, hs, as_)
+        if my_league_id and m["league_id"] == my_league_id:
+            # [2026-12-01] 내 리그 실시간 득점·도움(league_live) — 엔진 경기면 그 기록, 아니면 득점자 배분.
+            if _ll_year is None:
+                import league_live as _ll
+                _ll_year = (get_state() or {}).get("current_year")
+            _ll.record_ai_match(c, m["id"], _ll_year, week, m["league_id"], m["home_team_id"],
+                                m["away_team_id"], hs, as_, sim=(_g2 or {}).get("sim"))
         _pr.record_league_opp_strength(
             opp_acc, m["home_team_id"], m["away_team_id"],
             _ps_cache.get(m["home_team_id"], 0.0), _ps_cache.get(m["away_team_id"], 0.0), outcome)
@@ -3589,6 +3597,13 @@ def _sim_all_ai_matches(week, my_league_id, season):
     if batch_results:
         c.executemany("UPDATE match_results SET home_score=?,away_score=? WHERE id=?",
                       batch_results)
+    # [2026-12 신설] 이 주 AI 리그 일괄 처리가 끝났다 — 이 뒤에 생기는 능력치 변화는 다음 주 경기부터
+    # (league_live.stat_change_log의 batch_done). 메모리 표시만, 결과·난수와 무관.
+    try:
+        import league_live as _ll_bd
+        _ll_bd.AI_BATCH_DONE[0] = ((get_state() or {}).get("current_year"), week)
+    except Exception:
+        pass
     _sim_t3 = _time_sim.perf_counter()
     _flush_team_rec(c, team_deltas)
     _pr.flush_opp_strength(conn, season, opp_acc)   # [2026-08 v3.2 신설]
@@ -5168,7 +5183,12 @@ def _simulate_match(p, week, info: dict, day=None):
                      player_ratings=player_ratings, scorer_ratings=scorer_ratings,
                      live_record=live_record,
                      match_extra={"score_90": ([hs90, as90] if hs90 is not None else [hs, as_]),
-                                  "went_extra_time": went_et, "subs": _subs},
+                                  "went_extra_time": went_et, "subs": _subs,
+                                  # [2026-12] 이 경기에서 다친 경우 경기 상세 상단에 표시(타임라인 줄은 만들지 않음)
+                                  "my_injury": ({"name": _injury_extra_updates.get("injury_detail"),
+                                                 "tier": _injury_extra_updates.get("injury_type"),
+                                                 "days": _injury_extra_updates.get("injury_weeks")}
+                                                if _injury_extra_updates else None)},
                      absence_reason=_absence)
 
     _sm.append(("경기기록저장", _t_sm.perf_counter()))
@@ -8043,6 +8063,8 @@ def _save_match_detail(p, week, comp_name, is_home, home_name, away_name,
         # [2026-11 신설] 중립 경기(결승·국대 본선 등 홈 이점 0) — 경기 상세 머리글에 홈/원정 대신 "중립".
         # 예전 저장분은 키가 없어 예전처럼 홈/원정으로 보인다.
         "neutral": bool((match_extra or {}).get("neutral")),
+        # [2026-12 신설] 이 경기 중 부상(리그 경기만 발생) — {"name","tier","days"} 또는 None
+        "my_injury": (match_extra or {}).get("my_injury"),
     }
     # [2026-10 신설, 신민용 확정] 내 경기의 AI 선수 실측 기록 — 시즌·대회 기록과 개인상이 추정치 대신 쓴다
     # (real_stats 모듈 docstring 참고). 경기 상세에 저장되는 player_ratings와 같은 값이다.
@@ -8377,6 +8399,31 @@ def _write_match_log(p, week, league_name, is_home,
 
     rank_str = get_team_rank(p.get("current_team_id",0))
     add_log(f"   📊 리그 순위: {rank_str}", "match")
+
+
+def log_my_match_stat_line(p, played, benched, rating, goals, assists, saves, absence_reason=None):
+    """[2026-12 신설, 신민용 리포트: "리그는 내가 벤치면 결과만 뜨는데 클럽 대항전은 '평점 0.0 골 0 어시 0'이
+    뜬다"] 대회 엔진들(챔스·유로파·컨퍼런스·슈퍼컵·클럽월드컵·국내컵·3·4부컵·국내슈퍼컵·승강PO·국가대표)의
+    경기 로그 "내 기록" 줄을 리그(_write_match_log)와 같은 규칙으로 찍는다 — 출전했으면 평점 줄, 결장이면
+    결장 사유 한 줄(벤치 대기 / 부상 결장 / 출전정지 결장). 난수는 쓰지 않는다. 반환: 출전 여부."""
+    if not played:
+        _ar = absence_reason if absence_reason in ("bench", "injury", "suspension") else None
+        _ar = _ar or ("bench" if benched else ("injury" if (p or {}).get("injured") else "suspension"))
+        if _ar == "suspension":
+            _sc = _LAST_SUSP_CAUSE[0]
+            add_log("   🟨 출전정지 결장 (경고 누적)" if _sc == "yellow_accum" else
+                    "   🟥 출전정지 결장 (퇴장 징계)" if _sc in ("red_card", "second_yellow") else
+                    "   🟥 출전정지 결장", "match")
+        elif _ar == "injury":
+            add_log("   🚑 부상 결장", "match")
+        else:
+            add_log("   🪑 벤치 대기", "match")
+        return False
+    if (p or {}).get("position") == "GK":
+        add_log(f"   평점 {rating:.1f}  선방 {saves}", "match")
+    else:
+        add_log(f"   평점 {rating:.1f}  골 {goals}  어시 {assists}", "match")
+    return True
 
 
 def pso_result_text(pso_score, won):
@@ -10258,6 +10305,45 @@ def _my_joined(team_id):
     return bool(_p) and _p.get("current_team_id") == team_id
 
 
+def _drop_loan_return_stub(old_tid):
+    """[2026-12 신설, 신민용 리포트: "입단 → 임대 → 임대 복귀 전에 이적하면 그 사이가 생략돼야 하는데, 원 소속팀
+    줄이 하나 더 들어간다"(예: 충남 아산 → 강릉 임대 → 충남 아산 2000-12-24~12-30 0경기 "이적" → 대전)]
+    임대가 끝나는 바로 그 이동 시점(연도 전환·27주)에 예약 이적이 실행되면, 임대 복귀로 원 소속팀 줄이 잠깐
+    열렸다가(0경기) 곧바로 이적으로 닫힌다. 그 줄이 (1) 이 팀 가장 최근 줄이고 (2) 들어온 경로가 "임대 복귀"
+    (3) 출전 0경기 (4) 바로 앞 줄이 이 팀으로 돌아온 임대 줄(exit "임대 종료")이고 그 임대가 끝난 뒤 3주 안에
+    열린 줄이면 지운다 — 커리어는 임대 줄 → 새 팀 줄로 바로 이어진다. 경기·기록 데이터는 건드리지 않는다."""
+    if not old_tid:
+        return False
+    try:
+        conn = get_conn()
+        c = conn.cursor()
+        stub = c.execute(
+            "SELECT id, transfer_type, matches, start_year, start_week, end_year FROM career_entries "
+            "WHERE team_id=? ORDER BY id DESC LIMIT 1", (old_tid,)).fetchone()
+        if not stub or (stub["transfer_type"] or "") != "임대 복귀" or (stub["matches"] or 0) > 0 \
+                or not stub["end_year"]:
+            conn.close()
+            return False
+        prev = c.execute(
+            "SELECT id, team_id, exit_type, end_year, end_week FROM career_entries WHERE id<? "
+            "ORDER BY id DESC LIMIT 1", (stub["id"],)).fetchone()
+        if not prev or prev["team_id"] == old_tid or (prev["exit_type"] or "") != "임대 종료":
+            conn.close()
+            return False
+        _gap = ((stub["start_year"] or 0) * 52 + (stub["start_week"] or 0)) - \
+            ((prev["end_year"] or 0) * 52 + (prev["end_week"] or 0))
+        if _gap > 3:
+            conn.close()
+            return False
+        c.execute("DELETE FROM career_entries WHERE id=?", (stub["id"],))
+        conn.commit()
+        conn.close()
+        return True
+    except Exception as _e:
+        print("[CAREER] 임대 복귀 빈 줄 정리 건너뜀:", _e)
+        return False
+
+
 def _execute_pending_sale_transfer(p, year):
     """[2026-08 신설, 3단계] 비시즌 전환 시점(_end_of_season)에 호출 —
     판매 제안을 수락해 예약해둔 이적이 있으면 실제로 실행한다."""
@@ -10286,6 +10372,7 @@ def _execute_pending_sale_transfer(p, year):
         add_log(f"↩ 예약 이적 무산 — {proposal.get('team_name', '')} 이적이 성사되지 않았습니다. 현 소속팀에 남습니다.",
                 "news", year, 52)
         return
+    _drop_loan_return_stub(_old_tid)   # [2026-12] 임대 복귀 직후 이적이면 원 소속팀 0경기 줄 생략
     _top_up_left_team(_old_tid, year)
     add_log(f"💼 예약 이적 실행 — {proposal['team_name']}로 이적했습니다  "
             f"(판매금액 {fmt_money(proposal.get('transfer_fee', 0))})", "news", year, 52)
@@ -10355,6 +10442,78 @@ def reserve_join_transfer(team_id, salary, team_name, transfer_type="오퍼", of
             "news", st.get("current_year"), st.get("current_week"))
 
 
+def _league_live_prepare_moves(year):
+    """[2026-12 신설, 신민용 승인 — 시즌 중 리그 이동 소급] 이동 시점(2·27주) 이동 처리 전에 부른다. 이번 이동으로 갈 수
+    있는 리그(예약 임대·예약 이적 팀, 27주 임대 복귀면 원 소속팀)마다 league_live.prepare_backfill로 득점자·도움자 배분을
+    메모리에만 만든다 — 지금(이동 처리·28주 겨울 이적시장 전) 선수단 기준. 반환: (지금 내 리그 id, {리그 id: 준비물}).
+    실패해도 진행을 막지 않는다(빈 준비물)."""
+    p = get_player() or {}
+    old_lid = p.get("current_league_id") or 0
+    preps = {}
+    try:
+        cand = set()
+        for _k in ("pending_loan_json", "pending_join_transfer_json"):
+            try:
+                _j = json.loads(p.get(_k) or "{}") or {}
+            except Exception:
+                _j = {}
+            if _j.get("team_id"):
+                cand.add(int(_j["team_id"]))
+        if p.get("loan_from_team_id") and p.get("loan_end_half") == 1 and (p.get("loan_end_year") or 0) <= year:
+            cand.add(int(p["loan_from_team_id"]))
+        if not cand:
+            return old_lid, preps
+        import league_live as _ll
+        import time as _t_ll
+        conn = get_conn()
+        try:
+            c = conn.cursor()
+            for tid in sorted(cand):
+                r = c.execute("SELECT league_id FROM teams WHERE id=?", (tid,)).fetchone()
+                lid = r[0] if r else None
+                if not lid or lid == old_lid or lid in preps:
+                    continue
+                _t0 = _t_ll.perf_counter()
+                preps[lid] = _ll.prepare_backfill(c, lid, year)
+                if preps[lid] is not None:
+                    preps[lid]["prep_sec"] = _t_ll.perf_counter() - _t0
+        finally:
+            conn.close()
+    except Exception as _e:
+        print("[LEAGUE-LIVE] 소급 준비 건너뜀:", _e)
+    return old_lid, preps
+
+
+def _league_live_apply_moves(year, old_lid, preps):
+    """이동 처리 뒤 — 내 리그가 실제로 바뀌었고 그 리그 준비물이 있으면 기록 표 두 개에 쓴다. 준비물이 없는 경로로
+    리그가 바뀌었으면(예외 경로) 그 자리에서 지금 선수단 기준으로 준비해 쓰고 그 사실을 남긴다."""
+    try:
+        p = get_player() or {}
+        new_lid = p.get("current_league_id") or 0
+        if not new_lid or new_lid == old_lid:
+            return
+        import league_live as _ll
+        import time as _t_ll
+        conn = get_conn()
+        try:
+            c = conn.cursor()
+            prep = (preps or {}).get(new_lid)
+            _note = ""
+            if prep is None and new_lid not in (preps or {}):
+                prep = _ll.prepare_backfill(c, new_lid, year)
+                _note = " (이동 뒤 선수단 기준 — 사전 준비 없는 이동 경로)"
+            _t0 = _t_ll.perf_counter()
+            n = _ll.apply_backfill(c, prep)
+            conn.commit()
+            if n:
+                print(f"[LEAGUE-LIVE] {year}년 리그 이동 소급 — 리그 {new_lid} {n}경기"
+                      f" (준비 {(prep or {}).get('prep_sec', 0):.2f}s · 쓰기 {_t_ll.perf_counter() - _t0:.2f}s){_note}")
+        finally:
+            conn.close()
+    except Exception as _e:
+        print("[LEAGUE-LIVE] 소급 기록 건너뜀:", _e)
+
+
 def _execute_pending_join_transfer(p, year, week):
     """[2026-08 신설] _advance_week가 상/하반기 시작 주차(FIRST_HALF_START/
     SECOND_HALF_START)에 진입할 때 호출 — reserve_join_transfer로 예약해둔
@@ -10387,6 +10546,7 @@ def _execute_pending_join_transfer(p, year, week):
         add_log(f"↩ 예약 이적 무산 — {proposal.get('team_name', '')} 이적이 성사되지 않았습니다. 현 소속팀에 남습니다.",
                 "news", year, week)
         return
+    _drop_loan_return_stub(_old_tid)   # [2026-12] 임대 복귀 직후 이적이면 원 소속팀 0경기 줄 생략
     # [2026-10] 연도 전환을 거친 프리시즌 실행: 고정 팀은 뒤이은 4주차 빈자리 마감 보충이 맡는다.
     # [2026-11-13] 이동 시점이 4·29주 → 2·27주(constants.MY_PRESEASON_MOVE_WEEK / MY_WINTER_MOVE_WEEK).
     from constants import MY_PRESEASON_MOVE_WEEK, MY_WINTER_MOVE_WEEK
@@ -10557,6 +10717,9 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
     # 시즌 시작 전에 미리 합류. 실행 순서(임대 → 예약 이적)·내용은 예전과 같다.
     from constants import MY_PRESEASON_MOVE_WEEK as _PMW2, MY_WINTER_MOVE_WEEK as _WMW2
     if new_week in (_PMW2, _WMW2):
+        # [2026-12 신설] 시즌 중 리그 이동 소급(league_live) — 이동 처리 전 선수단으로 갈 수 있는 리그의 배분을 미리
+        # 만들어 둔다(DB 쓰기 없음). 아래 이동이 끝난 뒤 실제로 리그가 바뀌었으면 그 리그 것만 쓴다.
+        _ll_old_lid, _ll_preps = _league_live_prepare_moves(new_year)
         # [2026-10 신설, my_loan] 내 선수 임대 — 기존 예약 이적보다 먼저: 29주 복귀(반기 1)
         # 임대 종료(완전 영입/복귀) → 새 임대 실행 → 수락 안 한 오퍼·제안 만료 정리.
         try:
@@ -10567,6 +10730,7 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
         _p_pending = get_player()
         if _p_pending:
             _execute_pending_join_transfer(_p_pending, new_year, new_week)
+        _league_live_apply_moves(new_year, _ll_old_lid, _ll_preps)
 
     # [2026-09 신설, 신민용+GPT 협업 확정: "강팀 오퍼가 너무 잦다"] 프리시즌
     # 오퍼 구간(1~3주차)에 열어뒀던 "강팀 오퍼 빈자리"의 마감 기한 — 4주차
@@ -12993,6 +13157,126 @@ def format_apps_with_starts(played, total, starts):
     starts가 None(선발 기록이 없는 예전 기간)이면 선발 표기 없이 예전 형식 그대로."""
     base = f"{played}/{total}" if total else str(played)
     return base if starts is None else f"{base}(선발 {starts})"
+
+
+_MY_TEAM_POS_ORDER = {p_: i for i, p_ in enumerate(
+    ("GK", "CB", "LB", "RB", "LWB", "RWB", "CDM", "CM", "LM", "RM", "CAM", "LW", "RW", "CF", "ST"))}
+
+
+def get_my_team_season_table():
+    """[2026-12 신설, 신민용 요청: 메인 화면 "우리팀" 버튼] 지금 소속팀 선수단의 이번 시즌 리그 기록.
+    이름 | 국적 | 포지션 | 출전(출전/팀 리그 경기(선발 N)) | 골 | 어시 | 선방률(키퍼).
+
+    근거 데이터: 내 리그 경기의 경기 상세(match_details — 경기 엔진이 낸 22명 개인 기록, player_ratings)를 그대로
+    센다. AI 선수의 리그 기록은 시즌 중엔 이 실측밖에 없다(시즌 기록은 43주차에 만든다). 내가 출전정지·부상으로
+    명단에서 빠진 경기(공식 계산 — 선수 기록 없음)와 내가 오기 전 경기는 AI 출전에 들어가지 않는다 — 그 수를
+    "missing"으로 같이 돌려준다(화면 안내). 내 기록도 같은 경기 상세에서 센다. 난수·DB 쓰기 없음.
+    반환: None(소속팀 없음) 또는 dict(team_name, league_name, team_total, recorded, missing, rows=[...])."""
+    p = get_player() or {}
+    st = get_state() or {}
+    tid = p.get("current_team_id")
+    year, season = st.get("current_year"), st.get("current_season")
+    if not tid or not year:
+        return None
+    conn = get_conn()
+    try:
+        c = conn.cursor()
+        trow = c.execute("SELECT name, league_id FROM teams WHERE id=?", (tid,)).fetchone()
+        if not trow:
+            return None
+        tname = trow["name"]
+        lid = (_team_league_id_for_season(c, tid, season) if season is not None else None) or trow["league_id"]
+        lrow = c.execute("SELECT name FROM leagues WHERE id=?", (lid,)).fetchone()
+        lname = lrow["name"] if lrow else ""
+        mrows = c.execute(
+            "SELECT is_home, home_name, away_name, home_score, away_score, goals, assists, saves, "
+            "detail_json, player_ratings FROM match_details WHERE year=? AND league_name=? ORDER BY id",
+            (year, lname)).fetchall()
+        roster = c.execute("SELECT id, nationality, position FROM ai_players WHERE team_id=?", (tid,)).fetchall()
+        flags = {r[0]: r[1] or "" for r in c.execute("SELECT name, flag FROM countries")}
+    finally:
+        conn.close()
+    try:
+        team_total = team_matches_played_in_window(tid, lname, year, 1, 0, 0) or 0
+    except Exception:
+        team_total = 0
+
+    import real_stats as _rs
+    acc = {}
+    recorded = 0
+    me = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0}
+    my_matches = 0
+    for r in mrows:
+        my_side = "home" if r["is_home"] else "away"
+        if (r["home_name"] if r["is_home"] else r["away_name"]) != tname:
+            continue          # 이적 전 팀 경기
+        my_matches += 1
+        try:
+            pl = json.loads(r["detail_json"] or "{}")
+        except Exception:
+            pl = {}
+        try:
+            pr = json.loads(r["player_ratings"] or "{}") or {}
+        except Exception:
+            pr = {}
+        ga = (r["away_score"] if r["is_home"] else r["home_score"]) or 0
+        lst = pr.get(my_side) or []
+        if pl.get("played"):
+            me["apps"] += 1
+            _mine = next((e for e in lst if e and isinstance(e.get("id"), int) and e["id"] < 0), None)
+            if (_mine.get("started", True) if _mine else not any(
+                    (s_.get("in_id") or 0) < 0 for s_ in ((pl.get("subs") or {}).get(my_side) or []))):
+                me["starts"] += 1
+            me["goals"] += r["goals"] or 0
+            me["assists"] += r["assists"] or 0
+            me["saves"] += r["saves"] or 0
+            if p.get("position") == "GK":
+                me["conceded"] += ga
+        if not lst:
+            continue          # 엔진 기록 없는 경기(내가 명단에서 빠져 공식 계산)
+        recorded += 1
+        gk_i = _rs._gk_index(lst)
+        for i, e in enumerate(lst):
+            if not e:
+                continue
+            pid = e.get("id")
+            if not isinstance(pid, int) or pid < 0:
+                continue
+            mins = e.get("minutes")
+            if mins is not None and mins <= 0:
+                continue
+            a = acc.setdefault(pid, {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0})
+            a["apps"] += 1
+            if e.get("started", True):
+                a["starts"] += 1
+            a["goals"] += int(e.get("goals") or 0)
+            a["assists"] += int(e.get("assists") or 0)
+            if i == gk_i:
+                a["saves"] += int(e.get("saves") or 0)
+                a["conceded"] += int(ga)
+    total = team_total or my_matches
+    try:
+        from database import get_ai_player_custom_names
+        custom = get_ai_player_custom_names([r["id"] for r in roster]) if roster else {}
+    except Exception:
+        custom = {}
+    from constants import ai_player_code
+    _z = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0}
+    out_rows = []
+    _my_pos = p.get("position") or ""
+    out_rows.append(dict(me, name=p.get("name") or "나", nationality=p.get("nationality") or "",
+                         flag=p.get("flag") or flags.get(p.get("nationality") or "", ""),
+                         position=_my_pos, is_gk=(_my_pos == "GK"), is_me=True, player_id=-1))
+    for r in roster:
+        a = acc.get(r["id"], _z)
+        out_rows.append(dict(a, name=custom.get(r["id"]) or ai_player_code(r["id"]),
+                             nationality=r["nationality"] or "", flag=flags.get(r["nationality"] or "", ""),
+                             position=r["position"] or "", is_gk=(r["position"] == "GK"), is_me=False,
+                             player_id=r["id"]))
+    out_rows.sort(key=lambda x: (_MY_TEAM_POS_ORDER.get(x["position"], 99), -x["apps"], -x["starts"],
+                                 x["player_id"]))
+    return {"team_name": tname, "league_name": lname, "team_total": total, "recorded": recorded,
+            "missing": max(0, total - recorded), "rows": out_rows}
 
 
 # [2026-12-01 신설] 커리어 요약 상자용 — 클럽 대회 경기표(내 출전 칸 my_played가 있는 표). 선발 칸(my_started)이 없는

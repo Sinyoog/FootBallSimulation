@@ -2091,6 +2091,12 @@ def _clear_load_caches():
     invalidate_intl_apps_cache()   # [2026-09] intl_squad 합계 캐시(새 DB/초기화 시 반드시 버린다)
     invalidate_military_cache()    # [2026-10] 군팀 id 캐시(team_id가 새 판에서 재사용되므로 반드시 버린다)
     try:
+        import league_live as _ll_cc
+        _ll_cc.clear_cache()       # [2026-12-01] 주별 득점자 비중 캐시(팀 id가 세이브마다 다르다)
+        _ll_cc.AI_BATCH_DONE[0] = None   # [2026-12] 이 주 AI 리그 처리 완료 표시도 세이브마다 새로
+    except Exception:
+        pass
+    try:
         import manager_salary as _msal_ld
         _msal_ld.clear_cache()     # [2026-10 감독 연봉] 리그 기준값 캐시(league_id가 판마다 재사용된다)
     except Exception:
@@ -3654,6 +3660,9 @@ def init_db(load=True):
     # [2026-12-01] 승부차기 선수별 통산(shootout.py — 커리어·세계 기록실)
     import shootout as _so_schema
     _so_schema.create_schema(c)
+    # [2026-12-01] 내 리그 실시간 득점·도움(league_live.py — 리그 순위표 옆 순위, 시즌 기록 일치)
+    import league_live as _ll_schema
+    _ll_schema.create_schema(c)
     c.execute(f"""CREATE TABLE IF NOT EXISTS intl_matches(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         tournament_id INTEGER, stage TEXT, grp TEXT DEFAULT '',
@@ -8540,6 +8549,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "cl_tournaments","cl_entries","cl_matches","cl_history",
               "goal_events",
               "shootout_totals",   # [2026-12-01] 승부차기 선수별 통산(player_id가 새 게임에서 재사용된다)
+              "league_live_stats", "league_live_teams",   # [2026-12-01] 내 리그 실시간 득점·도움
+              "league_live_statlog",   # [2026-12] 시즌 중 AI 능력치 변화 기록(소급 복원용 — player_id 재사용)
               # [2026-08 버그수정, 신민용 리포트: "새 게임 시작하면 챔스는 새로
               # 시작하는데 세계 축구 기록실의 역대 유로파/컨퍼런스는 안 지워진다"]
               # el_*(유로파급)/ecl_*(컨퍼런스급)는 cl_*와 완전히 동일한 구조로
@@ -9809,6 +9820,12 @@ def rescale_ai_player_to_target_ovr(player_id, target_ovr, conn=None, user_initi
         _peak_params = (new_peak_ovr,) if new_peak_ovr is not None else ()
         _potential_sql = ", potential_ovr=?" if new_potential_ovr is not None else ""
         _potential_params = (new_potential_ovr,) if new_potential_ovr is not None else ()
+        # [2026-12 신설] 바뀌기 직전 선수 행을 남긴다(league_live 소급 기록의 경기 당시 능력치 복원용 — 기록만, 난수 없음)
+        try:
+            import league_live as _ll_log
+            _ll_log.stat_change_log(conn, player_id)
+        except Exception:
+            pass
         conn.execute(
             f"""UPDATE ai_players SET
                stamina=?,speed=?,jump=?,strength=?,shooting=?,passing=?,
