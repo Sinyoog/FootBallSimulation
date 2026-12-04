@@ -13169,9 +13169,11 @@ def get_my_team_season_table():
 
     근거 데이터: 내 리그 경기의 경기 상세(match_details — 경기 엔진이 낸 22명 개인 기록, player_ratings)를 그대로
     센다. AI 선수의 리그 기록은 시즌 중엔 이 실측밖에 없다(시즌 기록은 43주차에 만든다). 내가 출전정지·부상으로
-    명단에서 빠진 경기(공식 계산 — 선수 기록 없음)와 내가 오기 전 경기는 AI 출전에 들어가지 않는다 — 그 수를
-    "missing"으로 같이 돌려준다(화면 안내). 내 기록도 같은 경기 상세에서 센다. 난수·DB 쓰기 없음.
-    반환: None(소속팀 없음) 또는 dict(team_name, league_name, team_total, recorded, missing, rows=[...])."""
+    명단에서 빠진 경기(공식 계산 — 선수 기록 없음)는 AI 출전에 들어가지 않는다 — 그 수를 "missing"으로 같이
+    돌려준다(화면 안내). 이번 시즌 중 이 팀에 합류했으면 합류 주차(since_week)부터 세고 분모도 그 기간 팀 경기로
+    맞춘다(합류 전 경기는 AI끼리 경기라 선수별 기록이 없다). 내 기록도 같은 경기 상세에서 센다. 난수·DB 쓰기 없음.
+    반환: None(소속팀 없음) 또는 dict(team_name, league_name, team_total, recorded, missing, since_week, year,
+    rows=[...])."""
     p = get_player() or {}
     st = get_state() or {}
     tid = p.get("current_team_id")
@@ -13188,16 +13190,22 @@ def get_my_team_season_table():
         lid = (_team_league_id_for_season(c, tid, season) if season is not None else None) or trow["league_id"]
         lrow = c.execute("SELECT name FROM leagues WHERE id=?", (lid,)).fetchone()
         lname = lrow["name"] if lrow else ""
+        # [2026-12 수정, 신민용 리포트: 시즌 중 이적하면 우리팀 기록이 이상함 — AI가 "3/20"처럼 나옴] 이번 시즌 중
+        # 이 팀에 합류했으면(이적·임대·임대 복귀) 합류 주차부터 센다. 합류 전 경기는 AI끼리 경기라 선수별 출전 기록이
+        # 없으므로, 분모(팀 리그 경기)도 같은 기간으로 맞춘다.
+        _sr = c.execute("SELECT start_year, start_week FROM career_entries WHERE team_id=? AND end_year=0 "
+                        "ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        since_week = int(_sr["start_week"] or 1) if (_sr and _sr["start_year"] == year) else 1
         mrows = c.execute(
             "SELECT is_home, home_name, away_name, home_score, away_score, goals, assists, saves, "
-            "detail_json, player_ratings FROM match_details WHERE year=? AND league_name=? ORDER BY id",
-            (year, lname)).fetchall()
+            "detail_json, player_ratings FROM match_details WHERE year=? AND league_name=? AND week>=? ORDER BY id",
+            (year, lname, since_week)).fetchall()
         roster = c.execute("SELECT id, nationality, position FROM ai_players WHERE team_id=?", (tid,)).fetchall()
         flags = {r[0]: r[1] or "" for r in c.execute("SELECT name, flag FROM countries")}
     finally:
         conn.close()
     try:
-        team_total = team_matches_played_in_window(tid, lname, year, 1, 0, 0) or 0
+        team_total = team_matches_played_in_window(tid, lname, year, since_week, 0, 0) or 0
     except Exception:
         team_total = 0
 
@@ -13276,7 +13284,7 @@ def get_my_team_season_table():
     out_rows.sort(key=lambda x: (_MY_TEAM_POS_ORDER.get(x["position"], 99), -x["apps"], -x["starts"],
                                  x["player_id"]))
     return {"team_name": tname, "league_name": lname, "team_total": total, "recorded": recorded,
-            "missing": max(0, total - recorded), "rows": out_rows}
+            "missing": max(0, total - recorded), "rows": out_rows, "since_week": since_week, "year": year}
 
 
 # [2026-12-01 신설] 커리어 요약 상자용 — 클럽 대회 경기표(내 출전 칸 my_played가 있는 표). 선발 칸(my_started)이 없는
@@ -27469,6 +27477,68 @@ def _my_league_full_matches(c, league_id):
     return max(1, (max(2, n) - 1) * _league_legs(league_id, max(2, n)))
 
 
+def _o1_up_activity_index(c, p, year, week):
+    """[2026-12 신설, 신민용 확정 — O-1 (나)] 상위 리그 관심용 활약 지수(0~1) = 0.5·출전 비율 + 0.5·평점지수.
+    출전 비율 = 리그 출전 ÷ 이 팀 합류 이후 치른 팀 리그 경기(my_loan.season_play_ratio — 임대 판정과 같은 값),
+    평점지수 = (이번 시즌 리그 평균 평점 − O1_RATING_BASE) / O1_RATING_SPAN, 0~1(활약 A와 같은 식).
+    팀 리그 경기가 O1_MIN_MATCHES 미만(여름 창·무소속 포함)이면 직전 완료 시즌 기록(my_player_season_stats —
+    활약 A의 대체 기록과 같은 표)으로: 출전 ÷ 그 리그 시즌 전체 경기, 그 시즌 평점. 그 기록도 없으면 0."""
+    from constants import O1_MIN_MATCHES, O1_RATING_BASE, O1_RATING_SPAN
+    import my_loan as _ml
+    ratio, n = _ml.season_play_ratio(p, year, week) if p.get("current_team_id") else (0.0, 0)
+    if n >= O1_MIN_MATCHES:
+        cnt = p.get("season_rating_cnt", 0) or 0
+        rat = ((p.get("season_rating_sum", 0.0) or 0.0) / cnt) if cnt else O1_RATING_BASE
+    else:
+        prev = c.execute("SELECT team_id, matches, rating FROM my_player_season_stats WHERE year<? "
+                         "ORDER BY year DESC LIMIT 1", (year,)).fetchone()
+        if not prev or not (prev["matches"] or 0):
+            return 0.0
+        _r_pl = c.execute("SELECT league_id FROM teams WHERE id=?", (prev["team_id"],)).fetchone()
+        full = _my_league_full_matches(c, _r_pl["league_id"]) if _r_pl else 0
+        ratio = min(1.0, (prev["matches"] or 0) / full) if full else 0.0
+        rat = prev["rating"] or O1_RATING_BASE
+    ridx = max(0.0, min(1.0, (rat - O1_RATING_BASE) / O1_RATING_SPAN))
+    return 0.5 * ratio + 0.5 * ridx
+
+
+def _o1_up_mult_for_index(idx):
+    """(나) 활약 지수 → 한 단계 배율. ≥HI 1.0, LO~HI 직선(MID_LO→1.0), <LO FLOOR."""
+    from constants import O1_UP_ACT_HI, O1_UP_ACT_LO, O1_UP_MULT_MID_LO, O1_UP_MULT_FLOOR
+    if idx >= O1_UP_ACT_HI:
+        return 1.0
+    if idx >= O1_UP_ACT_LO:
+        return O1_UP_MULT_MID_LO + (1.0 - O1_UP_MULT_MID_LO) * (idx - O1_UP_ACT_LO) / (O1_UP_ACT_HI - O1_UP_ACT_LO)
+    return O1_UP_MULT_FLOOR
+
+
+def _o1_up_activity_mult(c, p, year, week):
+    """(나) (한 단계 배율, 활약 지수)."""
+    idx = _o1_up_activity_index(c, p, year, week)
+    return _o1_up_mult_for_index(idx), idx
+
+
+def _o1_prospect_ok(c, team_id, p):
+    """[2026-12 신설, 신민용 확정 — O-1 (가)·(가-2)] 유망주 역할 오퍼 가능 여부. 반환: "" = 가능, "ovr" = (가-2) 탈락,
+    "talent" = (가) 탈락. 선발 기준 평균 = 그 팀 AI OVR 상위 11명 평균(기준선 측정과 같은 정의).
+      (가-2) 현재 OVR ≥ 선발 기준 평균 − O1_PROSPECT_OVR_GAP (구단이 볼 수 있는 현재 실력 — 너무 큰 격차는 유망주로도 안 데려감)
+      (가)   talent_cap ≥ 선발 기준 평균 − O1_PROSPECT_TALENT_MARGIN
+    ※ (가)는 임시 기준 — 구단은 실제 잠재력을 알 수 없다. 구단별 스카우팅 평가치가 생기면 talent_cap 대신 그 값을 쓴다.
+    ※ 프로 1군 오퍼 전용(소속팀 있는 선수의 프로 오퍼 경로) — 유스(산하)팀 오퍼·첫 입단(FJ2)에는 적용하지 않는다."""
+    from constants import O1_PROSPECT_TALENT_MARGIN, O1_PROSPECT_OVR_GAP
+    v = [r[0] or 0 for r in c.execute("SELECT ovr FROM ai_players WHERE team_id=? ORDER BY ovr DESC LIMIT 11",
+                                      (team_id,)).fetchall()]
+    if not v:
+        return ""
+    xa = sum(v) / len(v)
+    if (p.get("ovr") or 0) < xa - O1_PROSPECT_OVR_GAP:
+        return "ovr"
+    tc = p.get("talent_cap")
+    if tc is not None and tc < xa - O1_PROSPECT_TALENT_MARGIN:
+        return "talent"
+    return ""
+
+
 def _my_league_ctx(c, league_id):
     r = c.execute("""SELECT l.tier, cn.name FROM leagues l JOIN countries cn ON cn.id=l.country_id
                      WHERE l.id=?""", (league_id,)).fetchone()
@@ -28089,6 +28159,14 @@ def _generate_offers_impl(count=5, force=False) -> list:
         _rat = (_rsum / _cnt) if _cnt else O1_RATING_BASE
         _ridx = max(0.0, min(1.0, (_rat - O1_RATING_BASE) / O1_RATING_SPAN))
         _act = O1_ACT_FLOOR + (1.0 - O1_ACT_FLOOR) * (0.5 * _ratio + 0.5 * _ridx)
+    # [2026-12 신설, 신민용 확정 — O-1 (나)] 상위 리그 관심 활약 배율(constants O1_UP_* 주석). 활약 A(위)와 별개 —
+    # 출전 비율 분모가 "이 팀 합류 이후 치른 팀 리그 경기"다(겨울 창에서 주전이 시즌 전체 분모로 깎이지 않게).
+    _up_mult = 1.0
+    _stt_up = {"up_index": None, "up_mult": 1.0}
+    if not first_join:
+        _up_mult, _up_idx = _o1_up_activity_mult(c, p, _st_o1.get("current_year") or p.get("current_year") or 0,
+                                                 _st_o1.get("current_week") or 1)
+        _stt_up = {"up_index": _up_idx, "up_mult": _up_mult}
     _fame_m = 1.0 + (p.get("fame", 0) or 0) / 100.0
     _caps = p.get("intl_caps", 0) or 0
     _intl_m = next((m for n, m in O1_INTL_MULT if _caps >= n), 1.0)
@@ -28154,15 +28232,18 @@ def _generate_offers_impl(count=5, force=False) -> list:
                     v *= _step ** (_lv - _me_level)
                 elif rel in O1_VIS_RELS:                  # A: 같은 수준 이상 해외 구단 — 내 리그 노출도
                     v *= _me_vis
+                if _lv < _me_level:                       # (나) 상위 리그 — 한 단계마다 활약 배율(상한 적용 뒤)
+                    return min(O1_INTEREST_CAP, max(0.0, v)) * (_up_mult ** (_me_level - _lv))
         return min(O1_INTEREST_CAP, max(0.0, v))
 
     import hashlib as _hl
     _dig = _hl.blake2b(digest_size=8)     # 관심 확률 전체의 지문(U1: OVR만 바꿔도 같아야 한다)
     _stt = {"first_join": first_join, "interest_sum": 0.0, "interest_sum_for": 0.0, "interested": 0, "interested_dom": 0,
-            "interested_for": 0, "fail_floor": 0, "fail_full": 0, "fail_role": 0, "feasible": 0,
+            "interested_for": 0, "fail_floor": 0, "fail_full": 0, "fail_role": 0, "fail_prospect": 0, "fail_prospect_ovr": 0, "fail_prospect_talent": 0, "feasible": 0,
             "connected": 0, "connected_dom": 0, "connected_for": 0, "roles": {},
             "interested_ids": [], "feasible_ids": [], "connected_ids": [], "best_id": None,
             "conn_groups": {}}     # [O-2] 묶음별 (적합성 통과 수, 연결 수) — 보장 팀 제외
+    _stt.update(_stt_up)
     _agent_g = agent if agent in O2_CONN else AGENT_NONE
     _rate_dom, _rate_for = O2_CONN[_agent_g]
     _agent_cont = (p.get("agent_continent") or "") if _agent_g in O2_SPECIALTY_GRADES else ""
@@ -28195,6 +28276,14 @@ def _generate_offers_impl(count=5, force=False) -> list:
         if not _ok:
             _stt["fail_role"] += 1
             continue
+        # [2026-12 O-1 (가)·(가-2)] 유망주 역할은 현재 OVR ≥ 그 팀 선발 기준 평균 − 15, talent_cap ≥ 선발 기준 평균 − 3
+        # 일 때만(_o1_prospect_ok). 표시 상한 전 생성 단계에서 판정한다.
+        if _role == "유망주":
+            _pf = _o1_prospect_ok(c, tid, p)
+            if _pf:
+                _stt["fail_prospect"] += 1
+                _stt["fail_prospect_" + _pf] += 1
+                continue
         _stt["feasible"] += 1
         _stt["feasible_ids"].append(tid)
         _feas.append((r, dom, _role))

@@ -66,7 +66,9 @@ class MyTeamWindow(QDialog):
             t.setItem(0, 0, it)
             self._note.setText("")
             return
-        self._title.setText(f"👥 {data['team_name']}  ·  {data['league_name']} 이번 시즌")
+        _sw = data.get("since_week") or 1
+        _since = f" ({data.get('year')}년 {_sw}주 합류 이후)" if _sw > 1 else ""
+        self._title.setText(f"👥 {data['team_name']}  ·  {data['league_name']} 이번 시즌{_since}")
         from game_engine import format_apps_with_starts
         rows = data["rows"]
         total = data["team_total"]
@@ -92,9 +94,12 @@ class MyTeamWindow(QDialog):
                     it.setForeground(QColor("#777"))
                 t.setItem(i, j, it)
         note = "이번 시즌 리그 경기 기준 · 출전 = 출전/팀 리그 경기(선발 N) · 선방률 = 선방/(선방+실점)"
+        if _sw > 1:
+            note += (f"\n※ 시즌 중 이 팀에 합류해서 {_sw}주부터 센 기록입니다(합류 전 경기는 선수별 경기 기록이 "
+                     f"없습니다).")
         if data.get("missing"):
             note += (f"\n※ 팀 리그 경기 중 {data['missing']}경기는 선수별 경기 기록이 없어(내가 출전정지·부상으로 "
-                     f"명단에서 빠진 경기, 내가 오기 전 경기) AI 선수 기록에 들어가지 않았습니다.")
+                     f"명단에서 빠진 경기) AI 선수 기록에 들어가지 않았습니다.")
         self._note.setText(note)
         t.resizeColumnsToContents()
         w = sum(t.columnWidth(j) for j in range(t.columnCount())) + 60

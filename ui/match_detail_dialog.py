@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QScrollArea, QWidget, QFrame, QPushButton,
                              QSizePolicy)
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QFont
+from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QFont, QFontMetrics
 
 from game_engine import is_hard_mode
 import pitch_names as _pn   # [2026-10] 피치 이름 축약 표기(T. 몬테이루) + 폭 맞춤 그리기
@@ -985,6 +985,37 @@ class _MatchFormationPitch(QWidget):
                     painter.setPen(QPen(QColor("#000"), 1))
                     painter.setBrush(QBrush(QColor(_col)))
                     painter.drawRect(cx + _ci * (cw + 2), cy, cw, ch)
+
+            # [2026-12 신설, 신민용 요청: 실제 중계 그래픽처럼 원 우측 아래에 골·도움·교체 아웃 표시]
+            # 이 경기에서 넣은 골(⚽, 2골 이상이면 수), 도움(🅰, 2개 이상이면 수), 교체로 나감(빨간 ↓)을
+            # 어두운 알약 하나에 나란히. 아무것도 없으면 그리지 않는다. 자료는 아래 목록 줄과 같은 entry 값.
+            if entry:
+                _items = []
+                _g, _a = int(entry.get("goals") or 0), int(entry.get("assists") or 0)
+                if _g:
+                    _items.append(("⚽" + (str(_g) if _g > 1 else ""), "#ffffff"))
+                if _a:
+                    _items.append(("🅰" + (str(_a) if _a > 1 else ""), "#ffffff"))
+                if entry.get("subbed_out"):
+                    _items.append(("↓", "#ff5252"))
+                if _items:
+                    _bf = QFont(); _bf.setPointSize(max(6, min(10, d // 7))); _bf.setBold(True)
+                    painter.setFont(_bf)
+                    _fm = QFontMetrics(_bf)
+                    _gap = 3
+                    _ws = [_fm.horizontalAdvance(t_) for t_, _c in _items]
+                    _bh = _fm.height() + 2
+                    _bw = sum(_ws) + _gap * (len(_items) - 1) + 8
+                    _bx = x + int(r * 0.30)
+                    _by = y + int(r * 0.55)
+                    painter.setPen(QPen(QColor("#000"), 1))
+                    painter.setBrush(QBrush(QColor("#1d1f22")))
+                    painter.drawRoundedRect(_bx, _by, _bw, _bh, _bh / 2, _bh / 2)
+                    _tx = _bx + 4
+                    for (t_, c_), w_ in zip(_items, _ws):
+                        painter.setPen(QPen(QColor(c_)))
+                        painter.drawText(_tx, _by, w_ + 1, _bh, Qt.AlignmentFlag.AlignCenter, t_)
+                        _tx += w_ + _gap
 
         f3 = QFont(); f3.setPointSize(10); f3.setBold(True)
         painter.setFont(f3)

@@ -24,7 +24,8 @@ from constants import (FIRST_HALF_START, SECOND_HALF_START, MILITARY_COUNTRY,
                        MY_LOAN_MAX_OFFERS, MY_LOAN_PUSH_WEEKS, MY_LOAN_PLAY_RATIO_MAX,
                        MY_LOAN_MIN_TEAM_MATCHES, MY_LOAN_YOUTH_MAX_AGE, MY_LOAN_START_RATIO_MAX,
                        MY_LOAN_REFUSE_CLEAR_BENCH_MULT, MY_LOAN_WISH_OFFER_DELAY,
-                       MY_LOAN_WISH_OFFER_COUNT_W, MY_LOAN_WISH_APPROVE,
+                       MY_LOAN_WISH_OFFER_COUNT_W, MY_LOAN_WISH_START_RATIO_DENY,
+                       MY_LOAN_WISH_REPLACE_GAP,
                        MY_LOAN_FRUSTRATION_STREAK, MY_LOAN_FRUSTRATION_YEARS,
                        MY_LOAN_BUY_WINTER_WEEKS, MY_LOAN_REJUDGE_WEEK)
 from constants import MY_PRESEASON_MOVE_WEEK as MOVE_W1, MY_WINTER_MOVE_WEEK as MOVE_W2   # [2026-11-13] 이동 시점 2·27주
@@ -305,6 +306,19 @@ def slot_competition(conn, team_id, formation, p):
     내 포지션 슬롯 수). 내 포지션 = 주포 + 부포(부포 슬롯도 내 자리), 포메이션에 둘 다 없으면
     호환 포지션 상위 2개(POSITION_COMPAT). 슬롯이 하나도 없으면 None.
     선발권 밖 = 앞의 수 ≥ 뒤의 수(내 자리 슬롯을 나보다 강한 선수들이 이미 다 채움)."""
+    mine, my_slots = _my_slot_positions(formation, p)
+    if not my_slots:
+        return None
+    ovr = p.get("ovr") or 40
+    q = ",".join("?" for _ in mine)
+    n_better = conn.execute(
+        f"SELECT COUNT(*) FROM ai_players WHERE team_id=? AND position IN ({q}) AND ovr>?",
+        (team_id, *mine, ovr)).fetchone()[0]
+    return n_better, len(my_slots)
+
+
+def _my_slot_positions(formation, p):
+    """slot_competition의 "내 자리" — (내 포지션 집합, 그 포메이션의 내 자리 슬롯 목록)."""
     from constants import FORMATION_SLOTS, POSITION_COMPAT
     slots = FORMATION_SLOTS.get(formation or "4-4-2", FORMATION_SLOTS["4-4-2"])
     primary = p.get("position") or "CM"
@@ -318,14 +332,34 @@ def slot_competition(conn, team_id, formation, p):
     if not my_slots:
         mine = set(POSITION_COMPAT.get(primary, [primary])[:2])
         my_slots = [s for s in slots if s in mine]
-    if not my_slots:
-        return None
+    return mine, my_slots
+
+
+def own_replacement_ok(p):
+    """[2026-12 O-1 (다)] 지금 소속팀에서 내가 빠져도 내 자리를 메울 대체 선수가 충분한가.
+    충분 = 인원(나를 뺀 내 자리 포지션 선수 ≥ 내 자리 슬롯 + 1)과 수준(나보다 OVR이 높지 않은 내 자리 포지션 선수 —
+    slot_competition에서 "나보다 강한" 쪽에 안 드는 선수 — 중 최상위 OVR ≥ 내 OVR − MY_LOAN_WISH_REPLACE_GAP)을 둘 다 만족. 내 자리 = slot_competition과 같은 정의.
+    반환 (충분 여부, 정보 dict). 판정 불가(소속팀·슬롯 없음)면 (None, {})."""
+    tid = (p or {}).get("current_team_id") or 0
+    if not tid:
+        return None, {}
+    conn = _ge().get_conn()
+    try:
+        r = conn.execute("SELECT formation FROM teams WHERE id=?", (tid,)).fetchone()
+        mine, my_slots = _my_slot_positions(r["formation"] if r else None, p)
+        if not my_slots:
+            return None, {}
+        q = ",".join("?" for _ in mine)
+        ovrs = [x[0] or 0 for x in conn.execute(
+            f"SELECT ovr FROM ai_players WHERE team_id=? AND position IN ({q})", (tid, *mine)).fetchall()]
+    finally:
+        conn.close()
     ovr = p.get("ovr") or 40
-    q = ",".join("?" for _ in mine)
-    n_better = conn.execute(
-        f"SELECT COUNT(*) FROM ai_players WHERE team_id=? AND position IN ({q}) AND ovr>?",
-        (team_id, *mine, ovr)).fetchone()[0]
-    return n_better, len(my_slots)
+    below = [o for o in ovrs if o <= ovr]
+    best_below = max(below) if below else None
+    enough_n = len(ovrs) >= len(my_slots) + 1
+    enough_q = best_below is not None and best_below >= ovr - MY_LOAN_WISH_REPLACE_GAP
+    return (enough_n and enough_q), {"n_others": len(ovrs), "slots": len(my_slots), "best_below": best_below}
 
 
 def own_slot_competition(p):
@@ -552,6 +586,27 @@ def submit_loan_wish():
     return True, ""
 
 
+WISH_DENY_STARTER = "구단은 당신을 주전으로 기용하고 있어 임대를 허락하지 않습니다."
+WISH_DENY_NO_COVER = "구단은 당신 자리를 대신할 선수가 부족하다고 판단했습니다."
+
+
+def wish_rule_general(p, info):
+    """[2026-12 신설, 신민용 확정 — O-1 (다)] 구단 계획이 "일반"일 때 임대 희망 판정(결정적 — 난수 없음).
+    info = club_plan이 돌려준 정보(team_matches·starts). 반환 (허락 여부, 거절 사유). 규칙은 constants 주석 참고."""
+    n = info.get("team_matches") or 0
+    if n >= MY_LOAN_MIN_TEAM_MATCHES:
+        starts = p.get("season_league_starts") or 0
+        if min(1.0, starts / float(n)) >= MY_LOAN_WISH_START_RATIO_DENY:
+            return False, WISH_DENY_STARTER
+    comp = own_slot_competition(p)
+    if not comp or comp[0] >= comp[1]:
+        return True, ""                                   # 선발권 밖 또는 판정 불가 → 허락
+    enough, _ri = own_replacement_ok(p)
+    if enough is None or enough:
+        return True, ""
+    return False, WISH_DENY_NO_COVER
+
+
 def _decide_wish(p, wish, year, week):
     ge = _ge()
     rng = _rng("wish", year, week)
@@ -564,12 +619,7 @@ def _decide_wish(p, wish, year, week):
     elif plan in ("육성", "정리"):
         ok, reason = True, ""
     else:
-        ratio = info.get("ratio") or 0.0
-        base, ratio_w, rel_w, pmin, pmax = MY_LOAN_WISH_APPROVE
-        prob = base + (0.5 - ratio) * ratio_w + ((p.get("manager_relation") or 50) - 50) * rel_w
-        prob = max(pmin, min(pmax, prob))
-        ok = rng.random() < prob
-        reason = "" if ok else "구단은 지금은 당신이 팀에 필요하다고 판단했습니다."
+        ok, reason = wish_rule_general(p, info)
     if not ok:
         tgt = next_window(year, week)
         ge.update_player(loan_wish_json=_dumps({"status": "denied", "submit": wish.get("submit"),
