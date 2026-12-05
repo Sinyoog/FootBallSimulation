@@ -299,6 +299,19 @@ def update_player(**kw):
         return
     conn = get_conn()
     c = conn.cursor()
+    # [2026-12 신설, 신민용 확정 — 이적 요청 관계 페널티 차단] 감독 관계를 "새로 정하는" 갱신(입단·방출·입대·제대·
+    # 감독 교체 — 관계와 함께 소속·병역·감독 성향이 바뀌는 호출)이면 이적 요청으로 떨어진 관계 기록(req_rel)을 지운다.
+    # 임대(출발·복귀)는 임대 직전 관계를 저장·복원하므로(loan_parent_relation) 지우지 않는다. 기록이 없으면 무동작.
+    if ("manager_relation" in kw and "loan_parent_relation" not in kw and "club_sale_intent_json" not in kw
+            and any(k in kw for k in ("current_team_id", "military_status", "manager_type", "loan_from_team_id"))):
+        _ci = c.execute("SELECT club_sale_intent_json FROM my_player WHERE id=1").fetchone()
+        try:
+            _cd = json.loads((_ci[0] if _ci else "") or "{}")
+        except Exception:
+            _cd = {}
+        if isinstance(_cd, dict) and _cd.get("req_rel"):
+            _cd.pop("req_rel", None)
+            kw = dict(kw, club_sale_intent_json=json.dumps(_cd, ensure_ascii=False))
     if "current_team_id" in kw:
         _old_t = c.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
         _old_t = (_old_t[0] if _old_t else 0) or 0
@@ -10739,6 +10752,11 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
     # AI 유망주로 강제 보충해 26명을 맞춘다. ai_lifecycle._roll_offer_
     # vacancy_teams/_fill_offer_vacancies 참고.
     if new_week == FIRST_HALF_START:
+        try:   # [2026-12-06 MYV_CALLUP_RESERVE] 쓰지 않은 콜업 예약 정리 — 비워 둔 자리는 바로 아래 마감 보충이 채운다
+            import my_youth as _MYV_cr
+            _MYV_cr.clear_callup_reserve()
+        except Exception as _e:
+            add_log(f"⚠ 콜업 예약 정리 오류: {_e}", "event", new_year, new_week)
         try:
             from ai_lifecycle import _fill_offer_vacancies
             _fill_offer_vacancies(new_year)
@@ -23614,6 +23632,12 @@ def _end_of_season(p, year, progress_cb=None):
     except Exception as _e:
         import traceback as _tb_n
         print(f"[NAT-V2] 연말 평가 오류 {year}년: {_e}"); _tb_n.print_exc()
+    # [2026-12-06 MYV_CALLUP_RESERVE] 이적시장(아래 AI 오프시즌) 전에 모구단 콜업 결정 — 통과하면 1군 자리를 하나 비워 둔다.
+    try:
+        import my_youth as _MYV_cu
+        _MYV_cu.reserve_callup(get_player() or p, year)
+    except Exception as _e:
+        add_log(f"[콜업 예약 오류] {_e}", "event", year, 52)
     try:
         from ai_lifecycle import run_ai_offseason
         # [2026-09 신설] 위 1.4단계에서 이번 시즌 세계기록실 스냅샷을 이미
@@ -23730,6 +23754,13 @@ def _end_of_season(p, year, progress_cb=None):
     # [2026-11-18 신설] 유스 계약 유지 나이(산하팀 소속 내 선수) — 방출 판정보다 먼저.
     if _my_youth_age_exit(p, year):
         p = get_player() or p
+    # [2026-12-04 신설, 신민용 확정 ③] 내 선수 가상 유스(U-15/U-18/U-21) — 진급·조기 진급·방출·폐쇄·나이 만료·대기 해제.
+    try:
+        import my_youth as _MYV
+        _MYV.year_end(get_player() or p, year)
+        p = get_player() or p
+    except Exception as _e:
+        add_log(f"[유스 연도 처리 오류] {_e}", "event", year, 52)
 
     if not _ye_joined:
         _check_forced_release(p, year,
@@ -24752,6 +24783,13 @@ def _my_military_enlist(p, year, team_row, forced=False, enlist_age=None):
     # 마지막 안전장치: 강제 입대(31세)가 아니면 20세 미만은 절대 입대시키지 않는다.
     if not forced and (p.get("age") or 0) < MILITARY_PLAYER_OFFER_MIN_AGE:
         return
+    try:   # [2026-12-04 ③] 입대하면 가상 유스 소속·대기를 끝낸다(군팀은 외부 구단이 아니므로 보상금 대상 아님 — 0 처리)
+        import my_youth as _MYV
+        if _MYV.member(p) or (p or {}).get("vy_wait_parent"):
+            _MYV.on_leave_for_team(dict(p, vy_tenure=0.0), team_row[0], year, 52, "입대")
+            p = get_player() or p
+    except Exception as _e:
+        add_log(f"[유스 이탈 처리 오류] {_e}", "event", year, 52)
     tid, tname, lid, tier = team_row
     cur_tid = p.get("loan_from_team_id") or p.get("current_team_id") or 0
     cur_lid = p.get("loan_from_league_id") or p.get("current_league_id") or 0
@@ -27773,6 +27811,17 @@ def my_effective_min_join_age(p) -> int:
     return max(base, floor)
 
 
+def my_join_window_min_age(p) -> int:
+    """[2026-12-04 신설, 신민용 확정 ③] 무소속 입단 창(팀 입단 버튼)이 열리는 나이 — 성인팀 입단 나이
+    (my_effective_min_join_age)와 가상 유스 입단 하한(MYV_MIN_AGE, 13세) 중 작은 값. 성인팀 오퍼 자격은 그대로
+    (16세 미만은 FJ2가 기존 규칙대로 거른다) — 창만 열려 유스 오퍼를 받을 수 있다. MYV_ON이 꺼져 있으면 예전 값."""
+    base = my_effective_min_join_age(p)
+    import constants as _Cj
+    if getattr(_Cj, "MYV_ON", False):
+        return min(base, int(getattr(_Cj, "MYV_MIN_AGE", base)))
+    return base
+
+
 def _my_age_apply_block(team_id, ctx, p=None):
     """[2026-11-19 신설, constants.MY_AGE16_RULES] 직접 지원 나이 규칙. 반환: None(통과) 또는 사유
     ("age_min" 16세 미만은 성인팀 지원 불가 / "age_foreign" 16세 미만 해외 산하팀 지원 불가).
@@ -27903,6 +27952,26 @@ def _fj2_first_join_picks(p, conn, rows, draw_key, my_nats, my_continent, team_a
         if (r["cls"] or "") == "AFFILIATE":
             continue          # 산하팀은 모구단 그룹으로만 다룬다
         (groups_dom if r["country"] in my_nats else groups_for).append(r)
+    # [2026-12-04 신설, 신민용 확정 — 유스 흐름 B·D] 가상 유스 소속 중이면
+    #   · 유스 구단(모구단) 그룹은 일반 첫 입단 후보에서 뺀다 — 자기 구단 1군·산하팀은 자기 구단 제안(콜업·산하팀 승격)으로만.
+    #     자격 판정·관심 확률(p_dom)·뽑기는 예전과 똑같이 하고, 호출부가 오퍼를 만든 뒤(연봉 굴림까지 끝낸 뒤) 버린다
+    #     — 다른 구단 오퍼의 뽑힘·연봉이 예전과 같게(연봉 굴림 순서가 밀리지 않게).
+    #   · 유스 구단 소재 국가(국적 나라가 아닐 때)를 국내 후보로 추가 — 국적 나라 후보·확률은 그대로 두고, 그 나라 구단은
+    #     같은 방식(목표 개수 ÷ 그 나라 적격 그룹 수, 노출 배율)으로 따로 판정한다. 그 나라 구단은 해외 추첨 후보에서 빠지고,
+    #     뽑힌 오퍼는 목록 맨 뒤(해외 뒤)에 붙인다 — 기존 오퍼의 연봉 굴림 순서가 밀리지 않게.
+    #   유스 소속이 아니면 _own_par=0·_y_ctry=None이라 예전과 완전히 같다.
+    _own_par, _y_ctry = 0, None
+    if p.get("vy_team_id"):
+        _yr = conn.execute("SELECT v.parent_team_id, cn.name FROM teams v JOIN teams pt ON pt.id = v.parent_team_id "
+                           "JOIN leagues l ON l.id = pt.league_id JOIN countries cn ON cn.id = l.country_id "
+                           "WHERE v.id = ?", (p["vy_team_id"],)).fetchone()
+        if _yr:
+            _own_par = int(_yr[0] or 0)
+            _y_ctry = _yr[1] if _yr[1] not in my_nats else None
+    groups_ydom = []
+    if _y_ctry:
+        groups_ydom = [r for r in groups_for if r["country"] == _y_ctry]
+        groups_for = [r for r in groups_for if r["country"] != _y_ctry]
     picks = []
     # ④ 자국
     elig = []
@@ -27912,11 +27981,37 @@ def _fj2_first_join_picks(p, conn, rows, draw_key, my_nats, my_continent, team_a
             elig.append((r, ev))
     target = FJ2_TARGET_BY_TALENT.get(tt, 1.0)
     p_dom = min(1.0, target / len(elig)) if elig else 0.0
+    elig_y = []
+    for r in groups_ydom:
+        ev = _evaluate(r, True)
+        if ev:
+            elig_y.append((r, ev))
+    p_ydom = min(1.0, target / len(elig_y)) if elig_y else 0.0
+    # [2026-12-04 신설, 신민용 확정 ③ — 내 선수 가상 유스] 유스 소속(또는 이동 대기) 중이면 관심 단계에만 노출 배율
+    # (my_youth.exposure_mult). 유스와 무관한 선수는 _xlv가 None이라 배율 1.0 — 예전과 같은 비교·결과.
+    import my_youth as _MYV
+    _xlv = _MYV.exposure_level(p, conn)
+    _lvm = {}
+
+    def _xm(r):
+        if _xlv is None:
+            return 1.0
+        if r["id"] not in _lvm:
+            _lvm[r["id"]] = _MYV.exposure_mult(_xlv, _MYV._level(r["country"], r["grade"], r["tier"]))
+        return _lvm[r["id"]]
     for r, ev in elig:
-        if _o1_u(*draw_key, "fj2_dom", r["id"]) < p_dom:
+        if _o1_u(*draw_key, "fj2_dom", r["id"]) < (p_dom if _xlv is None else min(1.0, p_dom * _xm(r))):
             picks.append((ev[0], ev[1], ev[2], ev[3], True))
+    # ④-2 유스 구단 소재 국가(국내 후보로 추가) — 판정 방식은 ④와 같다(목록에는 ⑤ 해외 뒤에 붙인다)
+    _ydom_ids, ypicks = [], []
+    for r, ev in elig_y:
+        if _o1_u(*draw_key, "fj2_dom", r["id"]) < (p_ydom if _xlv is None else min(1.0, p_ydom * _xm(r))):
+            ypicks.append((ev[0], ev[1], ev[2], ev[3], True))
+            _ydom_ids.append(r["id"])
     # ⑤ 해외
     p_for = FJ2_FOREIGN_PROB.get(tt, 0.0)
+    if _xlv is not None and p_for > 0:
+        p_for = min(1.0, p_for * (1.0 + _C_MYV_E()))
     for_pick = None
     if p_for > 0 and _o1_u(*draw_key, "fj2_for", 0) < p_for:
         _hi = O1_TALENT_CLASS.get(tt, "일반") in ("매우 높음", "신급")
@@ -27925,21 +28020,33 @@ def _fj2_first_join_picks(p, conn, rows, draw_key, my_nats, my_continent, team_a
             w = O1_FIRST_FOR_BASE["same_continent" if r["continent"] == my_continent else "other"]
             if _hi:
                 w *= O1_PRESTIGE_MULT.get(_pl(r["country"], r["name"]), 1.0)
+            if _xlv is not None:
+                w *= _xm(r)
             u = max(1e-300, _o1_u(*draw_key, "fj2_pick", r["id"]))
             keyed.append((_m.log(u) / w, r["id"], r))      # 가중 무작위 순서(Efraimidis–Spirakis)
         keyed.sort(key=lambda x: (-x[0], x[1]))
         for _k, _i, r in keyed:
+            if r["id"] == _own_par:      # (유스 구단 그룹은 국내 후보 쪽에 있으므로 실제로는 여기 오지 않는다 — 방어)
+                continue
             ev = _evaluate(r, False)
             if ev:
                 for_pick = (ev[0], ev[1], ev[2], ev[3], False)
                 break
         if for_pick:
             picks.append(for_pick)
+    picks.extend(ypicks)
     stats.update({"fj2": True, "fj2_early": early, "fj2_target": target, "fj2_dom_eligible": len(elig),
                   "fj2_p_dom": p_dom, "fj2_dom_eligible_ids": [r["id"] for r, _ev in elig],
                   "fj2_dom_kinds": [ev[1] for _r, ev in elig], "fj2_p_for": p_for,
-                  "fj2_for_pick": for_pick[0]["id"] if for_pick else None})
+                  "fj2_for_pick": for_pick[0]["id"] if for_pick else None, "fj2_exposure_level": _xlv,
+                  "fj2_youth_country": _y_ctry, "fj2_ydom_eligible": len(elig_y), "fj2_p_ydom": p_ydom,
+                  "fj2_ydom_pick_ids": _ydom_ids, "fj2_own_parent": _own_par, "fj2_own_parent_skipped": []})
     return picks
+
+
+def _C_MYV_E():
+    import constants as _Cx
+    return float(getattr(_Cx, "MYV_EXPOSURE_E", 0.0))
 
 
 def generate_offers(count=5, force=False) -> list:
@@ -27974,7 +28081,9 @@ def _generate_offers_impl(count=5, force=False) -> list:
     # force=True(강제 입단)면 이 뮤트 자체를 아예 건너뛴다 — 위 버그수정
     # 주석 참고.
     # [2026-11-21] 이적 요청은 더 이상 오퍼 OFF 예외가 아니다(거절된 오퍼 재평가 장치로 재설계).
-    if not force and not p.get("offers_enabled", 1):
+    # [2026-12] 단, 일반 이적 요청이 승인돼 이적 명단에 오른 그 이적 시장에는 OFF여도 오퍼가 온다.
+    _listing_on = transfer_listing_active(p)
+    if not force and not p.get("offers_enabled", 1) and not _listing_on:
         return []
 
     # [2026-07 재설계 v2, 신민용 최종안] 상황별로 의도적으로 차이를 크게
@@ -27999,6 +28108,10 @@ def _generate_offers_impl(count=5, force=False) -> list:
             _sale_push_mult = 1.5
         elif _sp_score == 2:
             _sale_push_mult = 1.2
+    # [2026-12] 일반 이적 요청 승인(이적 명단) — 구단 판매 추진 배율과 곱하지 않고 큰 쪽만 쓴다.
+    if _listing_on:
+        from constants import TRANSFER_LIST_INTEREST_MULT
+        _sale_push_mult = max(_sale_push_mult, TRANSFER_LIST_INTEREST_MULT)
 
     conn = get_conn()
     c = conn.cursor()
@@ -28331,6 +28444,12 @@ def _generate_offers_impl(count=5, force=False) -> list:
                                          year=p.get("current_year"), team_id=_jr["id"],
                                          talent_tier=p.get("talent_tier"), rand_range=(0.85, 1.15))
             o = _build_offer(_jr, _wealth_g, _jr["tier"], salary, role=_jrole)
+            # [2026-12-04 유스 흐름 B] 유스 소속 중 자기 유스 구단 그룹(1군·산하팀) 오퍼는 연봉 굴림까지 한 뒤 버린다
+            # (자기 구단 제안으로만 — 다른 오퍼의 연봉 굴림 순서는 예전과 같다).
+            _grp_id = _parent["id"] if _parent is not None else _jr["id"]
+            if _grp_id and _grp_id == _stt.get("fj2_own_parent"):
+                _stt["fj2_own_parent_skipped"].append(_jr["id"])
+                continue
             o["_zone"] = "youth" if _kind == "youth" else ("domestic" if _jdom else "foreign")
             o["contract_kind"] = _kind
             if _parent is not None:
@@ -29192,6 +29311,9 @@ def direct_apply_view(team_id, ctx, p=None):
     """[2026-11-18 신설, constants.DIRECT_APPLY_HARDER] 직접 지원 화면·실행이 쓰는 최종 (확률, 막힘 사유). 기존
     calc_apply_prob_with_context(오퍼 협상도 쓰는 공용 함수 — 그대로 둔다) 결과에 배율·상한을 걸고, 이번 기간에 이미
     지원한 구단은 "applied"로 막는다. 스위치가 꺼지면 calc_apply_prob_with_context와 같다."""
+    # [2026-12-06 신설] 리그 밖 가상 유스(U-15·U-18·U-21) 직접 지원 — 따로 판정(_vy_apply_view).
+    if _VY.is_virtual(None, team_id, _VY.vids_fast()):
+        return _vy_apply_view(team_id, ctx, p)
     # [2026-11-19 MY_AGE16_RULES] 16세 미만 지원 나이 규칙 — 오퍼 협상도 쓰는 공용 함수 대신 직접 지원에만 건다.
     _ab = _my_age_apply_block(team_id, ctx, p)
     if _ab:
@@ -29210,7 +29332,168 @@ def direct_apply_view(team_id, ctx, p=None):
     sc = direct_apply_scale(ctx)
     if sc >= 1.0:
         return prob, blocked          # 커리어 중 FA — 기존 확률 그대로
-    return min(DIRECT_APPLY_CAP, prob * sc), blocked
+    prob = min(DIRECT_APPLY_CAP, prob * sc)
+    if not blocked:
+        _cm = _direct_apply_ceiling_mult(team_id, ctx)
+        if _cm < 1.0:
+            from constants import DIRECT_APPLY_CEIL_FLOOR
+            prob = max(min(prob, DIRECT_APPLY_CEIL_FLOOR), prob * _cm)
+    return prob, blocked
+
+
+# ── [2026-12-06 신설, 신민용 리포트: "팀 입단에 뜬 팀 OVR이 33.1인데 직접 지원하면 44가 유력, 64가 가능성 있음 — 그러면 누가
+#    팀 입단·오퍼를 쓰냐"] 직접 지원 기준선(constants.DIRECT_APPLY_CEILING). 첫 입단 단계에서만(DIRECT_APPLY_SCALE과 같은 범위).
+#    기준선 = max(이번 오퍼 창에서 받은 오퍼 중 가장 강한 팀의 주전 11명 평균, 내 OVR). 받은 오퍼 = 저장된 오퍼 창 상태(팀 입단·
+#    유스 오퍼 창)의 리그 팀 오퍼(1군·유망주·산하팀·자기 구단 제안). 직접 지원 성공 카드와 리그 밖 가상 유스 오퍼는 넣지 않는다
+#    (지원 성공으로 기준선이 올라가 다음 지원이 쉬워지는 고리 차단). 기준선보다 강한 팀은 DIRECT_APPLY_CEIL_HALF마다 확률 절반,
+#    하한 DIRECT_APPLY_CEIL_FLOOR. 팀 강도는 지원 화면 "평균OVR"과 같은 주전 11명 평균. 기준선 이하 팀은 예전 확률 그대로.
+def _team_top11_avg(conn, team_id):
+    r = conn.execute("SELECT AVG(ovr) FROM (SELECT ovr FROM ai_players WHERE team_id=? ORDER BY ovr DESC LIMIT 11)",
+                     (team_id,)).fetchone()
+    return float(r[0]) if r and r[0] is not None else None
+
+
+def direct_apply_ceiling_ref(ctx=None):
+    """직접 지원 기준선 (값, 근거) — 근거 "offer"(받은 오퍼 최고 팀) / "ovr"(내 OVR). 스위치가 꺼졌거나 첫 입단 단계가
+    아니면 (None, None). ctx가 있으면 한 번만 계산해 둔다."""
+    from constants import DIRECT_APPLY_CEILING
+    if not DIRECT_APPLY_CEILING or direct_apply_scale(ctx) >= 1.0:
+        return None, None
+    if ctx is not None and "_ceil_ref" in ctx:
+        return ctx["_ceil_ref"]
+    p = get_player() or {}
+    my = float((ctx or {}).get("my_ovr") or p.get("ovr") or 0)
+    st = load_pending_offer_state()
+    best = None
+    conn = get_conn()
+    try:
+        vids = _VY.vids_fast(conn)
+        for o in ((st or {}).get("offers") or []):
+            tid = o.get("team_id")
+            if not tid or o.get("_zone") == "applied" or o.get("contract_kind") == "vyouth" or tid in vids:
+                continue
+            v = _team_top11_avg(conn, tid)
+            if v is not None and (best is None or v > best):
+                best = v
+    finally:
+        conn.close()
+    res = (best, "offer") if (best is not None and best > my) else (my, "ovr")
+    if ctx is not None:
+        ctx["_ceil_ref"] = res
+    return res
+
+
+def _direct_apply_ceiling_mult(team_id, ctx):
+    """기준선보다 강한 팀의 확률 배율(≤1) — 0.5^((팀 주전 11명 평균 − 기준선) ÷ DIRECT_APPLY_CEIL_HALF). 확률 하한
+    (DIRECT_APPLY_CEIL_FLOOR, 원래 확률이 그보다 낮으면 원래 확률)은 direct_apply_view가 건다."""
+    from constants import DIRECT_APPLY_CEIL_HALF
+    ref, _why = direct_apply_ceiling_ref(ctx)
+    if ref is None:
+        return 1.0
+    memo = ctx.setdefault("_t11", {}) if ctx is not None else {}
+    if team_id not in memo:
+        conn = get_conn()
+        try:
+            memo[team_id] = _team_top11_avg(conn, team_id)
+        finally:
+            conn.close()
+    t11 = memo[team_id]
+    if t11 is None or t11 <= ref:
+        return 1.0
+    return 0.5 ** ((t11 - ref) / float(DIRECT_APPLY_CEIL_HALF))
+
+
+def _vy_apply_view(team_id, ctx, p=None):
+    """[2026-12-06 신설, 신민용 요청: "직접 지원에서 유스팀(U-18 등)에도 지원"] 리그 밖 가상 유스 직접 지원 (확률, 막힘 사유).
+    자격은 유스 오퍼(my_youth._gen)와 같은 문(나이 단계·국내/해외 범위·유예·폐쇄·프로 경력 없음·자격선), 확률은 그 유스팀 안 내
+    위치(standout_mult)로: raw = 경계계수(line_ramp) × min(0.95, YOUTH_DIRECT_APPLY_K × 실력 배율), 최종 = min(DIRECT_APPLY_CAP,
+    raw × 범위 계수(국내 1 / 해외 같은 대륙 0.3 / 다른 대륙 0.1) × DIRECT_APPLY_SCALE). 같은 구단 1회 규칙은 성인과 같다."""
+    import my_youth as _MYV
+    from constants import (DIRECT_APPLY_CAP, DIRECT_APPLY_SCALE, YOUTH_DIRECT_APPLY_K, MYV_SCOPE, MYV_DOMESTIC_ONLY_MAX_AGE,
+                           MILITARY_STATUS_SERVING)
+    p = p or get_player() or {}
+    if not _MYV.on():
+        return 0.0, "youth"
+    if (p.get("military_status") or "") == MILITARY_STATUS_SERVING:
+        return 0.0, "youth"
+    y = (ctx or {}).get("_vy_apply")
+    if y is None:
+        conn = get_conn()
+        try:
+            cur = conn.cursor()
+            y = {"vts": _MYV.youth_teams(cur), "pools": {}, "rookie": _apply_reference_is_rookie()}
+        finally:
+            conn.close()
+        if ctx is not None:
+            ctx["_vy_apply"] = y
+    t = y["vts"].get(team_id)
+    if t is None or t["closed"]:
+        return 0.0, "youth_closed"
+    if not y["rookie"]:
+        return 0.0, "youth_pro"
+    age = int(p.get("age") or 0)
+    if not (_C_MYV("MYV_MIN_AGE") <= age < _C_MYV("MYV_END_AGE")):
+        return 0.0, "youth_age"
+    if team_id == (p.get("vy_team_id") or 0):
+        return 0.0, "youth_mine"
+    if t["grace"]:
+        return 0.0, "youth_grace"
+    stage = _MYV.stage_for_age(age, t["aff"])
+    if stage is None:
+        return 0.0, "youth_age"
+    nats = {p.get(k) for k in ("nationality", "nationality2", "nationality3", "nationality4") if p.get(k)}
+    dom = t["country"] in nats
+    if dom:
+        scope = MYV_SCOPE["domestic"]
+    elif age <= MYV_DOMESTIC_ONLY_MAX_AGE:
+        return 0.0, "age_foreign"
+    elif not _MYV._scouts_abroad(t["country"], t["cgrade"], t["tier"]):
+        return 0.0, "youth_scope"
+    else:
+        scope = MYV_SCOPE["same_continent" if t["cont"] == get_country_continent(p.get("nationality", "")) else "other"]
+    if team_id in _direct_applied_teams(p):
+        return 0.0, "applied"
+    pool = y["pools"].get(team_id)
+    if pool is None:
+        conn = get_conn()
+        try:
+            pool = y["pools"][team_id] = _MYV._pool(conn.cursor(), team_id)
+        finally:
+            conn.close()
+    ovr = int(p.get("ovr") or 0)
+    line = _MYV.same_age_line(pool, age, t["aff"])
+    if line is None:
+        return 0.0, "youth"
+    ramp = _MYV.line_ramp(ovr - line)
+    if ramp <= 0:
+        return 0.0, "youth"
+    mo, _n = _MYV.standout_mult(pool, age, t["aff"], ovr)
+    raw = ramp * min(0.95, YOUTH_DIRECT_APPLY_K * mo)
+    return min(DIRECT_APPLY_CAP, raw * scope * DIRECT_APPLY_SCALE), False
+
+
+def _C_MYV(name):
+    import constants as _Cx
+    return int(getattr(_Cx, name))
+
+
+def _vy_apply_offer(team_id, p, prob):
+    """가상 유스 직접 지원 성공 — 유스 오퍼 카드(contract_kind "vyouth", 고르면 join_youth)."""
+    import my_youth as _MYV
+    conn = get_conn()
+    try:
+        t = _MYV.youth_teams(conn.cursor()).get(team_id)
+    finally:
+        conn.close()
+    if t is None:
+        return None
+    age = int(p.get("age") or 0)
+    nats = {p.get(k) for k in ("nationality", "nationality2", "nationality3", "nationality4") if p.get(k)}
+    o = _MYV._youth_offer_dict(t, _MYV.stage_for_age(age, t["aff"]) or "U-18", t["country"] in nats,
+                               _MYV._level(t["country"], t["cgrade"], t["tier"]))
+    o["_applied"] = True
+    o["join_prob"] = prob
+    return o
 
 
 def _youth_lowest_apply_block(team_id, ctx=None):
@@ -29274,6 +29557,18 @@ def apply_to_team(team_id):
             return False, 0.0, None
     except ImportError:
         pass
+
+    # [2026-12-06 신설] 리그 밖 가상 유스 직접 지원 — 막힘이면 시도 소모 없이 거절, 성공하면 유스 오퍼 카드.
+    if _VY.is_virtual(None, team_id, _VY.vids_fast()):
+        _ctx_vy = get_apply_player_context()
+        prob, blocked = direct_apply_view(team_id, _ctx_vy, p)
+        if blocked:
+            return False, 0.0, None
+        _record_direct_apply_team(team_id, fresh=not (p.get("apply_attempts_used") or 0))
+        update_player(apply_attempts_used=p.get("apply_attempts_used", 0) + 1)
+        if random.random() >= prob:
+            return False, prob, None
+        return True, prob, _vy_apply_offer(team_id, p, prob)
 
     # [2026-11-18, DIRECT_APPLY_HARDER] 판정 확률 = 화면 표시 확률(direct_apply_view). 협상 기준은 기존 확률(raw) 그대로.
     _ctx_ap = get_apply_player_context()
@@ -29387,16 +29682,17 @@ def contract_period_text(years: int, extra_months: int = 0) -> str:
     return f"{years}년"
 
 
-def _calc_contract_years(age: int, tier: int, country: str = None) -> int:
+def _calc_contract_years(age: int, tier: int, country: str = None, rng=None) -> int:
     """[2026-07 밸런스 조정] 계약 기간이 나이/티어에만 좌우되고 나라(리그 재정
     수준)는 전혀 반영하지 않고 있었다 — EPL이든 최빈국 변방 리그든 유망주
     계약 길이 분포가 완전히 동일했다(신민용 지적). 재정이 넉넉한 리그일수록
     유망주를 장기계약으로 붙잡아두려는 유인이 크고, 반대로 재정이 빠듯한
     나라는 방출/이탈 유연성을 위해 단기계약을 선호하는 경향을 반영한다.
     country를 안 넘기면(기존 호출부 호환) 완전히 기존과 동일하게 동작한다."""
-    if age <= 22:   base = random.choices([3,4,5], weights=[20,40,40])[0]
-    elif age <= 29: base = random.choices([3,4],   weights=[40,60])[0]
-    elif age <= 32: base = random.choices([1,2],   weights=[40,60])[0]
+    _r = rng or random   # [2026-12-04] 오퍼 창 카드 전용 난수(offer_rng) — 없으면 예전과 같이 공용 random
+    if age <= 22:   base = _r.choices([3,4,5], weights=[20,40,40])[0]
+    elif age <= 29: base = _r.choices([3,4],   weights=[40,60])[0]
+    elif age <= 32: base = _r.choices([1,2],   weights=[40,60])[0]
     else:           base = 1
     if tier == 1 and age >= 28: base = max(1, base - 1)
 
@@ -29408,7 +29704,7 @@ def _calc_contract_years(age: int, tier: int, country: str = None) -> int:
             base = max(1, base - 1)
         elif wealth >= 0.9 and age <= 22:
             # 최상위 부유 리그 — 유망주를 장기계약으로 조기에 묶어두는 경향
-            if random.random() < 0.3:
+            if _r.random() < 0.3:
                 base = min(5, base + 1)
     # [2026-10 신민용 확정] 미필 한국 선수 × 해외 구단 → 30세 시즌까지만(예: 29세면 5년 → 2년).
     if country:
@@ -29447,12 +29743,13 @@ def _negotiation_attempts_weights(prob: float):
     return counts, weights
 
 
-def roll_negotiation_attempts(prob: float) -> int:
+def roll_negotiation_attempts(prob: float, rng=None) -> int:
     """[2026-08 신설] 오퍼 하나당 협상(연봉·기간 공통) 시도 횟수를 그
     오퍼의 실제 입단 성공확률(join_prob) 기반으로 굴린다. 연봉/기간은
     각각 독립적으로 호출해서 별개의 시도 횟수를 갖는다."""
     counts, weights = _negotiation_attempts_weights(prob)
-    return random.choices(counts, weights=weights)[0]
+    # [2026-12-04] rng = 오퍼 창 카드 전용 난수(offer_rng). 없으면 예전과 같이 공용 random.
+    return (rng or random).choices(counts, weights=weights)[0]
 
 
 def negotiation_success_prob(prob: float) -> float:
@@ -30430,6 +30727,11 @@ def evaluate_offer_decision(p, offer, competing_offer_count=1, request_mult=1.0)
     if transfer_request_reeval_active(p, cur_year):
         from constants import TRANSFER_REQ_REEVAL_MIN_ACCEPT_MULT
         min_accept_mult *= TRANSFER_REQ_REEVAL_MIN_ACCEPT_MULT
+    # [2026-12] 일반 이적 요청 승인(이적 명단) 기간엔 거절 오퍼 재요청과 같은 배율(비핵심 0.95 / 핵심 0.98).
+    # 거절 오퍼 재요청(request_mult < 1)과 겹치면 한 번만 곱한다.
+    if request_mult == 1.0 and transfer_listing_active(p):
+        from constants import TRANSFER_REQ_MULT_NONCORE, TRANSFER_REQ_MULT_CORE, TRANSFER_REQ_CORE_IMPORTANCE
+        request_mult = TRANSFER_REQ_MULT_CORE if importance >= TRANSFER_REQ_CORE_IMPORTANCE else TRANSFER_REQ_MULT_NONCORE
     if request_mult != 1.0:
         min_accept_mult *= request_mult
     min_accept = base_fee * min_accept_mult
@@ -30973,6 +31275,15 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
     cur_year = st["current_year"]
     cur_week = st["current_week"]
 
+    # [2026-12-04 신설, 신민용 확정 ③] 가상 유스 소속·이동 대기 중 성인팀(1군·산하팀) 입단 — 유스 소속을 끝내고,
+    # 외부 구단이면 마지막 유스 구단에 육성 보상금을 자동 기록(원 소속 수락 판단·난수 없음). 유스와 무관하면 아무 일 없음.
+    try:
+        import my_youth as _MYV
+        _MYV.on_leave_for_team(p, team_id, cur_year, cur_week)
+        p = get_player() or p
+    except Exception as _e:
+        add_log(f"[유스 이탈 처리 오류] {_e}", "event", cur_year, cur_week)
+
     # 이전 팀 커리어 기록 확정 (end_year=0인 항목 닫기)
     if p and p.get("current_team_id") and p["current_team_id"] != team_id:
         prev_tid = p["current_team_id"]
@@ -31348,6 +31659,7 @@ def request_transfer() -> dict:
         _req_penalty = round(_req_penalty * _pe_req["transfer_rel_penalty_mult"])
     rel = max(0, p.get("manager_relation", 50) - _req_penalty)
     update_player(manager_relation=rel)
+    _note_request_rel_drop(p.get("manager_relation", 50), rel)   # [2026-12] 요청으로 떨어진 몫 기록(승인 확률엔 미반영)
     add_log(f"📣 이적 요청 — {_tname} 이적을 공식 요청했습니다. 감독과의 관계가 악화됐다. (관계 {rel})", "event")
     # 같은 구단 3시즌 안 두 번째 요청이면 보유 의향 재평가(×0.95)가 켜진다 — 아래 재판정에 바로 반영된다.
     _st_rq = get_state() or {}
@@ -31390,6 +31702,192 @@ def request_transfer() -> dict:
             "msg": f"구단이 이적 요청을 받아들였습니다 — {_tname} 이적이 예약됐습니다.\r\n{_msg_pen}"}
 
 
+# ── [2026-12 신설, 신민용 확정] 일반 이적 요청(오퍼 없이) — constants.TRANSFER_LIST_* 참고 ──────────
+# 기록은 club_sale_intent_json["listing"] 한 칸: {"tid", "req_year", "req_week", "result"("approved"/"denied"),
+# "prob", "role", "win_year", "win_start", "win_end", "win_zone"}. 다른 구단으로 옮기면(tid 불일치) 효력이 없다.
+_OFFER_ZONE_LABEL = {0: "프리시즌", 1: "겨울", 2: "시즌 종료 후"}
+
+
+def _next_offer_window(year, week):
+    """요청 주 이후 처음 시작하는 오퍼 구간 — (연도, 시작 주, 끝 주, 구간 번호). 지금이 구간 안이어도 그 다음 구간."""
+    from constants import OFFER_ZONES
+    w, y = int(week or 0), int(year or 0)
+    for i, (zs, ze) in enumerate(OFFER_ZONES):
+        if zs > w:
+            return y, zs, ze, i
+    zs, ze = OFFER_ZONES[0]
+    return y + 1, zs, ze, 0
+
+
+def offer_window_label(year, zone_idx):
+    return f"{int(year)}년 {_OFFER_ZONE_LABEL.get(int(zone_idx), '')} 이적 시장"
+
+
+def _transfer_listing(p):
+    """지금 소속 구단에 대한 일반 이적 요청 기록(dict) 또는 None."""
+    d = _club_sale_intent(p).get("listing") or {}
+    if not d or int(d.get("tid") or 0) != int((p or {}).get("current_team_id") or 0):
+        return None
+    return d
+
+
+def _listing_phase(d, year, week):
+    """승인 기록의 단계 — "pending"(목표 이적 시장 전) / "active"(그 구간 안) / "expired"(지남)."""
+    try:
+        now = (int(year), int(week))
+        if now < (int(d["win_year"]), int(d["win_start"])):
+            return "pending"
+        if now <= (int(d["win_year"]), int(d["win_end"])):
+            return "active"
+    except Exception:
+        pass
+    return "expired"
+
+
+def transfer_listing_active(p=None, year=None, week=None) -> bool:
+    """승인된 이적 명단 등록이 지금 효과를 내는가(요청 뒤 첫 이적 시장 구간 안·같은 구단)."""
+    from constants import TRANSFER_LIST_ENABLED
+    if not TRANSFER_LIST_ENABLED:
+        return False
+    p = p or get_player() or {}
+    d = _transfer_listing(p)
+    if not d or d.get("result") != "approved":
+        return False
+    if year is None or week is None:
+        st = get_state() or {}
+        year = st.get("current_year") if year is None else year
+        week = st.get("current_week") if week is None else week
+    return _listing_phase(d, year, week) == "active"
+
+
+def transfer_listing_approve_prob(p=None):
+    """구단이 이적 명단 등록을 승인할 확률과 내역. 감독 관계는 이적 요청으로 떨어진 몫을 되돌린 값으로 본다
+    (이번 요청 페널티도 판정 뒤에 적용 — _note_request_rel_drop / _request_rel_drop)."""
+    from constants import (TRANSFER_LIST_APPROVE_BY_ROLE, TRANSFER_LIST_APPROVE_DEFAULT, TRANSFER_LIST_CONTRACT_BONUS,
+                           TRANSFER_LIST_REL_PER_POINT, TRANSFER_LIST_REPEAT_BONUS, TRANSFER_LIST_PROB_CLAMP,
+                           TRANSFER_REQ_REEVAL_WINDOW_YEARS)
+    p = p or get_player() or {}
+    tid = int(p.get("current_team_id") or 0)
+    st = get_state() or {}
+    cy = int(st.get("current_year") or p.get("current_year") or 0)
+    try:
+        role = my_offer_role(tid, p) if tid else ""
+    except Exception:
+        role = ""
+    base = TRANSFER_LIST_APPROVE_BY_ROLE.get(role, TRANSFER_LIST_APPROVE_DEFAULT)
+    _ce = int(p.get("contract_end_year") or 0)
+    remain = (_ce - cy) if (_ce and cy) else None
+    c_bonus = TRANSFER_LIST_CONTRACT_BONUS.get(max(0, remain), 0.0) if remain is not None else 0.0
+    rel = int(p.get("manager_relation", 50) or 0)
+    # [2026-12 신민용 확정 — 차단안] 이적 요청으로 떨어진 관계는 빼고 본다(요청 전 기준 관계). 경기·훈련 등 다른 이유의
+    # 변화는 그대로 반영된다(관계 변화가 가산식이라 실제 관계 + 요청 하락 누적 = 요청이 없었을 때의 관계).
+    _drop = _request_rel_drop(p)
+    rel_used = min(100, rel + _drop)
+    r_bonus = (50 - rel_used) * TRANSFER_LIST_REL_PER_POINT
+    lo = cy - (TRANSFER_REQ_REEVAL_WINDOW_YEARS - 1)
+    prior = 0
+    for it in _club_sale_intent(p).get("req") or []:
+        try:
+            if int(it[1]) == tid and int(it[0]) >= lo:
+                prior += 1
+        except Exception:
+            continue
+    rep_bonus = TRANSFER_LIST_REPEAT_BONUS if prior >= 1 else 0.0
+    prob = max(TRANSFER_LIST_PROB_CLAMP[0], min(TRANSFER_LIST_PROB_CLAMP[1], base + c_bonus + r_bonus + rep_bonus))
+    return prob, {"role": role, "base": base, "contract_remain": remain, "contract_bonus": c_bonus,
+                  "relation": rel, "relation_request_drop": _drop, "relation_used": rel_used,
+                  "relation_bonus": r_bonus, "prior_requests": prior, "repeat_bonus": rep_bonus}
+
+
+def transfer_listing_status(p=None) -> dict:
+    """[2026-12] 이적 요청 창이 보여줄 일반 이적 요청 상태 — UI와 엔진 판정 일치용.
+    반환: {"state": "none"|"pending"|"active"|"expired"|"denied", "listing": dict|None, "can_request": bool,
+           "reason": str, "window_label": str}"""
+    from constants import TRANSFER_LIST_ENABLED
+    p = p or get_player() or {}
+    st = get_state() or {}
+    cy, cw = int(st.get("current_year") or 0), int(st.get("current_week") or 0)
+    d = _transfer_listing(p)
+    if not d:
+        state = "none"
+    elif d.get("result") == "denied":
+        state = "denied"
+    else:
+        state = _listing_phase(d, cy, cw)
+    wl = offer_window_label(d["win_year"], d["win_zone"]) if (d and d.get("win_year")) else ""
+    ok, why = True, ""
+    br = transfer_request_block_reason(p)
+    if not TRANSFER_LIST_ENABLED:
+        ok, why = False, "일반 이적 요청이 꺼져 있습니다."
+    elif br:
+        ok, why = False, br
+    elif d and int(d.get("req_year") or 0) == cy:
+        ok, why = False, ("이번 시즌에는 이미 이적을 요청했습니다. 다음 시즌부터 다시 요청할 수 있습니다."
+                          if state != "denied" else
+                          "이번 시즌 요청을 구단이 거절했습니다. 다음 시즌부터 다시 요청할 수 있습니다.")
+    elif d and d.get("result") == "approved" and state in ("pending", "active"):
+        ok, why = False, f"이미 이적 명단에 올라 있습니다({wl})."
+    return {"state": state, "listing": d, "can_request": ok, "reason": why, "window_label": wl}
+
+
+def request_transfer_listing() -> dict:
+    """[2026-12 신설, 신민용 확정] 일반 이적 요청 — 오퍼 없이 구단에 이적을 요청한다. 구단이 이적 명단 등록을
+    승인하거나 거절한다(확률 = transfer_listing_approve_prob). 승인·거절 모두 감독 관계 하락, 같은 구단 요청 기록에
+    남는다(3시즌 안 두 번째부터 기존 보유 의향 재평가). 반환: {"ok", "approved", "msg", "manager_relation"}"""
+    from constants import TRANSFER_REQUEST_REL_PENALTY
+    p = get_player()
+    if not p:
+        return {"ok": False, "approved": False, "msg": "선수 정보가 없습니다.", "manager_relation": 0}
+    stt = transfer_listing_status(p)
+    if not stt["can_request"]:
+        return {"ok": False, "approved": False, "msg": stt["reason"], "manager_relation": p.get("manager_relation", 50)}
+    st = get_state() or {}
+    cy, cw = int(st.get("current_year") or 0), int(st.get("current_week") or 0)
+    tid = int(p.get("current_team_id") or 0)
+    prob, det = transfer_listing_approve_prob(p)          # 요청 전 관계·요청 기록으로 판정
+    try:
+        from database import get_world_salt
+        _salt = get_world_salt()
+    except Exception:
+        _salt = 0
+    approved = random.Random(f"{_salt}:{cy}:{cw}:{tid}:transfer_list").random() < prob
+
+    _pe = PERSONALITY_EFFECTS.get(p.get("personality", ""), {})
+    _pen = TRANSFER_REQUEST_REL_PENALTY
+    if "transfer_rel_penalty_mult" in _pe:
+        _pen = round(_pen * _pe["transfer_rel_penalty_mult"])
+    rel = max(0, p.get("manager_relation", 50) - _pen)
+    update_player(manager_relation=rel)
+    _note_request_rel_drop(p.get("manager_relation", 50), rel)   # 요청으로 떨어진 몫 기록(아래 승인 확률엔 미반영)
+    _tname = ""
+    try:
+        _r = get_conn().execute("SELECT name FROM teams WHERE id=?", (tid,)).fetchone()
+        _tname = _r["name"] if _r else ""
+    except Exception:
+        pass
+    add_log(f"📣 이적 요청 — {_tname}에 이적을 공식 요청했습니다. 감독과의 관계가 악화됐다. (관계 {rel})", "event")
+    _until = _note_transfer_request(get_player() or p, cy)     # 같은 구단 요청 기록(거절 오퍼 요청과 합산)
+    if _until:
+        add_log(f"📋 구단이 당신의 보유 의향을 재평가합니다 — 반복된 이적 요청으로 {_until}년까지 "
+                f"이적 제안을 받아들이는 문턱이 낮아집니다.", "event")
+    wy, ws, we, wz = _next_offer_window(cy, cw)
+    d = _club_sale_intent(get_player() or p)                     # _note_transfer_request가 저장한 뒤 다시 읽는다
+    d["listing"] = {"tid": tid, "req_year": cy, "req_week": cw, "result": "approved" if approved else "denied",
+                    "prob": round(prob, 4), "role": det.get("role", ""),
+                    "win_year": wy, "win_start": ws, "win_end": we, "win_zone": wz}
+    _save_club_sale_intent(d)
+    _msg_pen = f"감독 관계가 {_pen} 하락했습니다."
+    wl = offer_window_label(wy, wz)
+    if approved:
+        add_log(f"📝 구단이 이적 요청을 받아들여 당신을 이적 명단에 올렸습니다 — {wl}에 다른 구단의 관심이 늘어납니다.",
+                "news")
+        return {"ok": True, "approved": True, "manager_relation": rel,
+                "msg": f"구단이 이적 명단 등록을 승인했습니다 — {wl}에 적용됩니다.\r\n{_msg_pen}"}
+    add_log(f"🚫 구단이 이적 요청을 거절했습니다 — {_tname}에 남습니다. 다음 시즌부터 다시 요청할 수 있습니다.", "news")
+    return {"ok": True, "approved": False, "manager_relation": rel,
+            "msg": f"구단이 이적 요청을 거절했습니다. 현 소속팀에 남습니다.\r\n{_msg_pen}"}
+
+
 # ── [2026-11-20 신설, 신민용+GPT 확정] 구단 매각 의향: 이적 요청 재평가 · 고가 매각 검토 ──────────
 # 판매 추진(_calc_sale_push_score — 구단이 정리하려고 압박하는 시스템)과 완전히 분리된 두 장치.
 #   ① 이적 요청 재평가: 같은 구단에서 3시즌 안 두 번째 요청 → 요청 시즌+다음 시즌 동안 오퍼 승인 최소
@@ -31407,6 +31905,33 @@ def _club_sale_intent(p):
 
 def _save_club_sale_intent(d):
     update_player(club_sale_intent_json=json.dumps(d, ensure_ascii=False))
+
+
+def _note_request_rel_drop(rel_before, rel_after):
+    """[2026-12 신설, 신민용 확정] 이적 요청(일반·거절 오퍼 재요청)으로 실제로 떨어진 감독 관계를 지금 소속 구단 기준으로
+    누적 기록한다(club_sale_intent_json["req_rel"] = {"tid", "pts"}). 일반 이적 요청 승인 확률은 이 몫을 되돌린 관계로
+    본다 — 요청의 대가(관계 하락)를 승인 확률 상승으로 돌려받지 못하게. 실제 감독 관계 수치는 그대로 둔다."""
+    drop = max(0, int(rel_before or 0) - int(rel_after or 0))
+    if drop <= 0:
+        return
+    p = get_player() or {}
+    tid = int(p.get("current_team_id") or 0)
+    if not tid:
+        return
+    d = _club_sale_intent(p)
+    rr = d.get("req_rel") or {}
+    pts = int(rr.get("pts") or 0) if int(rr.get("tid") or 0) == tid else 0
+    d["req_rel"] = {"tid": tid, "pts": pts + drop}
+    _save_club_sale_intent(d)
+
+
+def _request_rel_drop(p):
+    """지금 소속 구단에서 이적 요청으로 떨어진 감독 관계 누적치(없으면 0)."""
+    rr = _club_sale_intent(p).get("req_rel") or {}
+    try:
+        return int(rr.get("pts") or 0) if int(rr.get("tid") or 0) == int((p or {}).get("current_team_id") or 0) else 0
+    except Exception:
+        return 0
 
 
 def _note_transfer_request(p, cur_year):

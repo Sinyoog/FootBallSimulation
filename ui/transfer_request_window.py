@@ -4,14 +4,28 @@ center_panel의 "📣 이적 요청" 버튼(임대 신청 옆)이 이 창을 연
 상태를 그대로 보여주고 제출만 전달한다. 규칙은 전부 엔진(game_engine.transfer_request_status / request_transfer):
   · 내가 수락한 오퍼를 원 소속 구단이 거절했을 때만, 그 오퍼 1건에 1번, 같은 오퍼 창 안에서만 낼 수 있다.
   · 구단은 거절했던 그 오퍼(금액·조건 그대로)를 다시 판단한다. 다시 거절되면 잔류.
+[2026-12 추가, 신민용 확정] 일반 이적 요청 — 거절된 오퍼가 없을 때 이 창에서 오퍼 없이 이적을 요청한다
+(game_engine.transfer_listing_status / request_transfer_listing). 구단이 승인하면 다음 이적 시장 동안 이적 명단에
+오른다. 거절된 오퍼가 있으면 그 재요청 화면이 먼저 나온다(두 경로는 독립, 요청 기록·감독 관계 규칙은 공통).
 
 어려움 난이도: 구단 최소 요구액은 숨긴다(정확한 판정 수치라서 — 다른 화면의 정보 제한과 같은 취지).
 """
 from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame
 from PyQt6.QtCore import Qt
 
-from game_engine import (get_player, is_hard_mode, fmt_money, transfer_request_status, request_transfer)
-from constants import TRANSFER_REQUEST_REL_PENALTY
+from game_engine import (get_player, is_hard_mode, fmt_money, transfer_request_status, request_transfer,
+                         transfer_listing_status, request_transfer_listing, transfer_listing_approve_prob)
+from constants import TRANSFER_REQUEST_REL_PENALTY, TRANSFER_LIST_INTEREST_MULT
+
+
+def _chance_word(prob):
+    if prob < 0.2:
+        return "낮음"
+    if prob < 0.5:
+        return "보통"
+    if prob < 0.75:
+        return "높음"
+    return "매우 높음"
 
 
 def transfer_button_label(p=None):
@@ -19,6 +33,13 @@ def transfer_button_label(p=None):
     st = transfer_request_status(p)
     r = st["refused"]
     if not r:
+        if st["block_reason"]:
+            return "📣 이적 요청"
+        ls = transfer_listing_status(p)
+        if ls["state"] in ("pending", "active"):
+            return "📣 이적 요청 (명단 등록)"
+        if ls["state"] == "denied" and not ls["can_request"]:
+            return "📣 이적 요청 (거절됨)"
         return "📣 이적 요청"
     res = r.get("result") or ""
     if res == "approved":
@@ -36,7 +57,10 @@ def transfer_button_state(p=None):
         return False, st["block_reason"]
     if st["can_submit"]:
         return True, "구단이 거절한 오퍼에 대해 이적을 공식 요청할 수 있습니다."
-    return True, st["reason"]
+    ls = transfer_listing_status(p)
+    if ls["can_request"]:
+        return True, "오퍼가 없어도 구단에 이적을 요청할 수 있습니다."
+    return True, ls["reason"] or st["reason"]
 
 
 class TransferRequestDialog(QDialog):
@@ -130,7 +154,7 @@ class TransferRequestDialog(QDialog):
         elif r:
             self._build_refused(r, st)
         else:
-            self._build_idle()
+            self._build_general()
         if err:
             self._note(f"⚠ {err}", "#ff8866")
 
@@ -138,6 +162,59 @@ class TransferRequestDialog(QDialog):
         self._header("📣 이적 요청")
         self._note(f"⚠ {why}", "#ff8866")
         self._buttons([("닫기", "", self.accept, True)])
+
+    def _build_general(self):
+        """[2026-12] 일반 이적 요청(오퍼 없이) — 상태별 화면."""
+        p = get_player() or {}
+        ls = transfer_listing_status(p)
+        d = ls["listing"] or {}
+        if ls["state"] in ("pending", "active") and d.get("result") == "approved":
+            self._header("📝 이적 명단에 올라 있습니다")
+            self._note(f"구단이 이적 요청을 받아들였습니다. {ls['window_label']} 동안 적용됩니다"
+                       + (" — 지금 적용 중입니다." if ls["state"] == "active" else "."), "#bbb")
+            self._note(f"· 다른 구단의 관심이 늘어납니다(×{TRANSFER_LIST_INTEREST_MULT:.2f}).", "#bbb")
+            self._note("· 오퍼를 꺼 두었어도 그 이적 시장에는 오퍼가 옵니다.", "#bbb")
+            self._note("· 구단이 제안을 받아들이는 최소 요구액이 조금 낮아집니다.", "#bbb")
+            self._note("※ 오퍼가 오지 않으면 그대로 잔류하고, 그 이적 시장이 끝나면 명단 등록도 끝납니다.")
+            self._buttons([("닫기", "", self.accept, True)])
+            return
+        if ls["state"] == "denied" and not ls["can_request"]:
+            self._header("🚫 구단이 이적 요청을 거절했습니다")
+            self._note("현 소속팀에 남습니다.", "#bbb")
+            self._note(f"⚠ {ls['reason']}", "#ff8866")
+            self._buttons([("닫기", "", self.accept, True)])
+            return
+        self._header("📣 이적 요청")
+        self._note("오퍼가 없어도 구단에 이적을 요청할 수 있습니다. 구단이 받아들이면 다음 이적 시장 동안 이적 "
+                   "명단에 올라 다른 구단의 관심이 늘어나고, 오퍼를 꺼 두었어도 오퍼가 옵니다.", "#bbb")
+        self._note(f"· 요청하면 구단의 승인 여부와 관계없이 감독 관계가 약 {TRANSFER_REQUEST_REL_PENALTY} 떨어집니다.", "#bbb")
+        self._note("· 팀 내 비중이 클수록 잘 보내주지 않습니다. 계약이 얼마 남지 않았거나 감독과 사이가 나쁘면 "
+                   "보내줄 가능성이 커집니다(이적 요청 때문에 나빠진 관계는 제외).", "#bbb")
+        self._note("· 시즌당 1번만 요청할 수 있고, 거절되면 다음 시즌까지 다시 요청할 수 없습니다.", "#bbb")
+        self._note("· 같은 구단에서 3시즌 안에 두 번째 요청이면 구단이 보유 의향을 재평가합니다.", "#bbb")
+        self._note("※ 다른 구단 오퍼를 수락했는데 구단이 거절하면, 그 오퍼에 대한 재요청은 이 창에서 따로 할 수 있습니다.")
+        if ls["can_request"]:
+            try:
+                prob, det = transfer_listing_approve_prob(p)
+                _txt = f"구단이 보내줄 가능성: {_chance_word(prob)}"
+                if not is_hard_mode():
+                    _txt += f" (약 {round(prob * 100)}%"
+                    if det.get("role"):
+                        _txt += f", 현재 역할 {det['role']}"
+                    _txt += ")"
+                self._note(_txt, "#ffcc33")
+            except Exception as _e:
+                print("이적 요청 가능성 계산 오류:", _e)
+        elif ls["reason"]:
+            self._note(f"⚠ {ls['reason']}", "#ff8866")
+
+        def _submit():
+            res = request_transfer_listing()
+            if not res.get("ok"):
+                self._error = res.get("msg", "")
+            self._build()
+        self._buttons([("📣 이적 요청 제출", "dlgOk", _submit, ls["can_request"]),
+                       ("닫기", "", self.accept, True)])
 
     def _build_idle(self):
         self._header("📣 이적 요청")

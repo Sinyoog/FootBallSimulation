@@ -683,7 +683,14 @@ class RetireWindow(QDialog):
     # ── 테이블 헬퍼 ──────────────────────────────────
 
     def _team_table(self, entries):
-        if not entries:
+        # [2026-12-04 ③] 가상 유스 경력(my_youth_history, 조회만)을 프로 경력 사이에 시작 시점 순으로 — 커리어 창과
+        # 같은 함수(my_youth.career_youth_rows·merge_order·youth_row_values·comp_note). career_entries는 그대로.
+        import my_youth as _MYV
+        try:
+            _yrows = _MYV.career_youth_rows()
+        except Exception:
+            _yrows = []
+        if not entries and not _yrows:
             lbl = QLabel("기록 없음"); lbl.setStyleSheet("color:#555;")
             return lbl
 
@@ -739,7 +746,9 @@ class RetireWindow(QDialog):
             sw = e.get("start_week", 1); ew = e.get("end_week", 0)
             return sy == ey and (ew - sw) <= 4
         visible = [e for e in entries if not _is_empty_short(e)]
-        tbl  = self._make_table(len(visible), cols)
+        _order = _MYV.merge_order(visible, _yrows)
+        _rowpos = {i: r for r, (k, i) in enumerate(_order) if k == "pro"}
+        tbl  = self._make_table(len(_order), cols)
         # [2026-08 신설, 15순위 연장 — 신민용 리포트: "career_window.py엔
         # 나이가 적혀있는데 retire_window.py엔 안 적혀있다"] career_window
         # 의 _team_tab과 완전히 같은 계산(birth_year 기준) — 은퇴한 선수라
@@ -934,6 +943,9 @@ class RetireWindow(QDialog):
                 if _total_teams:
                     rank_disp = f"{e.get('team_rank',0)}위/{_total_teams}팀"
 
+            _cn = _MYV.comp_note(e, _yrows)   # [2026-12-04 ③] 유스에서 온 프로 입단이면 육성 보상금(표시만)
+            if _cn:
+                t_type = f"{t_type} · {_cn}"
             vals = ([period, age_str, pos,
                      country_str,
                      league_str,
@@ -946,10 +958,15 @@ class RetireWindow(QDialog):
                        (str(e.get("red_cards", 0)) if e.get("red_cards", 0) else "—"),
                        c_str, t_type])
             for j, v in enumerate(vals):
-                self._set_item(tbl, i, j, v)
+                self._set_item(tbl, _rowpos[i], j, v)
+        _cy = get_state().get("current_year", 0)
+        for _r, (_k, _i) in enumerate(_order):
+            if _k == "youth":
+                for j, v in enumerate(_MYV.youth_row_values(_yrows[_i], cols, _mypos, _cy)):
+                    self._set_item(tbl, _r, j, v)
         tbl.resizeColumnsToContents()
         tbl.resizeRowsToContents()
-        tbl.setFixedHeight(30 + min(len(visible), 7) * 28)
+        tbl.setFixedHeight(30 + min(len(_order), 7) * 28)
         return tbl
 
     def _injury_table(self, injuries):

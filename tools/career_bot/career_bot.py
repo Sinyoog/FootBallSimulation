@@ -32,6 +32,17 @@ random.seed(SEED)
 import game_engine as ge
 import intl_engine
 import my_loan as ml
+try:
+    import my_youth as MYV
+except ImportError:
+    MYV = None
+try:
+    import offer_rng as OFFER_RNG          # [2026-12-04] 새 코드에만 있음
+except ImportError:
+    OFFER_RNG = None
+if os.environ.get("BOT_MYV_E") not in (None, ""):
+    import constants as _Cm
+    _Cm.MYV_EXPOSURE_E = float(os.environ["BOT_MYV_E"])   # 유스 노출 효과 켬/끔(검증 3)
 from constants import OFFER_ZONES, DAYS_PER_WEEK, get_country_league_grade, get_league_grade
 
 # 화면의 그날 경기 조회(center_panel._get_match_for_day)를 소스에서 그대로 떼어 쓴다 — 일정 구성이 화면과 같아지게.
@@ -118,17 +129,44 @@ def fixed26_violations(c):
     return out
 
 
+def _prob_fn(offers):
+    return lambda i: (offers[i].get("join_prob") if offers[i].get("join_prob") is not None
+                      else ge.calc_apply_success_prob(offers[i].get("team_id"))[0])
+
+
+def _old_global_draws(offers, age, prob):
+    """예전 OfferWindow가 성인 카드에 쓰던 공용 난수 소비(협상 횟수 → 계약 기간 → 기간 협상 횟수)를 같은 순서로."""
+    adult = [i for i, o in enumerate(offers) if not (MYV and hasattr(MYV, "youth_section") and MYV.youth_section(o))]
+    a = {i: ge.roll_negotiation_attempts(prob(i)) for i in adult}
+    y = {i: ge._calc_contract_years(age, offers[i].get("tier", 3), offers[i].get("country")) for i in adult}
+    b = {i: ge.roll_negotiation_attempts(prob(i)) for i in adult}
+    return a, y, b
+
+
 def offer_window_ctor_random(offers):
-    """ui/offer_window.OfferWindow.__init__(restore 없음)의 난수 소비를 같은 순서로 — 협상 횟수 → 계약 기간 → 기간 협상 횟수."""
-    neg_used = {i: ge.roll_negotiation_attempts(o.get("join_prob") if o.get("join_prob") is not None
-                                                else ge.calc_apply_success_prob(o.get("team_id"))[0])
-                for i, o in enumerate(offers)}
+    """ui/offer_window.OfferWindow.__init__(restore 없음)의 난수 처리를 화면과 같게.
+    [2026-12-04] 새 코드(offer_rng 있음): 카드 키를 박고 카드 전용 난수로 굴린다(공용 random 소비 0).
+      BOT_CTL_OLD_DRAWS=1(대조군): 그 뒤 예전 창이 성인 카드에 쓰던 만큼 공용 난수를 추가로 소비(값은 버림).
+    예전 코드: 화면과 같은 순서로 공용 random 소비(유스 구역 카드는 예전 my_youth 격리 함수)."""
     p_now = ge.get_player() or {}
-    years = [ge._calc_contract_years(p_now.get("age", 17), o.get("tier", 3), o.get("country")) for o in offers]
-    years_used = {i: ge.roll_negotiation_attempts(o.get("join_prob") if o.get("join_prob") is not None
-                                                  else ge.calc_apply_success_prob(o.get("team_id"))[0])
-                  for i, o in enumerate(offers)}
-    return neg_used, years, years_used
+    age = p_now.get("age", 17)
+    prob = _prob_fn(offers)
+    if OFFER_RNG is not None:
+        OFFER_RNG.stamp(offers)
+        res = OFFER_RNG.window_rolls(offers, age, prob)
+        if os.environ.get("BOT_CTL_OLD_DRAWS") == "1":
+            _old_global_draws(offers, age, prob)
+        return res
+    if MYV is not None and hasattr(MYV, "rolls_attempts"):
+        return (MYV.rolls_attempts(offers, prob, "neg"), MYV.rolls_years(offers, age),
+                MYV.rolls_attempts(offers, prob, "yrs"))
+    a, y, b = _old_global_draws(offers, age, prob)
+    return a, [y[i] for i in range(len(offers))], b
+
+
+def card_values(offers, neg_used, years, years_used):
+    return [dict(tid=o.get("team_id"), kind=o.get("contract_kind") or "", zone=o.get("_zone") or "",
+                 neg=neg_used.get(i), cy=years[i], yrs=years_used.get(i)) for i, o in enumerate(offers)]
 
 
 def bot_renew(p):
@@ -183,6 +221,7 @@ def auto_offer(week):
         ge.reject_high_value_sale(hv)
         rec["hv_rejected"] = hv.get("team_id")
     neg_used, years, years_used = offer_window_ctor_random(offers)
+    rec["cards"] = card_values(offers, neg_used, years, years_used)
     ge.save_pending_offer_state(kind="auto_offer", title="✈ 오퍼", force_select=False, grid=True, apply_slots=0,
                                 offers=offers, offer_salaries=[o["salary"] for o in offers], neg_used=neg_used,
                                 neg_failed=set(), applied_count=0, offer_years=years, years_used=years_used,
@@ -214,11 +253,90 @@ def fa_join():
                offers=[offer_summary(o) for o in offers])
     if offers:
         neg_used, years, years_used = offer_window_ctor_random(offers)
+        rec["cards"] = card_values(offers, neg_used, years, years_used)
         chosen = dict(offers[0]); chosen["contract_years"] = years[0]
         ge.clear_pending_offer_state()
         ge.join_team(chosen["team_id"], chosen["salary"], transfer_type="입단", offer=chosen)
         rec["decision"] = "join"
     LOG["windows"].append(rec)
+
+
+def youth_window():
+    """[2026-12-04 유스 흐름 통합 검증] 유스 소속 선수의 프리시즌 1주차 처리 — 화면과 같은 흐름.
+      새 코드(my_youth.auto_window_offers 있음): center_panel._show_youth_offer — ① 자기 구단 제안 ② 성인 ③ 다른 유스
+        (오퍼 OFF면 ①만), 창 종류 youth_offer, 고르면 _on_youth_offer_done(다른 유스 → join_youth, 그 밖 → join_team).
+      예전 코드: 팀 입단 버튼 흐름(_do_join) — generate_offers(force=True) + generate_youth_offers, 창 종류 join,
+        고르면 _on_join_done(vyouth → join_youth, 그 밖 → join_team).
+    고르기: BOT_YOUTH_POLICY = stay(전부 닫음) / callup(1군 콜업 있으면) / adult(첫 성인 오퍼) / youth(첫 다른 유스 오퍼).
+    카드 값은 offer_window_ctor_random(카드 전용 난수 — 공용 random 미사용)."""
+    import time as _tm
+    p = ge.get_player() or {}
+    new_ui = hasattr(MYV, "auto_window_offers")
+    _t0 = _tm.time()
+    if new_ui:
+        offers = MYV.auto_window_offers(p, external=bool(p.get("offers_enabled", 1)))
+    else:
+        offers = list(ge.generate_offers(force=True)) + list(MYV.generate_youth_offers())
+    gen_sec = round(_tm.time() - _t0, 2)
+    st = ge.get_state()
+    _S = dict(getattr(ge, "_O1_LAST_STATS", {}) or {})
+    zones = [o.get("_zone") for o in offers]
+    rec = dict(year=st["current_year"], week=st["current_week"], youth_window=True, new_ui=new_ui, n=len(offers),
+               n_own=sum(1 for z in zones if z == "vy_own"), n_vyouth=sum(1 for z in zones if z == "vyouth"),
+               n_adult=sum(1 for z in zones if z not in ("vy_own", "vyouth")),
+               own_kinds=[o.get("myv_kind") for o in offers if o.get("_zone") == "vy_own"],
+               ydom_picks=_S.get("fj2_ydom_pick_ids"), youth_country=_S.get("fj2_youth_country"),
+               own_parent_skipped=_S.get("fj2_own_parent_skipped"), gen_sec=gen_sec,
+               offers=[offer_summary(o) for o in offers])
+    if not offers:
+        rec["decision"] = "no_window"
+        LOG["windows"].append(rec)
+        return
+    neg_used, years, years_used = offer_window_ctor_random(offers)
+    rec["cards"] = card_values(offers, neg_used, years, years_used)
+    kind = "youth_offer" if new_ui else "join"
+    ge.save_pending_offer_state(kind=kind, title="✈ 오퍼 (유스)" if new_ui else "🏟 팀 입단", force_select=not new_ui and False,
+                                grid=True, apply_slots=4, offers=offers, offer_salaries=[o.get("salary", 0) for o in offers],
+                                neg_used=neg_used, neg_failed=set(), applied_count=0, offer_years=years,
+                                years_used=years_used, years_failed=set(),
+                                years_target={i: years[i] for i in range(len(offers))})
+    pol = os.environ.get("BOT_YOUTH_POLICY", "stay")
+    pred = {"stay": lambda o: False,
+            "callup": lambda o: o.get("myv_kind") == "vy_callup",
+            "adult": lambda o: o.get("_zone") not in ("vy_own", "vyouth"),
+            "youth": lambda o: o.get("_zone") == "vyouth"}[pol]
+    idx = next((i for i, o in enumerate(offers) if pred(o)), None)
+    ge.clear_pending_offer_state()          # 고르면 accept()가, 닫으면(창 종류 youth_offer) reject()가 지운다
+    if idx is None:
+        rec["decision"] = "stay_youth"
+        LOG["windows"].append(rec)
+        return
+    chosen = dict(offers[idx]); chosen["salary"] = offers[idx].get("salary", 0); chosen["contract_years"] = years[idx]
+    c = database.get_conn()
+    p_before = ge.get_player() or {}
+    rec["chosen"] = offer_summary(chosen); rec["chosen_kind"] = chosen.get("myv_kind") or chosen.get("contract_kind")
+    if chosen.get("contract_kind") == "vyouth":
+        MYV.join_youth(chosen)
+        rec["decision"] = "youth_transfer"
+    else:
+        # 육성 보상금 기대값(유스 구단 밖 성인 구단일 때) — 입단 직전 상태로 같은 공식
+        vt = p_before.get("vy_team_id") or 0
+        par = c.execute("SELECT parent_team_id FROM teams WHERE id=?", (vt,)).fetchone()[0] if vt else 0
+        own = MYV._own_system(c, par, chosen["team_id"]) if par else False
+        rec["comp_expected"] = 0 if own else MYV.compensation(c, chosen["team_id"], p_before.get("vy_tenure") or 0.0)[0]
+        rec["tenure_before"] = p_before.get("vy_tenure")
+        ge.join_team(chosen["team_id"], chosen["salary"], transfer_type="입단", offer=chosen)
+        rec["decision"] = "join_" + pol
+        p_after = ge.get_player() or {}
+        rec["team_after"] = p_after.get("current_team_id")
+        rec["team_size_after"] = (c.execute("SELECT COUNT(*) FROM ai_players WHERE team_id=?",
+                                            (chosen["team_id"],)).fetchone()[0] + 1)
+    rec["youth_hist"] = [tuple(r) for r in c.execute(
+        "SELECT team_id, exit_type, end_year, comp_amount, dest_team_id FROM my_youth_history ORDER BY id")]
+    LOG["windows"].append(rec)
+
+
+YOUTH_STAY = os.environ.get("BOT_YOUTH_STAY") == "1" or bool(os.environ.get("BOT_YOUTH_POLICY"))
 
 
 def main():
@@ -232,6 +350,10 @@ def main():
     last_team = (ge.get_player() or {}).get("current_team_id")
     max_weeks = int(os.environ.get("BOT_MAX_WEEKS", "0") or 0)   # 동작 확인용(0 = 시즌 수로만 끝냄)
     n_weeks = 0
+    _p0 = ge.get_player() or {}
+    if YOUTH_STAY and _p0.get("vy_team_id") and not _p0.get("current_team_id") and \
+            ge.preseason_offer_open(st0["current_week"]):
+        youth_window()          # 시작 주(프리시즌 1주차)의 입단 창
     while True:
         st = ge.get_state()
         if st["current_season"] - start_season >= SEASONS or (max_weeks and n_weeks >= max_weeks):
@@ -292,6 +414,9 @@ def main():
         if p2.get("current_team_id") and zone_of(new_week) and not shown:
             if auto_offer(new_week):
                 shown = True
+        elif YOUTH_STAY and p2.get("vy_team_id") and not p2.get("current_team_id") and \
+                ge.preseason_offer_open(new_week):
+            youth_window()
         elif not p2.get("current_team_id") and ge.preseason_offer_open(new_week) and \
                 p2.get("age", 0) >= ge.my_effective_min_join_age(p2):
             fa_join()

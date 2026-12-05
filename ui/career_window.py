@@ -417,6 +417,15 @@ class CareerWindow(QDialog):
             sd = inj.get("start_date") or ""
             if sd[:4].isdigit():
                 years.add(int(sd[:4]))
+        # [2026-12-04 ③] 가상 유스 재적 연도도 필터 범위에 넣는다(my_youth_history 조회만).
+        try:
+            import my_youth as _MYV
+            for _y in _MYV.career_youth_rows():
+                _ey = _y["end_year"] or cur_year or _y["start_year"]
+                if _y["start_year"] and _y["start_year"] <= _ey:
+                    years.update(range(_y["start_year"], _ey + 1))
+        except Exception:
+            pass
         return sorted(years, reverse=True)
 
     def _on_year_filter_changed(self, value):
@@ -444,7 +453,7 @@ class CareerWindow(QDialog):
         promos   = _filter_by_year(self._promos, year)
         injuries = _filter_injuries_by_year(self._injuries, year)
 
-        self._tabs.addTab(self._team_tab(entries),  "팀 이력")
+        self._tabs.addTab(self._team_tab(entries, year),  "팀 이력")
         self._tabs.addTab(self._club_totals_tab(entries), "전체 이력")
         self._tabs.addTab(self._trophy_tab(trophies), f"성적 ({len(trophies)})")
         self._tabs.addTab(self._award_tab(awards),
@@ -571,9 +580,17 @@ class CareerWindow(QDialog):
         if color: item.setForeground(QColor(color))
         tbl.setItem(r, c, item)
 
-    def _team_tab(self, entries):
+    def _team_tab(self, entries, year=None):
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0,0,0,0)
-        if not entries:
+        # [2026-12-04 ③] 가상 유스 경력(my_youth_history, 조회만)을 프로 경력 사이에 시작 시점 순으로 끼워 보여준다.
+        # career_entries는 건드리지 않는다 — 유스 줄은 출전·기록 칸이 모두 "—".
+        import my_youth as _MYV
+        try:
+            _y_all = _MYV.career_youth_rows()
+        except Exception:
+            _y_all = []
+        _yrows = _MYV.youth_rows_in_year(_y_all, year)
+        if not entries and not _yrows:
             lay.addWidget(QLabel("기록 없음")); return w
 
         # [2026-07 재수정, 신민용 리포트: "세리에 A인데 국가가 브라질로
@@ -633,7 +650,9 @@ class CareerWindow(QDialog):
             return sy == ey and (ew - sw) <= 4
 
         visible = [e for e in entries if not _is_empty_short(e)]
-        tbl = self._make_table(len(visible), cols)
+        _order = _MYV.merge_order(visible, _yrows)
+        _rowpos = {i: r for r, (k, i) in enumerate(_order) if k == "pro"}
+        tbl = self._make_table(len(_order), cols)
         # [2026-08 신설, 15순위, 신민용 요청: "팀 이력/전체 이력에 나이도
         # 표시 — 2028~2031 | FC 서울 | 21~24세처럼"] birth_year가 이미
         # my_player에 저장돼 있으므로(create_player 시점에 시작연도-
@@ -866,6 +885,9 @@ class CareerWindow(QDialog):
             # [2026-11 신민용 요청] 팀 이력 출전 = 리그만 "출전/경기(선발 N)"
             from game_engine import format_apps_with_starts
             _apps_str = format_apps_with_starts(e.get("matches", 0), _total_g, e.get("league_starts"))
+            _cn = _MYV.comp_note(e, _y_all)   # [2026-12-04 ③] 유스에서 온 프로 입단이면 육성 보상금(표시만)
+            if _cn:
+                t_type = f"{t_type} · {_cn}"
             vals = ([period, age_str, pos, country_str, league_str, tn,
                      fmt_money(e.get("salary",0)),
                      _apps_str]
@@ -877,7 +899,12 @@ class CareerWindow(QDialog):
             # 팔림/방출/계약만료는 빨간색 강조
             tt_color = "#cc4444" if t_type in ("팔림", "방출", "계약만료") else None
             for j, v in enumerate(vals):
-                self._set(tbl, i, j, v, tt_color if j == len(vals)-1 else None)
+                self._set(tbl, _rowpos[i], j, v, tt_color if j == len(vals)-1 else None)
+        _cy = get_state().get("current_year", 0)
+        for _r, (_k, _i) in enumerate(_order):
+            if _k == "youth":
+                for j, v in enumerate(_MYV.youth_row_values(_yrows[_i], cols, _mypos, _cy)):
+                    self._set(tbl, _r, j, v, "#88ddaa" if j == len(cols) - 1 else None)
         lay.addWidget(tbl)
         return w
 

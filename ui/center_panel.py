@@ -1406,13 +1406,20 @@ class CenterPanel(QWidget):
         is_post = _os_s <= week <= _os_e
         is_off  = is_pre or is_post
 
-        from game_engine import my_effective_min_join_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES] 성인팀 16세(뛰어난 선수 14세)
+        from game_engine import my_join_window_min_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES] 성인팀 16세(뛰어난 선수 14세)
         _min_join_age = _eff_mja(p)
         age = p.get("age", 16)
         has_team  = bool(p.get("current_team_id"))
         # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한] 무소속 입단은 프리시즌 오퍼 구간(1주차)에만 — 프리시즌(1~3주) 판정 is_pre는 다른 곳에서 그대로.
         from game_engine import preseason_offer_open as _pre_open
         can_join  = _pre_open(week) and age >= _min_join_age and not has_team and not self._join_used
+        # [2026-12-04 신민용 확정 — 유스 흐름 A] 가상 유스 소속 중에는 팀에 들어가 있는 것과 같다 — 팀 입단은 닫고(버튼은 보이되
+        # 비활성), 제안은 프리시즌 1주차 자동 오퍼 창으로 온다. 유스 계약 종료·이동 대기가 되면 다시 열린다(vy_team_id=0).
+        _in_youth = bool(p.get("vy_team_id"))
+        if _in_youth:
+            can_join = False
+        self.btn_join.setToolTip("유스 소속 중에는 팀 입단을 할 수 없습니다 — 제안은 프리시즌 1주차 오퍼 창으로 옵니다"
+                                 if _in_youth else "")
 
         self.btn_join.setEnabled(can_join)
         self.btn_join.setVisible(not has_team)
@@ -2209,7 +2216,7 @@ class CenterPanel(QWidget):
         from constants import DAYS_PER_WEEK
         day  = st.get("current_day") or ((week - 1) * DAYS_PER_WEEK + 1)
         from constants import SEASON_PHASES
-        from game_engine import my_effective_min_join_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES]
+        from game_engine import my_join_window_min_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES]
         _min_join_age = _eff_mja(p)
         _ps_s, _ps_e = SEASON_PHASES["preseason1"]
 
@@ -2221,7 +2228,7 @@ class CenterPanel(QWidget):
         # 입단을 잊지 않도록 알림만 띄우고 그대로 진행시킨다(버튼/오퍼는
         # 여전히 정상적으로 뜬다).
         from game_engine import preseason_offer_open as _pre_open_r   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한]
-        if (p["age"] >= _min_join_age and not p.get("current_team_id")
+        if (p["age"] >= _min_join_age and not p.get("current_team_id") and not p.get("vy_team_id")
                 and _pre_open_r(week) and not getattr(self, "_skip_join_lock", False)
                 and self._join_reminder_shown_week != week):
             self._join_reminder_shown_week = week
@@ -2397,7 +2404,7 @@ class CenterPanel(QWidget):
 
         p2 = get_player(); st2 = get_state()
         new_week = st2["current_week"]
-        from game_engine import my_effective_min_join_age as _eff_mja4   # [2026-11-19 MY_AGE16_RULES]
+        from game_engine import my_join_window_min_age as _eff_mja4   # [2026-11-19 MY_AGE16_RULES]
 
         # 구간 경계 진입 시 자동 오퍼 플래그 리셋
         from constants import OFFER_ZONES
@@ -2421,7 +2428,8 @@ class CenterPanel(QWidget):
         from constants import SEASON_PHASES as _SP4
         _pss, _pse = _SP4["preseason1"]
         from game_engine import preseason_offer_open as _pre_open4   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한] 입단 안내도 1주차만
-        if _pre_open4(new_week) and p2.get("age",0) >= _eff_mja4(p2) and not p2.get("current_team_id"):
+        if _pre_open4(new_week) and p2.get("age",0) >= _eff_mja4(p2) and not p2.get("current_team_id") \
+                and not p2.get("vy_team_id"):     # [2026-12-04 유스 흐름 A] 유스 소속은 입단 안내 대신 자동 오퍼 창
             # 새 시즌 프리시즌 진입 → 작년 '전부 결렬→1년 훈련' 보류를 해제하고
             #   올해 다시 입단(오퍼)에 도전하게 한다.
             self._skip_join_lock = False
@@ -2526,6 +2534,9 @@ class CenterPanel(QWidget):
         if bundle_done:
             if p2.get("current_team_id") and in_zone:
                 self._show_auto_offer(new_week)
+            elif p2.get("vy_team_id") and in_zone:
+                # [2026-12-04 신민용 확정 — 유스 흐름 A] 가상 유스 소속 선수의 자동 오퍼 창(프리시즌 1주차만).
+                self._show_youth_offer(new_week)
             elif p2.get("current_team_id"):
                 # [2026-10] 오퍼 구간 밖이어도(설정이 바뀌어 1·52주가 구간 밖이 되는 경우 포함) 입대 카드는 뜬다.
                 self._show_military_only()
@@ -2777,14 +2788,14 @@ class CenterPanel(QWidget):
         # 넘기기 후에도 입단 버튼이 계속 잠긴 채로 남는다
         # (_on_advance_finished의 동일 로직 참고).
         from constants import SEASON_PHASES as _SP_Y
-        from game_engine import my_effective_min_join_age as _eff_mja_y   # [2026-11-19 MY_AGE16_RULES]
+        from game_engine import my_join_window_min_age as _eff_mja_y   # [2026-11-19 MY_AGE16_RULES]
         _min_join_age_y = _eff_mja_y(p2)
         _pss_y, _pse_y = _SP_Y["preseason1"]
         st2 = get_state()
         new_week = st2.get("current_week", 0) if st2 else 0
         from game_engine import preseason_offer_open as _pre_open_y   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한]
         if (_pre_open_y(new_week) and p2.get("age", 0) >= _min_join_age_y
-                and not p2.get("current_team_id")):
+                and not p2.get("current_team_id") and not p2.get("vy_team_id")):   # [2026-12-04 유스 흐름 A]
             self._skip_join_lock = False
             self._join_used = False
             self.btn_join.setEnabled(True)
@@ -2794,6 +2805,8 @@ class CenterPanel(QWidget):
         if self._year_weeks_done >= self._year_weeks_total:
             self._finalize_year_mode(refresh=True, revert_mode=False)
             show_toast(self, "🗓 연도 넘기기 완료!", "#006622", 2000)
+            # [2026-12-04 유스 흐름 A] 넘기기가 프리시즌 1주차에서 끝났고 유스 소속이면 그 주의 자동 오퍼 창을 띄운다.
+            self._show_youth_offer(new_week)
             # [2026-08 변경] 새해 국적 강제확정이 걸려 있어도 팝업으로
             # 멈추지 않고 원 국적으로 자동 확정한다(_auto_commit_forced_
             # nationality 참고) — 이미 완료 처리된 뒤라 별도 진행 흐름에
@@ -4353,7 +4366,10 @@ class CenterPanel(QWidget):
         if p.get("current_team_id"):
             show_toast(self, "⚠  소속 팀이 있을 때는 오퍼를 기다리세요")
             return
-        from game_engine import my_effective_min_join_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES]
+        if p.get("vy_team_id"):          # [2026-12-04 유스 흐름 A] 유스 소속 중에는 팀 입단이 닫혀 있다
+            show_toast(self, "⚠  유스 소속 중에는 프리시즌 1주차 오퍼 창에서 제안을 고르세요")
+            return
+        from game_engine import my_join_window_min_age as _eff_mja   # [2026-11-19 MY_AGE16_RULES]
         _min_join_age = _eff_mja(p)
         if p["age"] < _min_join_age:
             show_toast(self, f"⚠  {_min_join_age}살부터 팀에 입단할 수 있습니다")
@@ -4372,6 +4388,13 @@ class CenterPanel(QWidget):
         # 강제 입단 창인데도 오퍼가 0개로 떠서 "직접 지원" 슬롯만 덩그러니
         # 남는 문제가 있었다.
         offers = restore.get("offers", []) if restore else generate_offers(force=True)
+        # [2026-12-04 ③] 가상 유스 오퍼·자기 구단 제안 — 성인 오퍼(표시 상한 16)와 따로 만들어 뒤에 붙인다(창에서도 별도 구역).
+        if not restore:
+            try:
+                from my_youth import generate_youth_offers
+                offers = list(offers) + generate_youth_offers(adult=offers)   # [2026-12-05] 같은 구단은 성인 구역 오퍼 우선(구단당 1개)
+            except Exception as _e:
+                print(f"[유스 오퍼 생성 오류] {_e}")
         if restore:
             from game_engine import refresh_offer_rank_info
             refresh_offer_rank_info(offers)
@@ -4381,8 +4404,9 @@ class CenterPanel(QWidget):
         # 퇴출/계약종료 후 재입단이든 항상 강제 입단 모드로 띄운다.
         # force_select=False면 닫기로 그냥 빠져나갈 수 있는데, 그러면 입단할
         # 곳이 없는 채로 진행이 막히거나 강제 은퇴로 이어질 수 있다.
+        # [2026-12-04 ③] 가상 유스 소속 선수는 고르지 않고 닫아도 된다(유스에 그대로 남는다).
         dlg = OfferWindow(offers, p.get("language","ko"), self,
-                          title="🏟 팀 입단", force_select=True, grid=True, apply_slots=4,
+                          title="🏟 팀 입단", force_select=not p.get("vy_team_id"), grid=True, apply_slots=4,
                           kind="join", restore_state=restore)
         self._offer_dlg = dlg
         # 모달로 띄워 다이얼로그가 열려 있는 동안 진행(next day)을 차단.
@@ -4429,10 +4453,71 @@ class CenterPanel(QWidget):
             # 원래 동작)하도록 되돌리고, 소속팀이 있는 상태에서 다른 팀
             # 오퍟를 받는 _on_auto_offer_done 쪽만 reserve_join_transfer
             # (시즌 시작 시점 반영)로 그대로 유지한다.
+            # [2026-12-04 ③] 가상 유스 오퍼는 유스 소속만 바꾼다(프로 계약·커리어 기록 없음).
+            if dlg.chosen.get("contract_kind") == "vyouth":
+                from my_youth import join_youth
+                join_youth(dlg.chosen)
+                if self.main_win: self.main_win.refresh_all()
+                return
             from game_engine import join_team
             join_team(dlg.chosen["team_id"], dlg.chosen["salary"],
                       transfer_type="입단", offer=dlg.chosen)
             if self.main_win: self.main_win.refresh_all()
+
+    def _show_youth_offer(self, week: int):
+        """[2026-12-04 신설, 신민용 확정 — 유스 흐름 A] 가상 유스 소속 선수의 자동 오퍼 창(프리시즌 1주차, 구간당 1번).
+        구역: ① 자기 구단 제안(1군 콜업·산하팀 승격 — 오퍼 ON/OFF와 무관) ② 성인 구단 오퍼 ③ 다른 유스팀 오퍼(②③은 오퍼 ON일 때만).
+        직접 지원 칸은 무소속 입단 창과 같이 4칸. 고르지 않고 닫으면 유스에 그대로 남는다. 카드 난수는 offer_rng(공용 random 미사용)."""
+        from game_engine import load_pending_offer_state
+        import my_youth as _MYV
+        p = get_player()
+        if not p or not _MYV.auto_window_due(p, week):
+            return
+        if self._auto_offer_shown:
+            self._show_military_only()
+            return
+        _mil_due = self._military_card_due()
+        _ext = bool(p.get("offers_enabled", 1))
+        restore = load_pending_offer_state(kind="youth_offer")
+        if restore:
+            offers = restore.get("offers", [])
+            if not _ext and any(o.get("_zone") != "vy_own" for o in offers):
+                # 저장 뒤 오퍼를 껐으면 외부 제안 없이 새로(자기 구단 제안만) 연다.
+                from game_engine import clear_pending_offer_state
+                clear_pending_offer_state()
+                restore = None
+            else:
+                from game_engine import refresh_offer_rank_info
+                refresh_offer_rank_info(offers)
+        if not restore:
+            offers = _MYV.auto_window_offers(p, external=_ext)
+            if not offers:
+                if _mil_due:
+                    self._show_military_only()
+                return
+        self._auto_offer_shown = True
+        if _mil_due:
+            self._mark_military_card_shown()
+        from ui.offer_window import OfferWindow
+        dlg = OfferWindow(offers, p.get("language", "ko"), self, title="✈ 오퍼 (유스)", grid=True,
+                          apply_slots=4, kind="youth_offer", restore_state=restore)
+        self._offer_dlg = dlg
+        dlg.exec()
+        self._on_youth_offer_done(dlg)
+
+    def _on_youth_offer_done(self, dlg):
+        """유스 소속 선수가 오퍼 창에서 고른 결과 — 다른 유스팀이면 유스 이적, 그 밖(자기 구단 콜업·산하팀 승격·성인 구단)은
+        곧바로 입단(유스 소속 종료·보상금은 join_team 안에서). 안 고르거나 전부 결렬이면 유스 잔류."""
+        if not dlg.chosen:
+            if self.main_win: self.main_win.refresh_all()
+            return
+        if dlg.chosen.get("contract_kind") == "vyouth":
+            from my_youth import join_youth
+            join_youth(dlg.chosen)
+        else:
+            from game_engine import join_team
+            join_team(dlg.chosen["team_id"], dlg.chosen["salary"], transfer_type="입단", offer=dlg.chosen)
+        if self.main_win: self.main_win.refresh_all()
 
     def _military_card_due(self):
         """[2026-10 버그수정, 신민용 리포트: "대한민국 선수는 군대를 가야 하니 1주차에 입대 오퍼가 무조건
@@ -4488,7 +4573,9 @@ class CenterPanel(QWidget):
             # [버그수정 2026-07] 저장된 오퍼가 있어도 그 사이 사용자가 토글을
             #   껐다면 무시하고 보여주지 않아야 한다.
             #   기존엔 이 체크가 없어서 "토글을 꺼도 오퍼가 뜬다"는 문제가 있었다.
-            if not p.get("offers_enabled", 1):
+            # [2026-12] 일반 이적 요청 승인(이적 명단) 이적 시장이면 OFF여도 보여준다.
+            from game_engine import transfer_listing_active as _tl_on
+            if not p.get("offers_enabled", 1) and not _tl_on(p):
                 from game_engine import clear_pending_offer_state
                 clear_pending_offer_state()
                 self._show_military_only()
@@ -4498,7 +4585,9 @@ class CenterPanel(QWidget):
             refresh_offer_rank_info(offers)
         else:
             # [오퍼 토글] 꺼져 있으면 자동 오퍼 팝업을 건너뛴다(2026-11-21: 이적 요청 예외 폐기).
-            if not p.get("offers_enabled", 1):
+            # [2026-12] 단, 일반 이적 요청이 승인돼 이적 명단에 오른 그 이적 시장은 예외(엔진 generate_offers와 같은 판정).
+            from game_engine import transfer_listing_active as _tl_on2
+            if not p.get("offers_enabled", 1) and not _tl_on2(p):
                 # [2026-10] 오퍼 토글이 꺼져 있어도 1·52주 입대 카드는 뜬다(일반 오퍼는 그대로 숨김).
                 self._show_military_only()
                 return
@@ -4582,6 +4671,16 @@ class CenterPanel(QWidget):
                 # 이미 소속 팀이 생긴 비정상 상태 — 남은 상태만 정리.
                 clear_pending_offer_state()
             return
+
+        elif kind == "youth_offer":
+            # [2026-12-04 유스 흐름 A] 유스 자동 오퍼 창 — 자동 오퍼 창과 같이 다시 띄운다(만료·소속 변화는 _show_youth_offer가 판단).
+            import my_youth as _MYV_r
+            st_r = get_state() or {}
+            if not _MYV_r.auto_window_due(p, st_r.get("current_week")):
+                clear_pending_offer_state()
+                return
+            self._auto_offer_shown = False
+            self._show_youth_offer(st_r.get("current_week"))
 
         elif kind == "auto_offer":
             if not p.get("current_team_id"):

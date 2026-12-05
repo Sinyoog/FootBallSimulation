@@ -95,6 +95,10 @@ class OfferWindow(QDialog):
         self.title_text = title
         self._force     = force_select
         self.offers     = offers
+        # [2026-12-04 신민용 확정 — 플레이어 오퍼 전용 난수] 카드마다 전용 난수 시드 키를 박는다(이미 있으면 그대로).
+        # 아래 협상 횟수·제시 기간은 이 키로 굴려 게임 공용 random을 쓰지 않는다 — 카드 수·창 재개방이 AI 세계를 바꾸지 않게.
+        from offer_rng import stamp as _rng_stamp
+        _rng_stamp(self.offers)
         # [2026-07 신설] 직접 지원 슬롯 — 무소속(팀 입단) 창에서만 켜짐.
         # 패시브 오퍼 카드들 뒤에 빈 슬롯을 두고, 그 안의 "지원하기" 버튼으로
         # ApplyWindow(팀 검색)를 열어 성공하면 그 오퍼가 일반 오퍼 카드와
@@ -108,10 +112,10 @@ class OfferWindow(QDialog):
                               restore_state.get("neg_used", {}).items()}
             self.neg_failed = set(restore_state.get("neg_failed", []))
             self._applied_count = restore_state.get("applied_count", 0)
-            _default_years = self._calc_initial_years()
+            # [2026-12-04] 저장값이 맞으면 다시 굴리지 않는다(예전엔 복원 때마다 공용 난수로 다시 굴렸다).
             _saved_years = restore_state.get("offer_years", [])
             self.offer_years = (_saved_years if len(_saved_years) == len(self.offers)
-                                 else _default_years)
+                                 else self._calc_initial_years())
             self.years_used = {int(k): v for k, v in
                                 restore_state.get("years_used", {}).items()}
             if not self.years_used:
@@ -126,9 +130,9 @@ class OfferWindow(QDialog):
                 self.years_target.setdefault(i, self.offer_years[i])
         else:
             self.offer_salaries: list[int] = [o["salary"] for o in offers]
-            self.neg_used: dict[int, int] = {}
-            for i in range(len(offers)):
-                self.neg_used[i] = self._roll_attempts(i)
+            # [2026-12-04] 카드 전용 난수(offer_rng) — 성인·유스 카드 모두 공용 random을 쓰지 않는다.
+            from offer_rng import roll_attempts as _rng_attempts
+            self.neg_used: dict[int, int] = _rng_attempts(self.offers, self._offer_join_prob, "neg")
             self.neg_failed: set[int] = set()
             self._applied_count = 0
             # [2026-08 신설, 신민용 확정] 계약 기간도 연봉처럼 오퍼 생성
@@ -173,11 +177,11 @@ class OfferWindow(QDialog):
     def _calc_initial_years(self) -> list:
         """오퍼별 구단 측 초기 제시 계약 기간(연봉의 offer_salaries와 같은
         역할) — 오퍼 생성 시점에 1회만 굴리고 이후 협상으로만 바뀐다."""
-        from game_engine import _calc_contract_years, get_player
+        from game_engine import get_player
+        from offer_rng import roll_years   # [2026-12-04] 카드 전용 난수 — 공용 random 미사용
         p_now = get_player()
         age_now = p_now.get("age", 17) if p_now else 17
-        return [_calc_contract_years(age_now, o.get("tier", 3), o.get("country"))
-                for o in self.offers]
+        return roll_years(self.offers, age_now)
 
     def _offer_join_prob(self, idx) -> float:
         """[2026-08 재설계] 오퍼 idx의 실제 입단 성공확률(join_prob) —
@@ -216,15 +220,11 @@ class OfferWindow(QDialog):
         _m, cap = self._sal_market_cap(idx)
         return cap > 0 and self.offer_salaries[idx] >= cap
 
-    def _roll_attempts(self, idx) -> int:
-        """[2026-08 신설] 오퍼 idx에 대해 협상(연봉·기간 공통) 시도 횟수를
-        실제 입단 성공확률 기반으로 굴린다. 연봉/기간은 각각 독립적으로
-        호출해서 별개의 시도 횟수를 갖는다."""
-        from game_engine import roll_negotiation_attempts
-        return roll_negotiation_attempts(self._offer_join_prob(idx))
+    # [2026-12-04] 예전 _roll_attempts(공용 random으로 협상 횟수 굴림)는 제거 — offer_rng.roll_attempts가 대신한다.
 
     def _default_years_used(self) -> dict:
-        return {i: self._roll_attempts(i) for i in range(len(self.offers))}
+        from offer_rng import roll_attempts as _rng_attempts   # [2026-12-04] 카드 전용 난수
+        return _rng_attempts(self.offers, self._offer_join_prob, "yrs")
 
     def _persist(self):
         """현재 오퍼/협상 상태를 DB에 저장(kind가 없으면 아무것도 안 함)."""
@@ -271,7 +271,8 @@ class OfferWindow(QDialog):
         # 뜨는 오퍼는 이번에 거절한 그 목록이 아니라 새로 뽑힌 목록이어야
         # 한다. 그래서 오퍼는 all_failed 여부와 무관하게 닫으면 항상
         # 저장된 상태를 지운다.
-        if self._kind == "auto_offer" or self.all_failed:
+        # [2026-12-04 유스 흐름 A] 유스 자동 오퍼 창(kind="youth_offer")도 닫기 = 이번 제안 거절(유스 잔류) — 상태를 지운다.
+        if self._kind in ("auto_offer", "youth_offer") or self.all_failed:
             self._clear_persisted()
         super().reject()
 
@@ -342,13 +343,59 @@ class OfferWindow(QDialog):
         for k, mo in enumerate(mil):
             cards.append((self._make_military_card(mo), k))
         start = -(-len(mil) // n) * n   # 군팀 줄은 따로 한 줄(이상) 차지
-        for i, offer in enumerate(self.offers):
-            cards.append((self._make_card(i, offer), start + i))
-        base = start + len(self.offers)
+        # [2026-12-04 ③] 가상 유스 오퍼·자기 구단 제안은 성인 오퍼(표시 상한 16)와 별도 구역(목록 순서·번호는 그대로라
+        # 선택·협상 상태는 영향 없음).
+        _yz = ("vyouth", "vy_own")
+        # [2026-12-04 신민용 확정 — 유스 흐름 A] 구역 순서: ① 자기 구단 제안(1군 콜업·산하팀 승격) ② 성인 오퍼(+직접 지원 칸)
+        # ③ 다른 유스팀 오퍼. 그리는 위치만 바꾼다(목록 순서·번호·카드 난수 키는 그대로).
+        # [2026-12-06 신민용 리포트: "알시브 B는 위에, 도파르 B는 다른 유스팀 오퍼에 뜬다"] 리그에 들어가 있는 산하팀(B·C팀)
+        # 계약은 어느 경로(첫 입단 FJ2 / 유스 스카우트 _aff_offer)에서 왔든 성인 구역에 — 아래 "다른 유스팀" 구역은 리그 밖
+        # 가상 유스(U-15·U-18·U-21, contract_kind "vyouth")만. 그리는 위치만 바꾼다(목록 순서·_zone·카드 난수 키는 그대로).
+        def _in_youth_zone(o):
+            return o.get("_zone") == "vyouth" and o.get("contract_kind") == "vyouth"
+        own = [i for i, o in enumerate(self.offers) if o.get("_zone") == "vy_own"]
+        adult = [i for i, o in enumerate(self.offers) if o.get("_zone") not in _yz or
+                 (o.get("_zone") == "vyouth" and not _in_youth_zone(o))]
+        youth = [i for i, o in enumerate(self.offers) if _in_youth_zone(o)]
+        o_hdr_row = None
+        if own:
+            o_hdr_row = start // n
+            for k, i in enumerate(own):
+                cards.append((self._make_card(i, self.offers[i]), start + n + k))
+            start = -(-(start + n + len(own)) // n) * n
+        a_hdr_row = None
+        if own and (adult or empty_slots):
+            a_hdr_row = start // n
+            start += n
+        for k, i in enumerate(adult):
+            cards.append((self._make_card(i, self.offers[i]), start + k))
+        base = start + len(adult)
         for j in range(empty_slots):
             cards.append((self._make_apply_slot_card(), base + j))
+        y_hdr_row = None
+        if youth:
+            yb = -(-(base + empty_slots) // n) * n
+            y_hdr_row = yb // n
+            for k, i in enumerate(youth):
+                cards.append((self._make_card(i, self.offers[i]), yb + n + k))
         w = self._card_width([c for c, _k in cards])
         top = Qt.AlignmentFlag.AlignTop
+
+        def _hdr(text, color, row):
+            _l = QLabel(text)
+            _l.setStyleSheet(f"color:{color};font-size:12px;font-weight:bold;padding-top:6px;")
+            if self.grid:
+                self.cards_lay.addWidget(_l, row, 0, 1, n)
+            else:
+                self.cards_lay.addWidget(_l)
+        if own:
+            _hdr("🏠 자기 구단 제안 (1군 콜업 · 산하팀 승격 — 고르지 않으면 유스에 그대로 남습니다)", "#ffd27f", o_hdr_row)
+        if a_hdr_row is not None:
+            _hdr("🏟 성인 구단 오퍼", "#cfd8e6", a_hdr_row)
+        if youth:
+            _hdr("🧒 다른 유스팀 오퍼 (무급 육성 계약 — 하나를 고르면 나머지는 취소)\n"
+                 "    유스 오퍼는 1년에 한 번, 프리시즌 1주차 오퍼 창에서만 옵니다. 지금 고르지 않으면 다음 해 이 창까지 기다려야 합니다.",
+                 "#88ddaa", y_hdr_row)
         for c, k in cards:
             c.setFixedWidth(w)
             if self.grid:
@@ -560,16 +607,19 @@ class OfferWindow(QDialog):
         if dlg.chosen:
             offer = dlg.chosen
             idx = len(self.offers)
+            # [2026-12-04] 직접 지원 카드도 카드 전용 난수 — 이 창에서 몇 번째로 성공한 지원인지(_apply_seq)로 따로 구분.
+            offer["_apply_seq"] = self._applied_count + 1
             self.offers.append(offer)
+            from offer_rng import stamp as _rng_stamp, roll_attempts as _rng_attempts, roll_years as _rng_years
+            _rng_stamp(self.offers)
             self.offer_salaries.append(offer["salary"])
-            self.neg_used[idx] = self._roll_attempts(idx)
+            self.neg_used[idx] = _rng_attempts([offer], lambda _i: self._offer_join_prob(idx), "neg")[0]
             # [2026-08 신설] 기간 협상 상태도 새 오퍼에 맞춰 같이 확장.
-            from game_engine import _calc_contract_years, get_player
+            from game_engine import get_player
             p_now = get_player()
             age_now = p_now.get("age", 17) if p_now else 17
-            self.offer_years.append(
-                _calc_contract_years(age_now, offer.get("tier", 3), offer.get("country")))
-            self.years_used[idx] = self._roll_attempts(idx)
+            self.offer_years.append(_rng_years([offer], age_now)[0])
+            self.years_used[idx] = _rng_attempts([offer], lambda _i: self._offer_join_prob(idx), "yrs")[0]
             self.years_target[idx] = self.offer_years[idx]
             self._applied_count += 1
             self._persist()
@@ -721,7 +771,16 @@ class OfferWindow(QDialog):
         _zone_txt = {"domestic": "자국", "prev_league": "직전 리그", "hometown": "고향", "foreign": "해외",
                      "applied": "직접 지원", "youth_scout": "유스 스카우트"}.get(offer.get("_zone"))
         # [2026-11-18 FJ2] 유스(산하팀 입단)·유망주 계약 표시 — 모구단 명의
-        if offer.get("contract_kind") == "youth" and offer.get("youth_parent_name"):
+        if offer.get("_zone") == "vyouth" and offer.get("myv_kind") == "aff_external" and offer.get("youth_parent_name"):
+            # [2026-12-06] 유스 스카우트가 보낸 산하팀(B·C팀) 계약 — 첫 입단 산하팀 오퍼와 같은 표시(성인 구역)
+            _zone_txt = f"{offer['youth_parent_name']} 유스" + (" · 해외" if not offer.get("domestic", True) else "")
+        elif offer.get("_zone") == "vyouth" and offer.get("_applied"):
+            _zone_txt = "직접 지원 · 유스" + (" · 해외" if not offer.get("domestic", True) else "")
+        elif offer.get("_zone") == "vyouth":
+            _zone_txt = "유스 오퍼" + (" · 해외" if not offer.get("domestic", True) else "")
+        elif offer.get("_zone") == "vy_own":
+            _zone_txt = "자기 구단 제안 · " + ("산하팀 승격" if offer.get("myv_kind") == "vy_aff" else "1군 콜업")
+        elif offer.get("contract_kind") == "youth" and offer.get("youth_parent_name"):
             _zone_txt = f"{offer['youth_parent_name']} 유스"
         elif offer.get("contract_kind") == "prospect":
             _zone_txt = (_zone_txt + " · " if _zone_txt else "") + "유망주 계약"
@@ -782,6 +841,10 @@ class OfferWindow(QDialog):
         if self._extra_months:
             _ctip += (f"\n이번 시즌 남은 기간({self._extra_months}개월) + {c_yrs}년 — "
                       "시즌 도중 합류라 올해 남은 기간이 계약에 더해집니다")
+        if offer.get("no_negotiation"):   # [2026-12-04 ③] 가상 유스 계약 — 기간 없음(22세 오프시즌 종료)
+            from constants import MYV_END_AGE
+            _ctr = f"유스 계약 · {MYV_END_AGE}세 전까지"
+            _ctip = "연봉·이적료 없음. 다른 유스로 옮기거나 성인팀과 계약하면 끝납니다."
         self._kv_row(kv, r, "계약", _ctr, need, "color:#ffcc44;font-size:12px;", tip=_ctip.strip()); r += 1
         # [2026-10] 팀에서 원하는 역할 — 입단 시 기준(활약에 따라 바뀔 수 있음).
         _role = offer.get("role")
@@ -869,6 +932,13 @@ class OfferWindow(QDialog):
         lay.addWidget(sep2)
 
         # ── 협상·입단 버튼 ─────────────────────────────────────────────────
+        if offer.get("no_negotiation"):   # [2026-12-04 ③] 가상 유스 — 협상 없음, 입단 버튼만
+            join_btn = QPushButton("✅ 유스 입단")
+            join_btn.setObjectName("selectBtn")
+            join_btn.clicked.connect(lambda _, i=idx: self._select(i))
+            lay.addWidget(self._measured(join_btn, need))
+            card._card_need = max(need or [0]) + 24 + 2
+            return card
         from constants import CONTRACT_YEARS_MIN, CONTRACT_YEARS_MAX
         failed   = idx in self.neg_failed
         neg_left = self.neg_used.get(idx, 0)

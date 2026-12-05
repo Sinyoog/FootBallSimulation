@@ -568,6 +568,18 @@ class PlayerPanel(QWidget):
                 league_name = f"{row['lname']}({row['tier']}부)"
                 _raw_league_name = row["lname"]
                 tier        = row["tier"]
+        elif p.get("vy_team_id"):
+            # [2026-12-04 ③] 가상 유스 소속(리그 밖) — "모구단 U-18" 표시, 리그는 "유스(리그 없음)".
+            try:
+                from my_youth import display_name as _vy_name
+                team_name = _vy_name(p) or team_name
+                league_name = "유스 (리그 없음) · 유스 이적 창: 매년 프리시즌 1주차"
+            except Exception:
+                pass
+        elif p.get("vy_wait_parent"):
+            # [2026-12-04 ③] 유스 이동 대기 — 다음 오퍼 창(프리시즌 1주차)까지 기다려야 한다는 안내
+            team_name = "없음 (유스 이동 대기)"
+            league_name = "다음 프리시즌 1주차 입단 창에서 새 유스·성인 오퍼를 받을 수 있습니다"
 
         fame_lbl = _fame(p.get("fame",0), lang)
         salary   = p.get("salary",0)

@@ -384,10 +384,26 @@ def team_counts(c, year):
 
 # ─────────────────────────── 순위표 ───────────────────────────
 
+def cut_rank_groups(items, top_n=10):
+    """[2026-12-04 신민용 확정] 순위 묶음 자르기 — items = 기록 내림차순 (값, 선수 id). 표시 순위는 Dense(1, 2, 2, 3 …).
+    앞 순위까지 누적 인원이 top_n 미만일 때만 다음 순위 묶음을 통째로 넣는다(동점자는 나누지 않는다):
+      1위 2명·2위 5명·3위 8명 → 2+5 = 7명 < 10이라 3위 묶음까지 15명 / 1위 5명·2위 5명·3위 2명 → 10명이 찼으니 2위까지.
+    예전(2026-12-01)엔 Dense 순위 번호가 top_n 이하인 선수 전부라 동점이 많으면 수십 명이 떴다. 반환 [(순위, 값, id)]."""
+    out, rank, prev = [], 0, None
+    for val, pid in items:
+        if val != prev:
+            if len(out) >= top_n:
+                break
+            rank += 1
+            prev = val
+        out.append((rank, val, pid))
+    return out
+
+
 def ranking(c, league_id, year, top_n=10):
     """그 리그 이번 시즌 득점·도움 순위 — {"goals": [...], "assists": [...]}, 행 = {rank, player_id, name,
-    team_name, value, is_me, nationality, flag, position}. 같은 기록은 같은 순위(1, 2, 2, 3 …), 줄은 그 순위(Dense)가
-    top_n 이하인 선수 전부(2026-12 변경 — 예전엔 표준 경쟁 순위 top_n 컷).
+    team_name, value, is_me, nationality, flag, position}. 같은 기록은 같은 순위(1, 2, 2, 3 …), 줄은 cut_rank_groups —
+    앞 순위까지 누적 top_n명 미만일 때만 다음 순위 묶음 전체를 넣는다(2026-12-04 변경).
     AI = 내 팀 경기 실측(real_match_stats, 이 리그 팀 몫) + AI끼리 경기(league_live_stats). 내 선수 = 이번 시즌 리그 기록."""
     # 이번 시즌 그 리그에서 실제로 뛴 팀(43주 승강 반영 뒤에도 그 시즌 리그 기준) — 경기 결과로 찾는다.
     tids = set()
@@ -451,16 +467,8 @@ def ranking(c, league_id, year, top_n=10):
     for key, idx in (("goals", 0), ("assists", 1)):
         items = sorted(((v[idx], pid) for pid, v in tot.items() if v[idx] > 0),
                        key=lambda t: (-t[0], t[1] != MY_PLAYER_ID, t[1]))
-        # [2026-12 신민용 확정] 표시 순위 = Dense(1, 2, 2, 3 …), 남기는 줄 = Dense 순위 top_n까지 그 순위 동점자 전부 —
-        # "1위 2명·2위 5명·3위 7명이면 3위까지 14명이 다 떠야 한다". 예전(표준 경쟁 순위 top_n 컷)은 동점자가 많으면
-        # 순위가 9위쯤에서 끊겼다.
-        rows, rank, prev = [], 0, None
-        for val, pid in items:
-            if val != prev:
-                rank += 1
-                if rank > top_n:
-                    break
-                prev = val
+        rows = []
+        for rank, val, pid in cut_rank_groups(items, top_n):
             rows.append({"rank": rank, "player_id": pid, "value": val, "is_me": pid == MY_PLAYER_ID,
                          "name": (my_name or "나") if pid == MY_PLAYER_ID else (custom.get(pid) or ai_player_code(pid)),
                          "team_name": teams.get(tot[pid][2], "")})

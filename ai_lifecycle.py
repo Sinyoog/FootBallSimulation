@@ -946,6 +946,9 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 나이·성장 직전이어야 교체 신인이 예전(43주 생성)과 똑같이 이번 오프시즌 나이·성장을 거친다.
     promo_rebuild_offseason(c, year)
     grew, aged = _age_and_progress(c)   # 자체적으로 전용 컬럼 SELECT (포지션 위치접근 최적화라 별도 유지)
+    # [2026-12-05 신설] 이제 ai_players.age는 다음 해(year+1) 나이 — 이 뒤 은퇴·정리 아카이브의 나이 기준 연도
+    # (database.fill_retired_extra_fields → ai_players_retired.age_year, 화면 "그 해 나이" 역산 전용).
+    c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('ai_age_year', ?)", (str(year + 1),))
     _ta1 = _time_perf.perf_counter()
 
     # [최적화] _retire_and_replace와 _transfer_market이 각자 따로 부르던
@@ -11323,6 +11326,14 @@ def _pending_dest_team_ids(c) -> set:
             _tid = None
         if _tid:
             out.add(int(_tid))
+    # [2026-12-06 MYV_CALLUP_RESERVE] 가상 유스 소속 내 선수의 콜업 예약(my_youth.reserve_callup) — 모구단 1군 자리도 같은 방식으로
+    # 비워 둔다. 칸이 없는 예전 세이브는 건너뛴다.
+    try:
+        _cu = c.execute("SELECT vy_callup_team FROM my_player WHERE id=1").fetchone()
+        if _cu and _cu[0]:
+            out.add(int(_cu[0]))
+    except Exception:
+        pass
     return out
 
 
@@ -12060,6 +12071,14 @@ def _rebalance_squad_sizes(c, year):
     # 예약 목적지도 정원을 1 줄여 둔다(떠날 팀 몫은 실제로 떠날 때까지 그대로 유지 — 1~3주차 27명
     # 방지). 목적지가 이미 강팀 오퍼 빈자리(_vacancy_team_ids)면 그 빈자리가 곧 내 자리라 한 번만 줄인다.
     _my_dest_ids = _pending_dest_team_ids(c) - ({_my_team_id} if _my_team_id else set())
+    # [2026-12-06 MYV_CALLUP_RESERVE] 콜업 예약 구단은 정원 정리 때 내 포지션 그룹 최저 OVR 선수를 먼저 내보낸다(내보낼 선수 = 내 자리).
+    _cu_team, _cu_pos = 0, None
+    try:
+        _cu_r = c.execute("SELECT vy_callup_team, position FROM my_player WHERE id=1").fetchone()
+        if _cu_r and _cu_r[0]:
+            _cu_team, _cu_pos = int(_cu_r[0]), _cu_r[1]
+    except Exception:
+        pass
     # [2026-11-22 1단계] 실제 유스팀 인원·GK·포지션은 오프시즌 끝 _youth_exact26 한 곳에서 맞춘다 — 여기서 유스팀을
     # 줄이고(빈자리 −1·포지션 맞바꾸기) 끝에서 다시 만드는 생성 → 정리 반복(기준 S10b)을 막으려고 유스팀은 건너뛴다.
     _vy_skip_youth = set(_youth_aff(c)) if _VY.stage1() else set()
@@ -12156,6 +12175,13 @@ def _rebalance_squad_sizes(c, year):
             if _yr_fresh:
                 _protected_max = _protected_max | {_pid for _pid, _ppos, _povr in roster if _pid in _yr_fresh}
             _candidates = sorted(roster, key=lambda t: t[2])  # 기존과 동일: OVR 오름차순
+            _cu_first = []
+            if _cu_team and tid == _cu_team and _cu_pos:
+                _cu_g = _GROUP_KEY.get(_pos_category(_cu_pos), "MF")
+                _cu_c = [r for r in roster if r[0] not in _protected_max
+                         and _GROUP_KEY.get(_pos_category(r[1]), "MF") == _cu_g]
+                if _cu_c:
+                    _cu_first = [min(_cu_c, key=lambda r: ((r[2] or 0), r[0]))[0]]
             # [2026-11-18 측면 좌우 균형] 순서는 그대로, 측면 차이를 허용치 넘게 벌리는 선수만 뒤로 미룬다.
             if _CL.full():
                 # [2026-11-21 B3] 초과 칸(자유 판매) 선수부터, 그 안에서 OVR 낮은 순 — 한 명씩 다시 판정
@@ -12169,6 +12195,9 @@ def _rebalance_squad_sizes(c, year):
             # 방식대로 보호 대상에서도 채운다 — 스쿼드가 영구히 과다한
             # 상태로 남는 것보다는 이 편이 낫다(신민용 원안의 "매우 드문
             # 극단 예외" 취급과 동일한 원칙).
+            if _cu_first:   # [2026-12-06] 콜업 예약 — 내 포지션 그룹 최저 OVR 선수를 첫 번째로(나머지 초과분은 기존 순서)
+                picks = (_cu_first + [x for x in picks if x != _cu_first[0]])[:excess]
+                _CL.LOG["callup_reserve_out"] += 1
             if len(picks) < excess:
                 _picked = set(picks)
                 _rest = [_pid for _pid, _ppos, _povr in _candidates if _pid not in _picked]

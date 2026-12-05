@@ -2391,7 +2391,7 @@ def _fetch_quick_player(player_id):
     is_retired = False
     if row is None:
         row = conn.execute(
-            "SELECT position, nationality, age, retirement_year FROM ai_players_retired WHERE id=?",
+            "SELECT position, nationality, age, retirement_year, age_year FROM ai_players_retired WHERE id=?",
             (player_id,)).fetchone()
         is_retired = row is not None
     conn.close()
@@ -2410,6 +2410,8 @@ def _fetch_quick_player(player_id):
         "sub_positions": _subp_display(player_id, row["position"] or ""),   # [2026-11-25] 부포 2개
         "age": row["age"],
         "retirement_year": row["retirement_year"],
+        # [2026-12-05] 은퇴 선수 나이의 기준 연도(wb.retired_age_ref_year 주석) — 현역은 None
+        "age_ref_year": (row["age_year"] or row["retirement_year"]) if is_retired else None,
     }
 
 
@@ -3762,7 +3764,8 @@ class WorldBrowserWindow(QDialog):
             pl["ctx_age"] = None
             if ctx_year is not None and pl.get("age") is not None:
                 try:
-                    _ref = pl.get("retirement_year") or wb.get_current_game_year()
+                    _ref = (pl.get("age_ref_year") or pl.get("retirement_year")
+                            or wb.get_current_game_year())   # [2026-12-05] 오프시즌 은퇴 나이 기준 연도 보정
                     _a = int(pl["age"]) - (int(_ref) - int(ctx_year))
                     pl["ctx_age"] = _a if _a > 0 else None
                 except (TypeError, ValueError):
@@ -11839,7 +11842,9 @@ class WorldBrowserWindow(QDialog):
         # 정확히 알고 있으니(ai_players_retired) 그 기준으로, 현역
         # 선수는 지금(현재 게임 연도)/현재 나이 기준으로 1년=1살 단순
         # 역산한다(이 게임 나이 증가 규칙과 일치 — 매 시즌 정확히 1살).
-        age_ref_year = retirement_year if retirement_year else wb.get_current_game_year()
+        # [2026-12-05] 은퇴 선수는 아카이브 나이의 기준 연도(오프시즌 은퇴·정리 = 은퇴 연도+1)로 — wb.retired_age_ref_year
+        age_ref_year = (wb.retired_age_ref_year(player_id, retirement_year) if retirement_year
+                        else wb.get_current_game_year())
 
         def _age_at(year):
             if current_age is None or age_ref_year is None:

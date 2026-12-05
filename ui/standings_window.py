@@ -92,6 +92,9 @@ class StandingsWindow(QDialog):
         _rp.addLayout(_rv, 1)
 
         self._rank_tbls = {}
+        self._rank_pids = {}        # 표별 줄 → 선수 id(league_live.ranking의 player_id, 내 선수 = -1)
+        self._rank_sel_pid = None   # 마지막으로 이름을 누른 선수(같은 이름을 다시 누르면 상세 창)
+        self._rank_popup = None
 
         for key, title, unit in (("goals", "⚽ 득점 순위", "골"), ("assists", "🅰 도움 순위", "도움")):
             panel = QWidget()
@@ -110,6 +113,11 @@ class StandingsWindow(QDialog):
             t.verticalHeader().setVisible(False)
             t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
             t.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            # [2026-12-05 신설, 신민용 요청] 선수 이름을 한 번 누르면 그 줄 선택, 같은 이름을 한 번 더 누르면
+            # 메인 화면 포메이션에서 선수를 눌렀을 때와 같은 선수 상세 창(이름·OVR·국적 수정 포함)이 뜬다.
+            t.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+            t.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+            t.cellClicked.connect(lambda r, col, _k=key: self._on_rank_cell_clicked(_k, r, col))
 
             pv.addWidget(t, 1)
             _rv.addWidget(panel)
@@ -261,6 +269,8 @@ class StandingsWindow(QDialog):
             data = {}
         for key, t in self._rank_tbls.items():
             rows = data.get(key) or []
+            self._rank_pids[key] = [r.get("player_id") for r in rows]
+            t.clearSelection()
             t.setRowCount(max(1, len(rows)))
             if not rows:
                 t.setSpan(0, 0, 1, t.columnCount())
@@ -281,6 +291,101 @@ class StandingsWindow(QDialog):
                         it.setForeground(QColor("#00ff66"))
                     t.setItem(i, j, it)
         self._rank_w = self._fit_rank_tables()
+        # 갱신으로 표를 다시 그려도 이름을 눌러 둔 선수는 선택 표시를 되살린다(한 번 더 누르면 상세 창).
+        _sel = self._rank_sel_pid
+        if _sel is not None:
+            for key, t in self._rank_tbls.items():
+                if _sel in self._rank_pids.get(key, []):
+                    t.selectRow(self._rank_pids[key].index(_sel))
+                    break
+            else:
+                self._rank_sel_pid = None
+
+    _RANK_NAME_COL = 1
+
+    def _on_rank_cell_clicked(self, key, row, col):
+        """[2026-12-05 신설, 신민용 요청] 이름 칸: 처음 누르면 선택만, 같은 선수 이름을 다시 누르면 선수 상세 창.
+        다른 칸을 누르면 선택만 바뀌고 '같은 이름 두 번' 기억은 지운다."""
+        pids = self._rank_pids.get(key) or []
+        pid = pids[row] if 0 <= row < len(pids) else None
+        for k, t in self._rank_tbls.items():   # 다른 표(득점↔도움)의 선택 표시는 지운다
+            if k != key:
+                t.clearSelection()
+        if pid is None or col != self._RANK_NAME_COL:
+            self._rank_sel_pid = None
+            return
+        if self._rank_sel_pid == pid:
+            self._open_rank_player_popup(pid)
+            return
+        self._rank_sel_pid = pid
+
+    def _rank_player_dict(self, pid):
+        """선수 상세 창(PlayerStatPopup)에 넘길 선수 정보 — 메인 화면 포메이션과 같은 모양.
+        내 선수는 my_player, AI는 ai_players(포메이션과 같은 표시 이름) + 지금 소속 팀·리그. 은퇴 등으로 없으면 None."""
+        from league_live import MY_PLAYER_ID
+        if pid == MY_PLAYER_ID:
+            from constants import ALL_STATS
+            p = get_player()
+            if not p:
+                return None
+            pl = {"id": -1, "name": p.get("name", "나"), "position": p.get("position", "MF"),
+                  "ovr": p.get("ovr", 40), "is_me": True, "injured": bool(p.get("injured")),
+                  "age": p.get("age", 0), "nationality": p.get("nationality", ""),
+                  "nationality2": p.get("nationality2", ""), "nationality3": p.get("nationality3", ""),
+                  "nationality4": p.get("nationality4", ""),
+                  "foot": p.get("foot") or "", "sub_role": p.get("sub_role") or "",
+                  **{s_: p.get(s_, 0) for s_ in ALL_STATS}}
+            team_id = p.get("current_team_id")
+        else:
+            from ui.formation_widget import _fetch_single_ai_player
+            pl = _fetch_single_ai_player(pid)
+            if pl is None:
+                return None
+            team_id = pl.get("team_id")
+        if team_id:
+            conn = get_conn()
+            try:
+                r = conn.execute("SELECT t.name AS club, t.current_tier AS tier, cn.name AS country "
+                                 "FROM teams t LEFT JOIN leagues l ON l.id=t.league_id "
+                                 "LEFT JOIN countries cn ON cn.id=l.country_id WHERE t.id=?", (team_id,)).fetchone()
+            finally:
+                conn.close()
+            if r:
+                pl["club"] = r["club"] or ""
+                pl["club_tier"] = r["tier"]
+                pl["club_country"] = r["country"] or ""
+        return pl
+
+    def _open_rank_player_popup(self, pid):
+        pl = self._rank_player_dict(pid)
+        if pl is None:
+            return
+        from ui.formation_widget import PlayerStatPopup
+        popup = self._rank_popup
+        if popup is not None:
+            try:
+                popup.isVisible()   # 이미 닫혀 지워진 창인지 확인
+            except RuntimeError:
+                popup = None
+        if popup is not None:
+            popup.load_player(pl)   # 이미 떠 있으면 창은 그대로 두고 내용만 바꾼다(포메이션과 같다)
+        else:
+            popup = PlayerStatPopup(pl, self)
+            popup.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            popup.finished.connect(self._on_rank_popup_closed)
+            self._rank_popup = popup
+        if not popup.isVisible():
+            popup.show()
+        popup.raise_()
+        popup.activateWindow()
+
+    def _on_rank_popup_closed(self, *_a):
+        """상세 창에서 이름을 바꿨을 수 있으니 순위 표 이름을 다시 읽는다."""
+        self._rank_popup = None
+        try:
+            self._fill_table()   # 이름 길이가 바뀌면 순위 표 너비·창 너비도 같이 맞춘다
+        except RuntimeError:
+            pass   # 순위표 창이 먼저 닫힌 경우
 
     _CONT_TABLES = (("champions", "cl_tournaments", "cl_entries"),
                     ("europa", "el_tournaments", "el_entries"),

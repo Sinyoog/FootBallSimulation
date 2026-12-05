@@ -251,6 +251,113 @@ def search_teams(name_query=None, continent=None, country_id=None, grade=None, t
     return rows
 
 
+def search_youth_teams(name_query=None, grade=None, country_id=None, tier=None, sort=None, limit=30,
+                       exclude_military=True, age=None, with_ovr=True):
+    """[2026-12-06 신설, 신민용 요청: "직접 지원에 유스 필터 — 구단의 B팀이랑 U-18 이런 팀들이 뜨게, 지금 있는 유스팀만"]
+    직접 지원 화면 유스 필터용 — 지금 세계에 있는 유스팀만 돌려준다.
+      · 리그 소속 산하팀(B·C팀 — classification_status 'AFFILIATE' + 모구단): 그 팀 리그·부수 그대로.
+      · 리그 밖 가상 유스(U-15·U-18·U-21 — 'VIRTUAL_YOUTH'): 폐쇄(vy_grace closed=1)된 팀은 빼고, 승강으로 새로 생긴 팀은
+        넣는다(월드 생성 때 목록이 아니라 지금 DB 상태). 해체 유예 중인 팀은 남긴다(아직 있음 — 지원은 화면에서 막는다).
+        이름은 내 나이로 들어갈 단계("모구단 U-18" 등, my_youth.stage_for_age), 단계가 없으면 "모구단 유스".
+        나라·부수·등급은 모구단 기준.
+    반환 dict 키는 search_teams와 같다(+ is_virtual, parent_id, parent_name, stage, vy_state).
+    name_query는 팀명·모구단명·리그명·국가명 어디든. sort: None(무작위)/"ovr_asc"/"ovr_desc". 읽기 전용."""
+    import random as _rnd
+    import re
+    from constants import get_league_grade
+    conn = get_conn()
+    try:
+        if name_query:
+            m = re.search(r"(\d+)\s*부", name_query)
+            if m:
+                tier = int(m.group(1)) if tier is None else tier
+                name_query = (name_query[:m.start()] + name_query[m.end():]).strip() or None
+        mil = None
+        if exclude_military:
+            from constants import MILITARY_COUNTRY
+            mil = MILITARY_COUNTRY
+        rows = []
+        for r in conn.execute(
+                "SELECT t.id, t.name, l.id AS league_id, l.name AS league_name, l.tier, cn.id AS country_id, cn.name AS country, "
+                "cn.flag AS flag, cn.grade AS cgrade, cn.continent AS continent, pt.id AS parent_id, pt.name AS parent_name "
+                "FROM teams t JOIN leagues l ON l.id = t.league_id JOIN countries cn ON cn.id = l.country_id "
+                "JOIN teams pt ON pt.id = t.parent_team_id "
+                "WHERE t.classification_status = 'AFFILIATE' AND t.parent_team_id IS NOT NULL").fetchall():
+            d = dict(r)
+            d.update(is_virtual=False, stage=None, vy_state="")
+            rows.append(d)
+        closed, grace = set(), set()
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vy_grace'").fetchone():
+                for vt, cl in conn.execute("SELECT vt_id, closed FROM vy_grace").fetchall():
+                    (closed if cl else grace).add(int(vt))
+        except Exception:
+            pass
+        aff_par = {r[0] for r in conn.execute(
+            "SELECT DISTINCT parent_team_id FROM teams WHERE classification_status='AFFILIATE' AND parent_team_id>0")}
+        stage_fn = None
+        if age is not None:
+            try:
+                from my_youth import stage_for_age as stage_fn
+            except Exception:
+                stage_fn = None
+        for r in conn.execute(
+                "SELECT v.id, pt.name AS parent_name, pt.id AS parent_id, l.id AS league_id, l.name AS league_name, l.tier, "
+                "cn.id AS country_id, cn.name AS country, cn.flag AS flag, cn.grade AS cgrade, cn.continent AS continent "
+                "FROM teams v JOIN teams pt ON pt.id = v.parent_team_id JOIN leagues l ON l.id = pt.league_id "
+                "JOIN countries cn ON cn.id = l.country_id WHERE v.classification_status = 'VIRTUAL_YOUTH'").fetchall():
+            d = dict(r)
+            if d["id"] in closed:
+                continue
+            stg = stage_fn(int(age), d["parent_id"] in aff_par) if stage_fn else None
+            d.update(name=f"{d['parent_name']} {stg or '유스'}", is_virtual=True, stage=stg,
+                     vy_state=("grace" if d["id"] in grace else ""))
+            rows.append(d)
+        gc = {}
+        out = []
+        q = (name_query or "").lower()
+        for d in rows:
+            if mil and d["country"] == mil:
+                continue
+            if country_id and d["country_id"] != country_id:
+                continue
+            if tier and (d["tier"] or 0) != tier:
+                continue
+            g = gc.get(d["country"])
+            if g is None:
+                g = gc[d["country"]] = get_league_grade(d["country"], d["cgrade"])
+            d["grade"] = g
+            if grade and g != grade:
+                continue
+            if q and not any(q in (d.get(k) or "").lower() for k in ("name", "parent_name", "league_name", "country")):
+                continue
+            out.append(d)
+        avg = {}
+        if with_ovr and out:
+            ids = sorted({d["id"] for d in out})
+            for i in range(0, len(ids), 500):
+                part = ids[i:i + 500]
+                avg.update(dict(conn.execute(
+                    f"SELECT team_id, AVG(ovr) FROM (SELECT team_id, ovr, ROW_NUMBER() OVER (PARTITION BY team_id "
+                    f"ORDER BY ovr DESC) rn FROM ai_players WHERE team_id IN ({','.join('?' * len(part))})) "
+                    f"WHERE rn <= 11 GROUP BY team_id", part).fetchall()))
+        for d in out:
+            d["avg_ovr"] = avg.get(d["id"])
+    finally:
+        conn.close()
+    if name_query:
+        nq = name_query
+        out.sort(key=lambda d: (d["name"] != nq, not d["name"].startswith(nq), d["avg_ovr"] is None, d["name"]))
+        return out[:max(limit, 500)]
+    if sort == "ovr_asc":
+        out.sort(key=lambda d: (d["avg_ovr"] is None, d["avg_ovr"] or 0, d["id"]))
+    elif sort == "ovr_desc":
+        out.sort(key=lambda d: (d["avg_ovr"] is None, -(d["avg_ovr"] or 0), d["id"]))
+    else:
+        _rnd.Random().shuffle(out)   # 화면 둘러보기용 — 게임 공용 random은 쓰지 않는다
+    return out[:limit]
+
+
 # ─────────────────────────────────────────
 # 1b. 선수 검색 (세계 축구 기록실 "선수 검색" 탭)
 # ─────────────────────────────────────────
@@ -1785,6 +1892,26 @@ def get_current_game_year():
     return row["current_year"] if row else None
 
 
+# [2026-12-05 신설, 신민용 리포트: "U-23 올림픽에 24세가 나온다"] 은퇴 아카이브 나이(ai_players_retired.age)가
+# 몇 년도 나이인지 — age_year(오프시즌 나이 +1 뒤 아카이브는 은퇴 연도+1), 없으면(예전 세이브·시즌 중 정리) 은퇴 연도.
+# 지난 연도 나이 = age − (이 값 − 그 해). 예전엔 늘 은퇴 연도로 역산해 오프시즌 은퇴·정리 선수가 1살 많게 보였다.
+RETIRED_AGE_REF_SQL = "COALESCE(age_year, retirement_year)"
+
+
+def retired_age_ref_year(player_id, retirement_year):
+    """은퇴 선수 한 명의 나이 역산 기준 연도(RETIRED_AGE_REF_SQL과 같은 규칙). 은퇴 연도가 없으면 그대로 돌려준다."""
+    if not retirement_year or not isinstance(player_id, int) or player_id <= 0:
+        return retirement_year
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT age_year FROM ai_players_retired WHERE id=?", (player_id,)).fetchone()
+    except Exception:
+        r = None
+    finally:
+        conn.close()
+    return r[0] if (r and r[0]) else retirement_year
+
+
 def get_ai_player_career_history(player_id, current_team_id, retirement_year=None, current_age=None):
     """[2026-08 버그수정, 신민용 리포트: "선수 검색 소속팀 대회 기록에
     2000~2009년 리그 우승 5회인데 통산 수상엔 18회로 뜬다 — 팀 검색
@@ -1816,7 +1943,8 @@ def get_ai_player_career_history(player_id, current_team_id, retirement_year=Non
     "years": [...]} — 호출부가 그대로 갈아 끼울 수 있다."""
     timeline = get_ai_player_team_timeline(player_id, current_team_id)
 
-    age_ref_year = retirement_year if retirement_year else get_current_game_year()
+    age_ref_year = (retired_age_ref_year(player_id, retirement_year) if retirement_year
+                    else get_current_game_year())   # [2026-12-05] 오프시즌 은퇴 나이 기준 연도 보정
     # [2026-08 버그수정, 신민용 리포트: "2004(18세) 밑에 2003/2002가 있는데
     # 거기부터 OVR이 안 찍힌다 — 성장기라 안 되는 거 아니냐"] 실제 원인은
     # 성장/하락과 무관했다 — 바로 아래 earliest_debut_year이 "모든 신인은
@@ -2546,7 +2674,7 @@ def _lineup_h2_role(conn, team_id, year, player_id, cur_year=None):
         _miss = [i for i in ids if i not in pos]
         if _miss:
             ph2 = ",".join("?" * len(_miss))
-            for r in conn.execute(f"SELECT id, position, age, retirement_year FROM ai_players_retired "
+            for r in conn.execute(f"SELECT id, position, age, {RETIRED_AGE_REF_SQL} FROM ai_players_retired "
                                   f"WHERE id IN ({ph2})", _miss):
                 pos[r[0]] = r[1]
                 if r[2] is not None and r[3] is not None:
@@ -3260,7 +3388,13 @@ def get_my_player_career_history():
     _empty_awards = {"league": 0, "cup": 0, "cl": 0, "cwc": 0,
                       "cl_champions": 0, "el_champions": 0, "ecl_champions": 0, "sc_champions": 0,
                       "dsc_champions": 0, "lower_cup_champions": 0}
-    if not stints:
+    # [2026-12-04 ③] 가상 유스 경력(my_youth_history, 조회만) — 프로 재직이 없는 해에만 연도 줄을 더한다(아래 끝).
+    try:
+        import my_youth as _MYV
+        _yrows = _MYV.career_youth_rows()
+    except Exception:
+        _MYV, _yrows = None, []
+    if not stints and not _yrows:
         return {"awards": dict(_empty_awards), "years": []}
 
     cur_year = get_current_game_year()
@@ -3625,6 +3759,26 @@ def get_my_player_career_history():
                 _half_entry.setdefault("_comp_stats", {}).update(_half_comp)
             out.append(_half_entry)
             _count_trophies(_half_entry, awards)
+    # [2026-12-04 ③] 유스 연도 줄 — 그 해에 프로 재직 기록이 없을 때만. 기록(출전·골·도움)·연봉 칸은 비운다.
+    # 같은 유스팀 안의 진급은 "모구단 U-15 → U-18" 한 이름, 다른 유스팀이면 그 해부터 다른 이름.
+    if _yrows:
+        try:
+            import game_engine as _ge
+            _pos = (_ge.get_player() or {}).get("position") or None
+        except Exception:
+            _pos = None
+        _pro_years = set(by_year.keys())
+        _yo = []
+        for _yr in _yrows:
+            for _yy in _MYV.youth_years(_yr, cur_year or _yr["start_year"]):
+                if _yy in _pro_years:
+                    continue
+                _yo.append({"year": _yy, "league": ("유스 (리그 없음)" + (f" · {_yr['kind']}" if _yr.get('kind') else "")), "cup": None, "cl": None,
+                            "cwc": None, "sc": None, "dsc": None, "cl_kind": None,
+                            "_main_team_name": _yr["team_label"], "_main_team_id": _yr["parent_id"],
+                            "_main_position": _pos, "_is_youth": True})
+        if _yo:
+            out = sorted(out + _yo, key=lambda _e: -(_e.get("year") or 0))   # 안정 정렬 — 같은 해 프로 줄 순서 유지
     return {"awards": awards, "years": out}
 
 
@@ -9341,8 +9495,8 @@ def _players_club_at(conn, player_ids, year, week):
                 for r in conn.execute(f"SELECT id, age FROM ai_players WHERE id IN ({ph})", _yp):
                     if r["age"] is not None and _cy is not None:
                         _age_then[r["id"]] = int(r["age"]) - max(0, int(_cy) - int(year))
-                for r in conn.execute(f"SELECT id, age, retirement_year FROM ai_players_retired "
-                                      f"WHERE id IN ({ph})", _yp):
+                for r in conn.execute(f"SELECT id, age, {RETIRED_AGE_REF_SQL} AS retirement_year "
+                                      f"FROM ai_players_retired WHERE id IN ({ph})", _yp):
                     if r["age"] is not None and r["retirement_year"] is not None and r["id"] not in _age_then:
                         _age_then[r["id"]] = int(r["age"]) - max(0, int(r["retirement_year"]) - int(year))
             for pid in _yp:
@@ -10087,7 +10241,8 @@ def get_country_tournament_squad(tournament_id, country_name):
             try:
                 _ph3 = ",".join("?" * len(missing_ids))
                 _ret_year = {r["id"]: r["retirement_year"] for r in c.execute(
-                    f"SELECT id, retirement_year FROM ai_players_retired WHERE id IN ({_ph3})",
+                    f"SELECT id, {RETIRED_AGE_REF_SQL} AS retirement_year FROM ai_players_retired "
+                    f"WHERE id IN ({_ph3})",
                     missing_ids)}
             except Exception:
                 _ret_year = {}
@@ -13486,7 +13641,7 @@ def _finance_my_rows(conn, team_id, year, wranges):
         if r["team_id"] == team_id:
             out.append({**base, "side": "in"})
         if prev_tid == team_id:
-            out.append({**base, "side": "out"})
+            out.append({**base, "side": "out", "to_team_id": r["team_id"]})   # [2026-12-06] 유스 수익 ②가 행선지를 본다
     return out
 
 
@@ -13661,7 +13816,7 @@ def _finance_squad_salaries(conn, team_id, year, mode):
             # (database.py의 history 정리 참고) — 은퇴 스냅샷에 남아 있으면
             # 그 값이라도 쓴다.
             for r in conn.execute(
-                    f"SELECT id, age, ovr, retirement_year FROM ai_players_retired"
+                    f"SELECT id, age, ovr, {RETIRED_AGE_REF_SQL} AS retirement_year FROM ai_players_retired"
                     f" WHERE id IN ({ph})", part):
                 if r["id"] not in age_by:
                     age_by[r["id"]] = r["age"] - ((r["retirement_year"] or year) - year)
@@ -13739,6 +13894,103 @@ def _finance_manager_salary(conn, team_id, year):
     return int(pay[0]) if pay and pay[0] else 0
 
 
+def _finance_youth_sales(conn, team_id, sells, ai_wins, my_wins, year=None):
+    """[2026-12-06 신설, 신민용 요청: "이적 시장 및 선수 운영에 유스 수익 — AI 선수도 포함"] 그 기간 이 구단이 유스로 번 돈.
+    반환 (금액 합, 건수 — 이적료가 있는 거래만. 유스 외부 데뷔 같은 무상 이동은 수익이 아니라 세지 않는다). 셋을 더한다:
+      ① 이 팀(1군)이 판 유스 출신 선수 판매액 — sells(이 팀 완전 이적 판매 행) 중 커리어 첫 이적 기록이 이 구단 유스팀
+         (이 팀 아래 산하팀 B·C팀·가상 유스 U-21 등, 이 팀 자신 제외)에서 나간 선수(본표 + 보관표). 내 선수는 유스 기록
+         (my_youth_history 모구단)이 이 팀이거나 첫 프로 소속이 이 팀 산하팀이면.
+      ② 이 구단 유스팀(B·C팀 등)이 구단 밖으로 판 판매액 — 구단 안 이동(유스 → 산하팀 → 1군)은 빼고, 임대·시스템 자동 기록 제외.
+      ③ 내 선수가 이 구단 유스를 떠나 다른 성인팀에 가며 들어온 육성 보상금(my_youth_history.comp_amount).
+    ①은 총 판매 안에 이미 들어 있는 내역, ②·③은 이 팀 화면의 총 판매·총수입에는 없는 돈(유스팀 쪽 거래)이다.
+    한 거래는 한 구단에만 — 유스 수익은 최상위 구단(모구단이 없는 팀)에만 잡는다. 이 팀 자신이 유스팀·산하팀이면 (0, 0)
+    (그 거래는 최상위 구단의 ②로 잡힌다 — 3단 사슬 "C팀 → B팀 → 1군"에서 B팀 화면과 1군 화면에 같은 거래가 두 번 잡히지 않게).
+    ②에는 내 선수가 유스팀(B·C팀) 소속일 때 구단 밖으로 팔린 거래도 들어간다(_finance_my_rows).
+    월드 생성 때부터 1군에 있던 선수의 "게임 시작 전 유스 이력"은 표시만 하고 저장하지 않으므로 세지 않는다. 읽기 전용·난수 없음."""
+    try:
+        par = {int(a): int(b) for a, b in conn.execute(
+            "SELECT id, parent_team_id FROM teams WHERE parent_team_id IS NOT NULL AND parent_team_id > 0").fetchall()}
+    except Exception:
+        return 0, 0
+    team_id = int(team_id)
+    if team_id in par:
+        return 0, 0
+    ys, frontier = set(), {team_id}
+    for _ in range(4):
+        nxt = {t for t, pp in par.items() if pp in frontier} - ys - {team_id}
+        if not nxt:
+            break
+        ys |= nxt
+        frontier = nxt
+    tot = n = 0
+    if not ys:
+        return 0, 0
+    # ① 1군이 판 유스 출신
+    ai_ids = sorted({r["player_id"] for r in sells if not r.get("is_me") and r.get("player_id") is not None})
+    first_from = {}
+    for i in range(0, len(ai_ids), 500):
+        part = ai_ids[i:i + 500]
+        ph = ",".join("?" * len(part))
+        for tbl in ("ai_transfer_log", "ai_transfer_log_archive"):
+            try:
+                for pid, y, mid, rid, ft in conn.execute(
+                        f"SELECT player_id, year, COALESCE(is_mid_season,0), id, from_team_id FROM {tbl} "
+                        f"WHERE player_id IN ({ph})", part).fetchall():
+                    k = (y or 0, mid or 0, rid or 0)
+                    if pid not in first_from or k < first_from[pid][0]:
+                        first_from[pid] = (k, ft)
+            except Exception:
+                pass
+    me_youth = None
+    for r in sells:
+        if r.get("is_me"):
+            if me_youth is None:
+                me_youth = False
+                try:
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='my_youth_history'").fetchone():
+                        me_youth = conn.execute("SELECT 1 FROM my_youth_history WHERE parent_id=? LIMIT 1",
+                                                (team_id,)).fetchone() is not None
+                    if not me_youth:
+                        r0 = conn.execute("SELECT team_id FROM career_entries WHERE team_id > 0 "
+                                          "ORDER BY start_year, start_week, id LIMIT 1").fetchone()
+                        me_youth = bool(r0 and r0[0] in ys)
+                except Exception:
+                    me_youth = False
+            hit = me_youth
+        else:
+            ff = first_from.get(r.get("player_id"))
+            hit = bool(ff and ff[1] in ys)
+        if hit:
+            tot += r.get("fee") or 0
+            n += 1 if (r.get("fee") or 0) > 0 else 0
+    # ② 유스팀(리그 소속 산하팀 등)이 구단 밖으로 판 판매
+    system = ys | {team_id}
+    for yt in sorted(ys):
+        for r in _finance_ai_rows(conn, yt, ai_wins):
+            if (r.get("from_team_id") == yt and r.get("to_team_id") not in system and not r.get("is_loan")
+                    and (r.get("transfer_type") or "") not in _FINANCE_EXCLUDED_TYPES):
+                tot += r.get("fee") or 0
+                n += 1 if (r.get("fee") or 0) > 0 else 0
+        if year is not None:
+            for r in _finance_my_rows(conn, yt, year, my_wins):
+                if (r.get("side") == "out" and r.get("to_team_id") not in system
+                        and (r.get("transfer_type") or "") not in _FINANCE_EXCLUDED_TYPES):
+                    tot += r.get("fee") or 0
+                    n += 1 if (r.get("fee") or 0) > 0 else 0
+    # ③ 내 선수 육성 보상금
+    try:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='my_youth_history'").fetchone():
+            for ey, ew, comp in conn.execute(
+                    "SELECT end_year, end_week, comp_amount FROM my_youth_history WHERE parent_id=? AND comp_amount > 0",
+                    (team_id,)).fetchall():
+                if any(ey == wy and wlo <= (ew or 0) < whi for wy, wlo, whi in my_wins):
+                    tot += comp or 0
+                    n += 1
+    except Exception:
+        pass
+    return tot, n
+
+
 def get_team_season_finance(team_id, year, mode="second", conn=None):
     """그 해 그 팀이 쓴 금액. mode: first(상반기)/second(하반기)/both(총합).
 
@@ -13777,6 +14029,7 @@ def get_team_season_finance(team_id, year, mode="second", conn=None):
 
     total_in = sum(r.get("fee") or 0 for r in buys)
     total_out = sum(r.get("fee") or 0 for r in sells)
+    _youth_out, _youth_n = _finance_youth_sales(conn, team_id, sells, ai_wins, my_wins, year)   # [2026-12-06] 유스로 번 돈
     _loan_in_fee = sum(r.get("fee") or 0 for r in loan_in)
     _loan_out_fee = sum(r.get("fee") or 0 for r in loan_out)
 
@@ -13855,6 +14108,9 @@ def get_team_season_finance(team_id, year, mode="second", conn=None):
         "총 영입": {"value": total_in, "n": len(buys)},
         "총 판매": {"value": total_out, "n": len(sells)},
         "이적 순수익": {"value": total_out - total_in},
+        # [2026-12-06 신설] 유스로 번 돈(_finance_youth_sales — 1군이 판 유스 출신 + 유스팀의 구단 밖 판매 + 내 선수 육성
+        # 보상금). 참고용 줄 — 총수입·구단 순수익에는 더하지 않는다(① 몫은 총 판매에 이미 있고 ②·③은 유스팀 쪽 돈).
+        "유스 수익": {"value": _youth_out, "n": _youth_n},
         "최고 영입": {"row": _finance_pick(paid, "fee", False), "key": "fee"},
         "최고 판매": {"row": _finance_pick(got, "fee", False), "key": "fee"},
         "최고 연봉": {"row": _finance_pick(sal, "salary", False), "key": "salary"},
@@ -13885,13 +14141,14 @@ def get_team_season_finance(team_id, year, mode="second", conn=None):
 #                           구단 순수익 = 총수입 - 총지출
 #     이적 시장 및 선수 운영 연봉 지출 / 총 영입 / 총 판매
 #                           이적 순수익 = 총 판매 - 총 영입
+#                           유스 수익(2026-12-06) = 유스로 번 돈(_finance_youth_sales) — 참고용, 총수입엔 안 더함
 # (경기장 수익·스폰서십 같은 기타 수입은 이 게임이 아직 집계하지 않으므로
 #  총수입은 선수 거래분만으로 이뤄진다.)
 #
 # 우측 패널(FINANCE_ROW_ORDER)에는 대표 선수 줄과 임대료 내역만 남는다.
 FINANCE_SUMMARY_SECTIONS = (
     ("구단 전체 재정", ("총지출", "총수입", "구단 순수익")),
-    ("이적 시장 및 선수 운영", ("연봉 지출", "총 영입", "총 판매", "이적 순수익")),
+    ("이적 시장 및 선수 운영", ("연봉 지출", "총 영입", "총 판매", "이적 순수익", "유스 수익")),
 )
 
 # 부호 표기 규칙(신민용 확정): 지출은 항상 "-", 수입은 부호 없이,
@@ -13900,7 +14157,7 @@ FINANCE_SUMMARY_SECTIONS = (
 FINANCE_SIGN = {
     "총지출": "minus", "연봉 지출": "minus", "총 영입": "minus",
     "임대 영입료": "minus",
-    "총수입": "plain", "총 판매": "plain", "임대 방출료": "plain",
+    "총수입": "plain", "총 판매": "plain", "임대 방출료": "plain", "유스 수익": "plain",
     "구단 순수익": "auto", "이적 순수익": "auto",
 }
 

@@ -19,7 +19,7 @@ from PyQt6.QtGui import QColor
 import world_browser as wb
 from game_engine import (
     get_apply_attempts_left, get_apply_player_context, calc_apply_prob_with_context, direct_apply_view,
-    direct_apply_scale,
+    direct_apply_scale, direct_apply_ceiling_ref, get_player,
     apply_to_team, DIRECT_APPLY_MAX, is_hard_mode,
 )
 from ui.center_panel import show_toast
@@ -68,6 +68,17 @@ def _prob_label(prob: float, blocked, scale: float = 1.0):
         return "⛔ 하위 유스팀부터 지원 (불가)", "#888888"
     if blocked == "applied":      # [2026-11-18] 같은 구단은 한 지원 기간에 1번
         return "⛔ 이미 지원함 (이번 기간)", "#888888"
+    # [2026-12-06] 리그 밖 유스팀(U-15·U-18·U-21) 직접 지원 막힘 사유
+    if blocked == "youth_pro":
+        return "⛔ 프로 경력 있음 — 유스 불가", "#888888"
+    if blocked == "youth_mine":
+        return "⛔ 현재 소속 유스팀", "#888888"
+    if blocked == "youth_grace":
+        return "⛔ 해체 예정 유스팀 (불가)", "#888888"
+    if blocked == "youth_closed":
+        return "⛔ 해체된 유스팀", "#888888"
+    if blocked == "youth_scope":
+        return "⛔ 해외 유스 영입 안 하는 구단", "#888888"
     if blocked:
         return "⛔ 재능 부족 (불가)", "#888888"
     # [2026-11-18, DIRECT_APPLY_HARDER] 첫 입단 단계는 확률이 배율만큼 낮아졌으니 구간도 같은 배율로(28% / 16% / 6%) —
@@ -83,6 +94,13 @@ def _prob_label(prob: float, blocked, scale: float = 1.0):
 # ① 입력이 멈춘 뒤 한 번만 검색(_SEARCH_DEBOUNCE_MS) ② 표시는 앞쪽 _MAX_SHOW_ROWS팀까지(정확 일치 > 접두 일치 > 이름순이라
 # 찾는 팀은 앞에 온다 — 더 넓으면 국가·부 필터로 좁힌다) ③ 창이 열려 있는 동안 팀별 확률을 캐시(지원하면 비움).
 _SEARCH_DEBOUNCE_MS = 300
+
+
+def _tier_text(r):
+    """[2026-12-06] "부" 칸 — 리그 밖 유스팀은 리그가 없으므로 "유스 (모구단 N부)"."""
+    if r.get("is_virtual"):
+        return f"유스 (모구단 {r['tier']}부)"
+    return f"{r['tier']}부"
 _MAX_SHOW_ROWS = 100
 
 
@@ -91,7 +109,9 @@ class ApplyWindow(QDialog):
         super().__init__(parent)
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.setWindowTitle("🔎 직접 지원")
-        self.setMinimumSize(720, 520)
+        # [2026-12-06 신민용 요청: "유스 필터를 넣어도 검색창이 작아지지 말고 창을 넓혀서"] 유스 필터 칸만큼 창을 넓힌다
+        # (720 → 860) — 검색창 비율(3 : 콤보 1씩)은 그대로라 검색창 실제 폭이 예전보다 좁아지지 않는다.
+        self.setMinimumSize(860, 520)
         self.setStyleSheet(STYLE)
         self.lang = lang
         self.chosen = None
@@ -101,6 +121,7 @@ class ApplyWindow(QDialog):
         self._team_info_wins = []  # [2026-08 신설] "📊 최근 성적"으로 띄운 창들 — GC 방지용 보관
         self._ctx = None           # [2026-11-21] 선수측 계산 캐시(창 열린 동안 동일 — 지원 후 비움)
         self._view_cache = {}      # [2026-11-21] {team_id: (prob, blocked)}
+        self._youth_mode = False   # [2026-12-06] 유스 필터(유스팀만) — 켜면 world_browser.search_youth_teams
         # [2026-08 신설, 난이도 시스템] 어려움 난이도는 "누가 강팀인지" 알
         # 수 없어야 하므로(신민용 확정) 평균OVR 컬럼과 OVR 정렬 필터를
         # 뺀다 — 부(1부/2부)·국가등급(S/A/B..)·이름검색은 그대로 유지
@@ -128,6 +149,12 @@ class ApplyWindow(QDialog):
         hint.setObjectName("hintLbl")
         hint.setWordWrap(True)
         root.addWidget(hint)
+        # [2026-12-06 DIRECT_APPLY_CEILING] 직접 지원 기준선 안내 — 첫 입단 단계에서만 보인다.
+        self.ceil_lbl = QLabel()
+        self.ceil_lbl.setObjectName("hintLbl")
+        self.ceil_lbl.setWordWrap(True)
+        self.ceil_lbl.setStyleSheet("color:#c9a35a;")
+        root.addWidget(self.ceil_lbl)
 
         search_row = QHBoxLayout()
         self.search_edit = QLineEdit()
@@ -167,6 +194,17 @@ class ApplyWindow(QDialog):
             self.tier_combo.addItem(f"{t}부", t)
         self.tier_combo.currentIndexChanged.connect(self._do_search)
         search_row.addWidget(self.tier_combo, 1)
+
+        # [2026-12-06 신설, 신민용 요청: "부수와 정렬 필터 사이에 유스 필터 — 구단의 B팀이랑 U-18 이런 팀들이 뜨게, 지금 있는
+        # 유스팀만"] 켜면 리그 소속 산하팀(B·C팀)과 리그 밖 유스팀(내 나이 단계 U-15·U-18·U-21)만 — 폐쇄된 유스팀은 안 뜨고
+        # 승강으로 새로 생긴 유스팀은 뜬다(world_browser.search_youth_teams). 부·등급·국가는 리그 밖 유스면 모구단 기준.
+        self.youth_combo = QComboBox()
+        self.youth_combo.addItem("유스 OFF", False)
+        self.youth_combo.addItem("유스팀만", True)
+        self.youth_combo.setToolTip("유스팀만: 구단의 B·C팀(리그 소속)과 U-15·U-18·U-21 유스팀(리그 없음)\n"
+                                    "해체된 유스팀은 뜨지 않습니다")
+        self.youth_combo.currentIndexChanged.connect(self._do_search)
+        search_row.addWidget(self.youth_combo, 1)
 
         # [2026-08 신설, 신민용 리포트: "부수 표시 옆에 평균OVR 오름차순/
         # 내림차순 필터 만들어줘"] 기본값은 기존 동작 그대로 무작위 셔플
@@ -260,6 +298,10 @@ class ApplyWindow(QDialog):
         tid, tname = self._selected_team_id, self._selected_team_name
         if tid is None:
             return
+        # [2026-12-06] 리그 밖 유스팀은 기록실에 따로 팀 화면이 없다 — 모구단 기록을 연다.
+        _r = next((x for x in self._rows if x["id"] == tid), None)
+        if _r and _r.get("is_virtual") and _r.get("parent_id"):
+            tid, tname = _r["parent_id"], _r.get("parent_name") or tname
         for w in self._team_info_wins:
             if getattr(w, "_info_team_id", None) == tid:
                 w.raise_(); w.activateWindow()
@@ -282,6 +324,23 @@ class ApplyWindow(QDialog):
         self._refresh_country_options(grade=self.grade_combo.currentData())
         self._do_search()
 
+    def _refresh_ceiling(self):
+        """[2026-12-06 DIRECT_APPLY_CEILING] 기준선 안내 문구 — 첫 입단 단계가 아니거나 스위치가 꺼지면 숨긴다."""
+        if self._ctx is None:
+            self._ctx = get_apply_player_context()
+        ref, why = direct_apply_ceiling_ref(self._ctx)
+        if ref is None:
+            self.ceil_lbl.setVisible(False)
+            return
+        self.ceil_lbl.setVisible(True)
+        if self._hard:
+            self.ceil_lbl.setText("📏 직접 지원은 받은 오퍼보다 낮은 곳에 가는 길입니다 — 받은 오퍼 팀(또는 내 실력)보다 강한 팀은 "
+                                  "성공 확률이 크게 떨어집니다.")
+            return
+        src = "받은 오퍼 중 가장 강한 팀" if why == "offer" else "내 OVR"
+        self.ceil_lbl.setText(f"📏 직접 지원 기준선 {ref:.1f} ({src}) — 평균OVR이 이보다 높은 팀은 3 높을 때마다 "
+                              f"성공 확률이 절반으로 떨어집니다. 유스팀(리그 없음)은 그 팀 안 내 실력으로 판정합니다.")
+
     def _refresh_attempts(self):
         left = get_apply_attempts_left()
         self.attempts_lbl.setText(f"남은 직접 지원 횟수: {left} / {DIRECT_APPLY_MAX}")
@@ -297,6 +356,21 @@ class ApplyWindow(QDialog):
         country_id = self.country_combo.currentData()
         tier = self.tier_combo.currentData()
         sort = self.sort_combo.currentData()
+        self._youth_mode = bool(self.youth_combo.currentData())
+        self._refresh_ceiling()
+        if self._youth_mode:
+            _p = get_player() or {}
+            self._rows = wb.search_youth_teams(name_query=name_query, grade=grade, country_id=country_id, tier=tier,
+                                               sort=sort, limit=30, exclude_military=True, age=_p.get("age"),
+                                               with_ovr=not self._hard)
+            _n = len(self._rows)
+            if _n > _MAX_SHOW_ROWS:
+                self._rows = self._rows[:_MAX_SHOW_ROWS]
+                self.count_lbl.setText(f"검색 결과 {_n}팀 중 {_MAX_SHOW_ROWS}팀 표시 — 국가·부 필터로 좁혀 보세요")
+            else:
+                self.count_lbl.setText("")
+            self._populate_table()
+            return
         # [2026-10 신민용 확정: "다른 나라 국민도 군대에 직접 지원이 된다 — 막아라. 군대는 대한민국
         # 국민만, 오퍼든 입단이든 위에 뜨는 선택지로만 입단"] 직접 지원 목록에서 군팀을 아예 뺀다
         # (대한민국 국민도 마찬가지 — 입대는 오퍼 창 맨 위 군팀 카드로만 한다).
@@ -326,7 +400,7 @@ class ApplyWindow(QDialog):
             if self._hard:
                 vals = [
                     r["country"], r["name"],
-                    f"{r['tier']}부", r["grade"],
+                    _tier_text(r), r["grade"],
                 ]
                 prob_col = None
             else:
@@ -335,7 +409,7 @@ class ApplyWindow(QDialog):
                 label, color = _prob_label(prob, blocked, _sc)
                 vals = [
                     r["country"], r["name"],
-                    f"{r['tier']}부", r["grade"],
+                    _tier_text(r), r["grade"],
                     f"{avg_ovr:.1f}", label,
                 ]
                 prob_col = 5
@@ -370,11 +444,11 @@ class ApplyWindow(QDialog):
         # 아예 계산해서 보여주지 않는다 — 현실처럼 "일단 지원해봐야 아는"
         # 상태로 둔다(신민용 확정).
         if self._hard:
-            self.detail_lbl.setText(f"{r['name']} ({r['country']}, {r['tier']}부)")
+            self.detail_lbl.setText(f"{r['name']} ({r['country']}, {_tier_text(r)})")
         else:
             prob, blocked, _sc = self._view(r["id"])
             label, _ = _prob_label(prob, blocked, _sc)
-            self.detail_lbl.setText(f"{r['name']} ({r['country']}, {r['grade']}급 {r['tier']}부) "
+            self.detail_lbl.setText(f"{r['name']} ({r['country']}, {r['grade']}급 {_tier_text(r)}) "
                                      f"— 예상 성공 가능성: {label} (약 {prob*100:.0f}%)")
         self.apply_btn.setEnabled(get_apply_attempts_left() > 0)
 
@@ -389,7 +463,10 @@ class ApplyWindow(QDialog):
 
         if success and offer:
             self.chosen = offer
-            show_toast(self, f"🎉 {team_name} 지원 성공! 협상을 진행합니다.", "#3ad13a", 2000)
+            if offer.get("contract_kind") == "vyouth":   # [2026-12-06] 유스팀 — 협상 없이 입단 카드만 추가된다
+                show_toast(self, f"🎉 {team_name} 지원 성공! 오퍼 창에 유스 입단 카드가 추가됐습니다.", "#3ad13a", 2000)
+            else:
+                show_toast(self, f"🎉 {team_name} 지원 성공! 협상을 진행합니다.", "#3ad13a", 2000)
             self.accept()
             return
 

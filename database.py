@@ -3305,6 +3305,12 @@ def init_db(load=True):
     # 몫은 이 표가 아니라 career_entries에서 바로 가져다 쓴다(world_browser.
     # get_my_player_career_history 참고) — 이 표는 "그 해를 마무리한(또는
     # 이적 없이 쭉 있었던) 팀" 기준 그 해 실적만 담당.
+    # [2026-12-04 신설 ③] 내 선수 가상 유스 소속 기록(유스 구단별 한 줄 — 입단·이탈·사유·육성 보상금). my_youth.py.
+    c.execute("""CREATE TABLE IF NOT EXISTS my_youth_history(
+        id INTEGER PRIMARY KEY AUTOINCREMENT, team_id INTEGER, parent_id INTEGER, stage TEXT,
+        start_year INTEGER, start_week INTEGER, start_age INTEGER,
+        end_year INTEGER DEFAULT 0, end_week INTEGER DEFAULT 0, exit_type TEXT DEFAULT '',
+        tenure REAL DEFAULT 0, comp_amount INTEGER DEFAULT 0, dest_team_id INTEGER DEFAULT 0, cur_stage TEXT DEFAULT '')""")
     c.execute("""CREATE TABLE IF NOT EXISTS my_player_season_stats(
         year INTEGER PRIMARY KEY, team_id INTEGER,
         matches INTEGER, goals INTEGER, assists INTEGER, rating REAL)""")
@@ -4558,6 +4564,11 @@ def init_db(load=True):
         # 정확히 동일 — "ai_player_ovr_history에 이 선수 id로 쌓인 행 수".
         "ALTER TABLE ai_players ADD COLUMN career_years INTEGER DEFAULT 0",
         "ALTER TABLE ai_players_retired ADD COLUMN career_years INTEGER DEFAULT 0",
+        # [2026-12-05 신설, 신민용 리포트: "U-23 올림픽에 24세가 나온다"] 아카이브의 age가 "몇 년도 나이"인지.
+        # 오프시즌(나이 +1 뒤)에 은퇴·정리된 선수는 age가 은퇴 연도+1의 나이인데, 화면들은 은퇴 연도의 나이로 보고
+        # 지난 연도 나이를 역산해 1살 많게 보였다(2000 올림픽 23세 → 24세). fill_retired_extra_fields가 meta
+        # 'ai_age_year'(지금 ai_players.age가 몇 년도 나이인지)로 채운다. NULL(예전 세이브·첫해) = 은퇴 연도.
+        "ALTER TABLE ai_players_retired ADD COLUMN age_year INTEGER",
         # [2026-07 버그수정, 신민용 리포트: "챔스 출전정지가 다음 리그경기에서
         # 소진되고, 정작 다음 챔스 경기는 뛸 수 있게 됨"] 예전엔 대회 구분 없이
         # red_card_suspension 카운터 하나를 리그/챔스/컵/국제전/클럽월드컵이
@@ -5288,6 +5299,11 @@ def init_db(load=True):
         # 테이블(team_season_lineup 등)에 따로 보존하지 않는다.
         # ai_players_seed는 아래 컬럼 동기화 루프가 자동으로 따라온다.
         "ALTER TABLE ai_players ADD COLUMN foot TEXT DEFAULT ''",
+        # [2026-12 신설, 신민용 확정 — 국대 브레이크아웃 B+C안 정원 (가)] 잠재력만 받은 브레이크아웃 수혜 연도
+        # (0 = 수혜 없음). 정원 예약은 이 표시가 있는 선수만 — 자연 고잠재 유망주는 예약하지 않는다
+        # (10시즌 검증 1시즌차 실측: 잠재력 기준으로 세면 B~F 거의 전 나라가 정원이 이미 차서 발동 0건).
+        # 기존 세이브는 0으로 열린다(= 예전 세이브엔 잠재력 예약자가 없음).
+        "ALTER TABLE ai_players ADD COLUMN intl_breakout_year INTEGER DEFAULT 0",
         "ALTER TABLE my_player ADD COLUMN foot TEXT DEFAULT ''",
         # [2026-10 신설, 신민용 확정] 임대 후 완전 이적(내 선수) — 임대처 제안
         # (수락/거절 대기), 수락해 둔 예약(시즌 종료 때 실행), 그 시즌에 이미
@@ -5338,6 +5354,15 @@ def init_db(load=True):
         # [2026-11-21 버그수정] 구단 매각 의향 기록(game_engine._club_sale_intent — 이적 요청 재평가·고가 매각 검토 창).
         # 2026-11-20 기능에서 읽고 쓰기만 하고 컬럼을 안 만들어서, 이적 요청·고가 매각 기록 저장 때 "no such column"으로 죽었다.
         "ALTER TABLE my_player ADD COLUMN club_sale_intent_json TEXT DEFAULT ''",
+        # [2026-12-04 신설, 신민용 확정 ③] 내 선수 가상 유스(U-15/U-18/U-21) 소속 — my_youth.py 머리 주석 참고.
+        "ALTER TABLE my_player ADD COLUMN vy_team_id INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_stage TEXT DEFAULT ''",
+        "ALTER TABLE my_player ADD COLUMN vy_since_year INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_stage_since_year INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_tenure REAL DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_aff_ok INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_wait_parent INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN vy_wait_year INTEGER DEFAULT 0",
         "ALTER TABLE intl_squad ADD COLUMN slot TEXT DEFAULT ''",
         # [2026-09 신설 — 감독 시스템 ③단계] 구단 목표를 팀에 저장한다.
         # 여태 my_player.club_ambition 한 칸뿐이라 "내 팀의 목표"만 존재했고,
@@ -7776,6 +7801,17 @@ def fill_retired_extra_fields(c, ids):
         if upd:
             c.executemany("UPDATE ai_players_retired SET peak_ovr=?, military_status=?, "
                           "debut_contract_end_year=? WHERE id=?", upd)
+    # [2026-12-05 신설] 아카이브 age가 몇 년도 나이인지(age_year — ALTER 주석 참고). 화면 표시 전용, 게임 판정엔 안 쓴다.
+    try:
+        _r = c.execute("SELECT value FROM meta WHERE key='ai_age_year'").fetchone()
+        _age_year = int(_r[0]) if _r and _r[0] else None
+    except Exception:
+        _age_year = None
+    if _age_year is not None:
+        for i in range(0, len(ids), 500):
+            part = ids[i:i + 500]
+            c.execute(f"UPDATE ai_players_retired SET age_year=? WHERE id IN ({','.join('?' * len(part))})",
+                      [_age_year] + part)
 
 
 def _migrate_backfill_retired_peak_military():
@@ -8525,6 +8561,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               # 이전 판 부포가 새 판 선수에게 붙지 않도록 반드시 비운다(sub_positions.py).
               "ai_player_sub_positions",
               "my_player","injury_history","career_entries","promotion_log","trophy_log","awards",
+              "my_youth_history",   # [2026-12-04 ③] 내 선수 가상 유스 기록
               "nat_retirement_log",
               "game_log","match_results","match_results_archive","match_details",
               "season_state","qual_results","offer_refused",
@@ -8812,6 +8849,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     c.execute("DELETE FROM meta WHERE key='card_rules_legacy_v1'")
     # [2026-11-06] GK 2명 연속 판정 기록(ai_lifecycle._GK_SHORT_META_KEY) — team_id가 새 판에서 재사용된다.
     c.execute("DELETE FROM meta WHERE key='gk_short_after_offseason'")
+    c.execute("DELETE FROM meta WHERE key='ai_age_year'")   # [2026-12-05] 새 게임 = 나이가 시작 연도 나이(fill_retired_extra_fields)
     # [2026-10] 내 경기 AI 선수 실측 기록 — player_id·tournament_id가 새 판에서 재사용된다.
     for _rt in ("real_match_stats", "real_team_matches",
                 "gerd_muller_goals"):   # [2026-10-30] 게르트 뮐러상 칸별 골 — player_id가 새 판에서 재사용된다
@@ -11257,6 +11295,10 @@ def _apply_intl_breakout(country, picked):
         return
     max_count = _INTL_BREAKOUT_MAX_COUNT.get(grade, 0)
     floor = _INTL_BREAKOUT_FLOOR.get(grade, 90)
+    import constants as _C_bo
+    if getattr(_C_bo, "INTL_BREAKOUT_POTENTIAL_ONLY", False):
+        _apply_intl_breakout_potential(country, grade, picked, step_probs, max_count, floor)
+        return
     conn = get_conn()
     # [2026-09 수정, 위 true_nationality 컬럼 주석 참고] "이 나라의 지금
     # 실제 재능 풀"은 진짜 국적 기준이어야 하므로 true_nationality로 센다.
@@ -11328,6 +11370,90 @@ def _apply_intl_breakout(country, picked):
     if delta:
         INTL_BREAKOUT_LOG.append([country, grade, int(chosen["id"]), int(before_ovr),
                                   int(after_ovr), int(target_ovr), chosen.get("age")])
+
+
+def intl_breakout_slot_count(country, floor, conn=None):
+    """[2026-12 B+C안] 이 나라의 브레이크아웃 정원 사용 인원(가안) — constants.INTL_BREAKOUT_POTENTIAL_ONLY 참고.
+    현재 OVR이 기준선 이상(편집으로 오른 몫은 CAP_COUNT_OVR_SQL로 제외 — 예전 조건 그대로)이거나,
+    브레이크아웃 수혜자(intl_breakout_year>0)이면서 INTL_BREAKOUT_RESERVE_AGE 이하·잠재력 기준선 이상인
+    선수(편집 선수·가상 유스 제외) 수. 선수 한 명을 OR 조건 하나로 판정하므로 두 조건을 다 만족해도 한 번만 센다."""
+    import constants as _C_bo
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        _vy_sql = ""
+        try:
+            import virtual_youth as _VY_bo
+            _vy_sql = _VY_bo.and_not_vp(conn, "team_id")
+        except Exception:
+            _vy_sql = ""
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM ai_players WHERE true_nationality=? AND ("
+            f"(ovr>=? AND {CAP_COUNT_OVR_SQL}>=?) OR "
+            "(COALESCE(intl_breakout_year,0)>0 AND age<=? AND COALESCE(potential_ovr,0)>=? "
+            "AND COALESCE(ovr_user_locked,0)=0"
+            f"{_vy_sql}))",
+            (country, floor, floor, int(_C_bo.INTL_BREAKOUT_RESERVE_AGE), floor)).fetchone()
+        return int(row[0]) if row else 0
+    finally:
+        if own:
+            conn.close()
+
+
+def _apply_intl_breakout_potential(country, grade, picked, step_probs, max_count, floor):
+    """[2026-12 B+C안, 신민용 확정] 잠재력만 올리는 브레이크아웃 — constants.INTL_BREAKOUT_POTENTIAL_ONLY 참고.
+    확률(_INTL_BREAKOUT_STEP_PROB)·최대 인원·목표 분포(밴드·감쇠비)·국적 상한(NAT_OVR_CEILING)은 예전과 같다.
+    바뀌는 것: 정원 계산(가안 — 수혜자 잠재력 예약 포함), 대상(성장기 나이·아직 수혜 안 받은 선수),
+    적용(잠재력만 + 수혜 연도 표시)."""
+    import constants as _C_bo
+    cur_count = intl_breakout_slot_count(country, floor)
+    if cur_count >= max_count or cur_count >= len(step_probs):
+        return
+    if random.random() >= step_probs[cur_count]:
+        return
+    bands = _INTL_BREAKOUT_BAND_WEIGHTS.get(grade)
+    weights = [w for _, _, w in bands]
+    lo, hi, _ = random.choices(bands, weights=weights, k=1)[0]
+    target_ovr = _decayed_band_ovr(lo, hi, _INTL_BREAKOUT_DECAY_RATIO.get(grade, 0.8))
+    _max_age = int(_C_bo.INTL_BREAKOUT_MAX_AGE)
+    pre = [r for r in picked if (r.get("ovr") or 0) < floor]   # 나이는 아래 DB 값으로 판정
+    if not pre:
+        return
+    # 잠금(편집)·잠재력은 picked에 없을 수 있어 한 번 더 가볍게 조회한다(예전 경로와 같은 방식).
+    _ids = [r["id"] for r in pre]
+    _ph = ",".join("?" * len(_ids))
+    conn = get_conn()
+    info = {r["id"]: (int(r["ovr_user_locked"] or 0), int(r["potential_ovr"] or 0), int(r["intl_breakout_year"] or 0),
+                      int(r["ovr"] or 0), r["age"])
+            for r in conn.execute(
+                "SELECT id, ovr_user_locked, potential_ovr, intl_breakout_year, ovr, age FROM ai_players "
+                f"WHERE id IN ({_ph})", _ids).fetchall()}
+    _yr_row = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
+    conn.close()
+    _year = int(_yr_row[0]) if (_yr_row and _yr_row[0]) else 1
+    # 이미 수혜를 받은 선수(정원 예약 중이거나 예약이 끝난 선수)에게는 다시 주지 않는다.
+    cands = [r for r in pre
+             if r["id"] in info and info[r["id"]][0] == 0 and info[r["id"]][2] == 0
+             and info[r["id"]][4] is not None and int(info[r["id"]][4]) <= _max_age]
+    if not cands:
+        return
+    cands.sort(key=lambda r: -(info[r["id"]][3]))   # DB 현재 OVR 높은 순 — 예전 경로와 같은 "명단 최고 OVR"
+    chosen = cands[0]
+    pid = chosen["id"]
+    _lk, old_pot, _ib, cur_ovr, cur_age = info[pid]
+    _nat_ceil = nat_ovr_ceiling(country, pid)
+    if _nat_ceil is not None:
+        target_ovr = min(target_ovr, _nat_ceil)
+    # 잠재력은 낮추지 않는다(자연 잠재력이 목표보다 높으면 그대로) — 수혜 표시는 항상 남겨 정원 한 자리를 예약한다.
+    new_pot = max(old_pot, int(target_ovr))
+    conn = get_conn()
+    conn.execute("UPDATE ai_players SET potential_ovr=?, intl_breakout_year=? WHERE id=?", (new_pot, _year, pid))
+    conn.commit()
+    conn.close()
+    # [관찰 전용] 예전 7칸 형식 유지(전·후 OVR은 같은 값) + 끝에 전·후 잠재력 2칸 추가.
+    INTL_BREAKOUT_LOG.append([country, grade, int(pid), int(cur_ovr), int(cur_ovr), int(target_ovr),
+                              cur_age, int(old_pot), int(new_pot)])
 
 
 def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
