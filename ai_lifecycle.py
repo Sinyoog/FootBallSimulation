@@ -3608,6 +3608,12 @@ def _prestige_scouting(c, year):
     n_swaps = 0
 
     _lg_sc = _CL.Ledger(c, year, lazy=True) if _CL.full() else None   # [2026-11-21] 판매 판정(공통 수요 장부, 필요한 팀만 읽음)
+    # [2026-12-07 노장 GK 반대급부 제한] 팀별 현재 GK {선수 id: 나이} — 아래 거래가 성사될 때마다 갱신한다
+    _sc_gk = {}
+    for _t0, _ps0 in team_players.items():
+        for _p0 in _ps0:
+            if _p0["position"] == "GK":
+                _sc_gk.setdefault(_t0, {})[_p0["id"]] = _p0["age"]
     for tid, level in prestige_clubs:
         squad = team_players.get(tid, [])
         if not squad:
@@ -3712,6 +3718,13 @@ def _prestige_scouting(c, year):
                 _vf_trace(year, "scout_back", weak["id"], weak["age"], target["team_id"], _swap_ok)
                 if not _swap_ok:
                     _vf_stat("scout_back_cancel")
+            # [2026-12-07 노장 GK 반대급부 제한] 반대급부(weak)를 받는 팀(target 원소속)에 target을 뺀 잔여 GK 중
+            # 33세+가 이미 있으면 33세+ weak는 보내지 않는다 — GK는 아래 기존 규칙대로 거래 전체 취소.
+            if (_swap_ok and target["position"] == "GK"
+                    and _gk_back_old_blocked(weak["age"], [a for i, a in _sc_gk.get(target["team_id"], {}).items()
+                                                           if i != target["id"]])):
+                _swap_ok = False
+                GK_BACK_OLD_LOG["scout_block"] += 1
             if not _swap_ok and target["position"] == "GK":
                 GK4_PATH_LOG["scout_fee_blocked"] += 1   # [2026-11-06 GK4_NEVER] 위 잠재력 발굴 스카우팅과 같은 규칙
                 continue
@@ -3742,6 +3755,12 @@ def _prestige_scouting(c, year):
             used_ids.add(target["id"])
             if _swap_ok:
                 used_ids.add(weak["id"])
+            if target["position"] == "GK":   # [2026-12-07 노장 GK 반대급부 제한] GK 명단 갱신
+                _sc_gk.setdefault(target["team_id"], {}).pop(target["id"], None)
+                _sc_gk.setdefault(tid, {})[target["id"]] = target["age"]
+                if _swap_ok:
+                    _sc_gk[tid].pop(weak["id"], None)
+                    _sc_gk[target["team_id"]][weak["id"]] = weak["age"]
             # [2026-09] 성사된 교환을 쿼터 카운터에 반영 — 안 하면 같은
             # 팀이 한 시즌에 여러 번 같은 쿼터 자리를 쓴다.
             _fq_note(tid, target["nationality"], weak["nationality"] if _swap_ok else "")
@@ -8149,6 +8168,10 @@ def _gk_swap_market(c, year):
                 if _vfdb.eu_blocked(age, p["nationality"], s, b):
                     continue
                 if not _back_ok(back, s, p):
+                    continue
+                # [2026-12-07 노장 GK 반대급부 제한] 파는 팀 s에 p를 뺀 잔여 GK 중 33세+가 있으면 33세+ back은 안 된다
+                if _gk_back_old_blocked(back["age"], [q["age"] for q in sg if q["id"] != p["id"]]):
+                    GK_BACK_OLD_LOG["swap_block"] += 1
                     continue
                 if not (_fq_can_take(b, p["nationality"], back["nationality"])
                         and _fq_can_take(s, back["nationality"], p["nationality"])):
@@ -18285,3 +18308,18 @@ def promo_rebuild_offseason(c, year):
         apply_squad_turnover_after_movement([(t, 0) for t in auto], year)
     c.execute("DELETE FROM promo_rebuild_pending WHERE year<=?", (year,))
     return len(rs), len(auto)
+
+# ══════════════════════════════════════════════════════════════
+# [2026-12-07 신민용 승인 — 노장 GK 반대급부 제한] constants.GK_BACK_OLD_BLOCK_ON 주석 참고.
+GK_BACK_OLD_LOG = {"scout_block": 0, "swap_block": 0}
+
+
+def _gk_back_old_blocked(back_age, remaining_ages):
+    """반대급부로 받는 GK(back_age)가 GK_BACK_OLD_AGE세 이상이고, 받는 팀에 거래로 나가는 GK를 뺀 잔여 GK 중
+    GK_BACK_OLD_AGE세 이상이 이미 있으면 True(이 반대급부는 안 된다)."""
+    if not getattr(_CyY, "GK_BACK_OLD_BLOCK_ON", False):
+        return False
+    _a = int(getattr(_CyY, "GK_BACK_OLD_AGE", 33))
+    if (back_age or 0) < _a:
+        return False
+    return any((x or 0) >= _a for x in remaining_ages)

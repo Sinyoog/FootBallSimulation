@@ -7898,6 +7898,12 @@ GK_RETIRE_FLOOR_P = {"명문": 0.22, "S급1부": 0.17, "그외": 0.72}
 #         PRESTIGE_90_MIN명 이상일 때 그중 최하위 90+만) · (나) 소속팀 1순위(나이 ≤ MAX_AGE_STARTER, 사는 팀 무대가
 #         더 높을 때만, 명문 주전은 명문으로만)
 #   팀당 오프시즌 1건(사든 팔든), 시즌 GK_SWAP_SEASON_CAP건 상한, 최근 NO_RETURN_YEARS년 안 떠난 팀 복귀·같은 두 팀 재교환 금지.
+# [2026-12-07 신민용 승인 — 노장 GK 반대급부 제한] 명문팀 스카우팅(_prestige_scouting)·GK 교환 이적(_gk_swap_market)에서
+# 반대급부로 넘어가는 GK가 GK_BACK_OLD_AGE세 이상이고, 받는 팀에 거래로 나가는 GK를 뺀 잔여 GK 중 그 나이 이상이 이미
+# 있으면 그 반대급부는 안 된다(젊은 GK를 내주고 노장을 또 받아 노장만 둘이 되는 거래 차단). 다른 적합한 후보가 없으면
+# 거래 전체 취소(명문팀 스카우팅 GK는 기존 규칙대로 맞교환이 안 되면 거래 취소). GK 3명 유지·은퇴 로직은 그대로.
+GK_BACK_OLD_BLOCK_ON = True
+GK_BACK_OLD_AGE = 33
 GK_SWAP_ON = True
 GK_SWAP_BUYER_GRADES = ("SS", "S")
 GK_SWAP_EXPECT_MINUS = 3
