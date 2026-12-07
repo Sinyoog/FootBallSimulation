@@ -1129,13 +1129,55 @@ TRAINING_CONFIG = {
     # 결과: 90+ 체류 13.0%→5.2%, 100도달 89→26회(15년) — 상대적 강도 순서
     # (고강도>강점/약점>중강도>저강도)는 그대로 유지. 자세한 실측 과정은
     # 부상시스템 설계 문서 참고. 1차 실험값 — 추가 QA로 조정 예정.
-    "고강도":   {"stress":+11, "injury_chance":0.05, "gain_min":4.0 * _TRAIN_GAIN_SCALE, "gain_max":5.5 * _TRAIN_GAIN_SCALE, "exceed_limit":True},
-    "강점훈련": {"stress":+9,  "injury_chance":0.00, "gain_min":3.3 * _TRAIN_GAIN_SCALE, "gain_max":4.6 * _TRAIN_GAIN_SCALE, "exceed_limit":False, "focus_mode":"strong"},
-    "약점훈련": {"stress":+9,  "injury_chance":0.00, "gain_min":3.3 * _TRAIN_GAIN_SCALE, "gain_max":4.6 * _TRAIN_GAIN_SCALE, "exceed_limit":False, "focus_mode":"weak"},
-    "중강도":   {"stress":+5,  "injury_chance":0.00, "gain_min":2.0 * _TRAIN_GAIN_SCALE, "gain_max":3.0 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
-    "저강도":   {"stress":+3,  "injury_chance":0.00, "gain_min":1.1 * _TRAIN_GAIN_SCALE, "gain_max":1.8 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
+    # [2026-12-07 성장 개편(MYG), 신민용 확정] 성장량 하향 — 고강도 4.0~5.5 → 2.0~3.0, 강·약점 3.3~4.6 → 1.0~1.5,
+    # 중강도 2.0~3.0 → 0.5~0.8, 저강도 1.1~1.8 → 0.1~0.5. 경기(실전·유스)가 가장 큰 성장원이 되도록.
+    # 스트레스·부상 관련 값은 그대로. 아래 MYG_* 설정 참고.
+    "고강도":   {"stress":+11, "injury_chance":0.05, "gain_min":2.0 * _TRAIN_GAIN_SCALE, "gain_max":3.0 * _TRAIN_GAIN_SCALE, "exceed_limit":True},
+    "강점훈련": {"stress":+9,  "injury_chance":0.00, "gain_min":1.0 * _TRAIN_GAIN_SCALE, "gain_max":1.5 * _TRAIN_GAIN_SCALE, "exceed_limit":False, "focus_mode":"strong"},
+    "약점훈련": {"stress":+9,  "injury_chance":0.00, "gain_min":1.0 * _TRAIN_GAIN_SCALE, "gain_max":1.5 * _TRAIN_GAIN_SCALE, "exceed_limit":False, "focus_mode":"weak"},
+    "중강도":   {"stress":+5,  "injury_chance":0.00, "gain_min":0.5 * _TRAIN_GAIN_SCALE, "gain_max":0.8 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
+    "저강도":   {"stress":+3,  "injury_chance":0.00, "gain_min":0.1 * _TRAIN_GAIN_SCALE, "gain_max":0.5 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
     "휴식":     {"stress":-20, "injury_chance":0.00, "gain_min":-1 * _TRAIN_GAIN_SCALE,  "gain_max":-1 * _TRAIN_GAIN_SCALE,  "exceed_limit":False},
+    # [2026-12-07 MYG] 경기 성장 — 훈련과 같은 대상 선정으로 성장시키는 "활동" 항목(스케줄 선택지 아님).
+    #   경기실전: 실제 경기 출전 시 엔진이 자동 적용(스트레스·부상은 각 경기 엔진이 따로 처리 → 여기 stress 0).
+    #   유스경기: 가상 유스 소속 중 주 1회 고르는 일정(스트레스 +14, 신체부담 +8, 경기 부상 규칙).
+    "경기실전": {"stress":0,   "injury_chance":0.00, "gain_min":4.0 * _TRAIN_GAIN_SCALE, "gain_max":5.0 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
+    "유스경기": {"stress":+14, "injury_chance":0.00, "gain_min":4.0 * _TRAIN_GAIN_SCALE, "gain_max":4.5 * _TRAIN_GAIN_SCALE, "exceed_limit":False},
 }
+
+# ════════════════════════════════════════════════════════════════
+# [2026-12-07 신설, 신민용 확정 — 내 선수 성장 개편(MYG)] 내 선수 전용. AI 성장·생성과 무관.
+#   · 일반 최대(능력치 천장 {stat}_max)는 생성 때 일반 최대 OVR = 재능 상한 × MYG_GENERAL_MAX_FRAC 가 되도록 축소.
+#   · 일반 성장 배율 = 재능 상한/100 × 환경 배율(훈련만) × 나이 기준선 배율. 경기 성장은 환경 배율 없음.
+#   · 성장 대상: 기본(신체1+기술1~2) + 멘탈 1칸 + 비핵심 1칸, 성장 총량은 (기본 수 ÷ 최종 수)로 나눠 유지.
+#   · 한계 돌파: 활동별 확률(MYG_BREAK_PROB)로 1회 1개, 일반 최대 +MYG_BREAK_STEP(재능 배율 없음).
+#     기존 고강도 40%·강약점 10% 돌파(HIGH_BREAK_PROB/FOCUS_BREAK_PROB*)는 MYG_ON이면 쓰지 않는다.
+#   · 재능 상한: 소수점 OVR 기준, 일반 성장·돌파 모두 상한을 넘지 않는다(넘는 만큼 잘라냄).
+#   · MYG_ON=False면 예전 동작 그대로.
+MYG_ON = True
+MYG_GENERAL_MAX_FRAC = 0.90
+MYG_ENV_TRAIN = {"solo": 0.6, "youth": 1.0, "bteam": 1.2, "first": 1.0}   # [검증 필요] 실험 가정값
+MYG_BREAK_PROB = {"경기실전": 0.25, "유스경기": 0.12, "고강도": 0.03, "강점훈련": 0.01, "약점훈련": 0.01}
+MYG_BREAK_STEP = 1.0
+MYG_MAX_TOL = 0.1                 # 일반 최대까지 이만큼 이내면 도달로 본다(0.1 반올림 때문에 영원히 못 닿는 문제 방지)
+MYG_MATCH_TTYPES = ("경기실전", "유스경기")
+# 나이 기준선 = 재능 상한 × F(나이 + 1 + (25 − 피크 나이) × MYG_LINE_PEAK_SHIFT)
+MYG_LINE_F = {13: .28, 14: .40, 15: .50, 16: .58, 17: .64, 18: .695, 19: .745, 20: .79,
+              21: .81, 22: .845, 23: .90, 24: .95, 25: 1.0}
+MYG_LINE_PEAK_SHIFT = 0.15
+MYG_CATCHUP_MAX = 0.5             # 기준선 아래: ×(1 + min(이 값, 차이 ÷ MYG_CATCHUP_DIV)) → 최대 ×1.5
+MYG_CATCHUP_DIV = 10.0
+MYG_ABOVE_MARGIN = 3.0            # 기준선 + 이 값 초과: ×MYG_ABOVE_MULT (무소속은 무소속 천장 초과 시 ×MYG_SOLO_ABOVE_MULT)
+MYG_ABOVE_MULT = 0.25
+MYG_SOLO_ABOVE_MULT = 0.20
+MYG_SOLO_GAP = {13: 4, 14: 6, 15: 10, 16: 14, 17: 18, 18: 22}   # 무소속 천장 = 기준선 − 이 값(19세+ MYG_SOLO_GAP_DEFAULT)
+MYG_SOLO_GAP_DEFAULT = 25
+MYG_REST_DECAY = (0.1, 0.4)       # 휴식 하루 능력치당 감소(×_TRAIN_GAIN_SCALE, 능력치 1~2개)
+MYG_INJURY_DECAY = (0.2, 0.5)     # 부상 하루 능력치당 감소(×_TRAIN_GAIN_SCALE, 능력치 1~2개)
+MYG_INJURY_FLOOR = (0.92, 6.0)    # 부상 하한 = max(부상 직전 × 0.92, 부상 직전 − 6)
+MYG_YOUTH_MATCH_LOAD = 8          # 유스 경기 신체부담(고정)
+MYG_VIRTUAL_START_AGES = (14, 15) # 이 나이로 시작하면 13세부터 무소속 가상 성장(별도 난수). 16세+는 기존 동작 유지
+MYG_VIRTUAL_WEEK = ["고강도", "휴식", "고강도", "휴식", "고강도", "휴식", "휴식"]
 
 # [2026-08 대체됨, 신민용 확정] 절대 포인트 기반 소프트캡 — 아래
 # PROGRESS_SOFTCAP_* (진행률% 기반)로 고강도/중강도/저강도/집중훈련이
@@ -1790,7 +1832,7 @@ INJURY_MAX_PROBABILITY  = 0.08     # 8% (GPT 권고 5~10% 구간의 중간값)
 # 낮은 평소에도 최소 1%는 깔리고, 여기에 기존 mult(stress/load 위험도)가
 # 그대로 곱해져 더 위험할 땐 더 위험해진다. 중강도/저강도/휴식은
 # 기존 INJURY_BASE_PROBABILITY 그대로 유지(요청 범위 밖).
-HIGH_INTENSITY_INJURY_BASE_PROBABILITY = 0.01   # 1%
+HIGH_INTENSITY_INJURY_BASE_PROBABILITY = 0.004  # [2026-12-07 MYG 확정] 1% → 0.4%
 
 
 def calc_injury_probability(stress: float, injury_load: float, ttype: str = None) -> float:
@@ -1890,6 +1932,7 @@ def get_injury_load_age_mult(age: int) -> float:
 # 절반이 남아서 반복하면 서서히 누적(14→7→21→14→28→21...). "stress는
 # 이번엔 다시 안 건드린다"는 원칙 — 이 표는 stress와 완전히 무관.
 INJURY_LOAD_TRAINING_VALUE = {
+    "유스경기": 8,   # [2026-12-07 MYG] 유스 경기 신체부담(고정 +8)
     "저강도": 2,
     "중강도": 4,
     "강점훈련": 7,
@@ -8610,6 +8653,21 @@ MANAGER_POTENTIAL_SOFTCAP = (90.0, 0.6)
 MANAGER_EXPLAYER_PEAK_SIGMA = 8.0
 MANAGER_EXPLAYER_PEAK_FLOOR = 0.02
 MANAGER_EXPLAYER_SHARE = 0.90     # [2026-10 신민용 수정] 선출 90% · 비선출 10% (예전 0.65)
+# [2026-12 신설 — 선출 감독 선수 시절 무대 비율, 신민용 리포트: "너무 하위 리그 감독들이 나오더라"]
+#   ⑥ 가중(최고 OVR ≈ 자리 팀 전력)만 쓰면 신인이 데뷔하는 자리(수준 62 이하)가 거의 하위 리그라
+#   국가대표·1부 출신은 바닥 가중(0.02)에 묻혀 사실상 못 뽑혔다(3시즌 실측 선출 912명: 국대 0.7% ·
+#   1부 20.9% — 그 1부도 대부분 D~F등급 나라 · 2부 26.8% · 3~4부 41.0% · 5부↓ 10.6%, 은퇴 선수
+#   전체 분포를 그대로 복사).
+#   이제 2단계: ① 이 비율로 "선수 시절 최고 무대" 칸을 먼저 뽑고 ② 그 칸 안에서 ⑥ 가중으로 고른다.
+#   칸이 그 국적 풀에 비어 있으면 가까운 칸(같은 거리면 위쪽)으로. 최고 무대 = 국가대표 출전 기록이
+#   있으면 국대, 아니면 뛴 리그 중 가장 높은 부(군대 리그 제외, 기록 없으면 5부↓).
+#   능력·잠재력·첫 자리 결정은 그대로 — 바뀌는 건 "어떤 은퇴 선수가 감독이 되나"뿐.
+#   [2026-12 채택, 신민용 확정] 국대 15% 유지(가) — 작은 나라는 은퇴 국대 자체가 적어 실제 국대
+#   비율이 목표보다 낮게 나오는 건 공급 부족으로 인정하고 억지로 맞추지 않는다. 10시즌×2시드(12345/777)
+#   실측 선출 감독: 국대 0.8→11.6/11.5 · 1부 22.9/21.7→33.1/32.3 · 2부 ≈30 · 3~4부 ≈39→≈21 ·
+#   5부↓ ≈10→≈3.5%. 신인 수·공석·경질·재취업·상위 50 감독 능력은 시드 노이즈 안(±1%), 연도 전환 시간 불변.
+#   None이면 예전 동작(칸 없이 ⑥ 가중만).
+MANAGER_EXPLAYER_LEVEL_MIX = (0.15, 0.30, 0.30, 0.18, 0.07)   # 국대 · 1부 · 2부 · 3~4부 · 5부↓
 # 은퇴 후 최소 이만큼 지나야 감독 데뷔(지도자 수업). 나이는 신인 감독 나이
 # 범위(MANAGER_ROOKIE_AGE_MIN~MAX)를 그대로 쓴다.
 MANAGER_EXPLAYER_MIN_GAP_YEARS = 1

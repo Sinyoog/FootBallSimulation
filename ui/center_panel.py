@@ -212,9 +212,13 @@ class _ProcessingOverlay(QWidget):
         self._sub_label.setText(f"{done} / {total}{unit}")
         self._reposition_and_show()
 
-TRAIN_OPTS_KO = ["고강도","중강도","강점훈련","약점훈련","저강도","휴식"]
+TRAIN_OPTS_KO = ["고강도","중강도","강점훈련","약점훈련","저강도","휴식","유스 경기"]
 TRAIN_MAP_KO  = {"고강도":"고강도","중강도":"중강도",
-                  "강점훈련":"강점훈련","약점훈련":"약점훈련","저강도":"저강도","휴식":"휴식"}
+                  "강점훈련":"강점훈련","약점훈련":"약점훈련","저강도":"저강도","휴식":"휴식",
+                  "유스 경기":"유스경기"}
+# [2026-12-07 MYG, 신민용 확정] 유스 경기 — 가상 유스 소속 중, 시즌(전·후반기) 주에만, 7일 묶음에 1번,
+# 그 묶음에 실제 경기(국대·올림픽 포함)가 하나라도 있으면 불가, 다음 날은 강제 휴식. 부상·복무 중 불가.
+_YM_LABEL = "유스 경기"
 # [2026-07 변경, 신민용 요청] 기존엔 월~금 중강도 위주 + 토 저강도 + 일 휴식
 #   이었는데, 격일로 고강도 훈련 후 하루 쉬는 패턴(월 고강도-화 휴식-수 고강도-
 #   목 휴식-금 고강도-토 휴식-일 휴식)으로 기본값을 변경. 실전처럼 하루
@@ -222,6 +226,37 @@ TRAIN_MAP_KO  = {"고강도":"고강도","중강도":"중강도",
 #   콤보박스에서 언제든 자유롭게 바꿀 수 있는 건 그대로다(이건 어디까지나
 #   초기 기본값일 뿐).
 TRAIN_DEFAULTS = ["고강도","휴식","고강도","휴식","고강도","휴식","휴식"]
+
+
+def _ym_day_ok(d, p):
+    """[MYG] 그날 유스 경기를 고를 수 있는가(묶음 단위 조건 — 실제 경기·1회 제한 — 은 호출부에서)."""
+    if not p or not p.get("vy_team_id") or p.get("injured"):
+        return False
+    if _mil_duty(d, p):
+        return False
+    from constants import SEASON_PHASES, day_to_week
+    w = day_to_week(d)
+    a, b = SEASON_PHASES["first_half"]
+    c, e = SEASON_PHASES["second_half"]
+    return a <= w <= b or c <= w <= e
+
+
+def _ym_sanitize(sched, p):
+    """[MYG] 일정 묶음에 유스 경기 규칙 적용: 조건 미달·두 번째 선택은 휴식으로, 유스 경기 다음 날은 강제 휴식.
+    묶음 첫날은 직전 처리일 활동(last_training_type)으로 판정한다(주 경계)."""
+    has_match = any(t == "경기" for _d, t, _x in sched)
+    out, seen = [], False
+    for i, (d, t, det) in enumerate(sched):
+        if t == "유스경기":
+            if seen or has_match or not _ym_day_ok(d, p):
+                t = "휴식"
+            else:
+                seen = True
+        prev = out[-1][1] if out else ("유스경기" if (p or {}).get("last_training_type") == "유스경기" else None)
+        if prev == "유스경기" and t not in ("경기",) and not _mil_duty(d, p):
+            t = "휴식"
+        out.append((d, t, det))
+    return out
 
 
 def _mil_duty(d, p):
@@ -475,6 +510,7 @@ class CenterPanel(QWidget):
         #   경기 있는 날은 자동으로 "⚽ 경기" 표시로 대체).
         sched_row = QHBoxLayout(); sched_row.setSpacing(6)
         self.week_combos : list[QComboBox] = []   # 이제 '주'가 아니라 '일' 7개를 담음
+        self.week_ym_btns = []      # [MYG] 유스 경기 옮기기 버튼
         self.week_hints  : list[QLabel]    = []
         self.week_frames : list[QFrame]    = []
 
@@ -499,6 +535,7 @@ class CenterPanel(QWidget):
             cb = QComboBox(); cb.addItems(TRAIN_OPTS_KO)
             cb.setCurrentText(TRAIN_DEFAULTS[i])
             cb.currentTextChanged.connect(self._update_preview)
+            cb.currentTextChanged.connect(lambda t, _i=i: self._ym_combo_changed(_i, t))   # [MYG] 유스 경기
             # [2026-07 추가] 경기 전날 강제 휴식(_get_match_for_day 로직)이
             # 콤보를 "휴식"으로 덮어쓰는데, 이걸 currentText로만 관리하면
             # 나중에 그 경기가 사라졌을 때(일정 재생성 등) 원래 사용자가
@@ -524,7 +561,14 @@ class CenterPanel(QWidget):
             hl = QLabel(""); hl.setObjectName("stressHint")
             hl.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            fl.addWidget(wl); fl.addWidget(cb); fl.addWidget(ml); fl.addWidget(hl)
+            # [2026-12-07 MYG] 유스 경기 다음 날(강제 휴식) 카드에서도 유스 경기를 고를 수 있게 — 누르면 유스 경기를 이 날로 옮긴다
+            ymb = QPushButton("⚽ 유스 경기로 변경"); ymb.setObjectName("ymMoveBtn")
+            ymb.setStyleSheet("font-size:11px;padding:2px 4px;")
+            ymb.clicked.connect(lambda _=False, idx=i: self._ym_move_here(idx))
+            ymb.hide()
+            self.week_ym_btns.append(ymb)
+
+            fl.addWidget(wl); fl.addWidget(cb); fl.addWidget(ml); fl.addWidget(hl); fl.addWidget(ymb)
 
             # "진행할 날" 강조용 형광 발광 효과 (평소엔 꺼둠)
             glow = QGraphicsDropShadowEffect(f)
@@ -1093,6 +1137,23 @@ class CenterPanel(QWidget):
         self._update_next_intl_preview(bundle_start, p)
         self._update_next_po_preview(bundle_start, p)
 
+        # [2026-12-07 MYG] 유스 경기 — 묶음에 실제 경기가 있는지, 어느 날이 유효한 유스 경기인지(다음 날 휴식 표시용)
+        _ym_has_match = any(v and not v.get("pending") for v in _match_cache.values())
+        _ym_idx = None
+        if self._step_mode and self._locked_sched:
+            for _k, _it in enumerate(self._locked_sched):
+                if _it[1] == "유스경기":
+                    _ym_idx = _k
+                    break
+        else:
+            for _k, _cbk in enumerate(self.week_combos):
+                if (_cbk.currentText() == _YM_LABEL and not _ym_has_match
+                        and _ym_day_ok(bundle_start + _k, p)):
+                    _ym_idx = _k
+                    break
+        _ym_first_rest = ((p or {}).get("last_training_type") == "유스경기"
+                          and not (self._step_mode and self._step_idx > 0))
+
         day_labels_kr = ["월", "화", "수", "목", "금", "토", "일"]
         # [2026-11 버그수정] "경기 수" 칸은 만들어만 두고 갱신하는 곳이 없어 항상
         # 0경기였다. 아래 루프에서 실제 경기 카드(미정·부상일 제외)를 센다.
@@ -1129,6 +1190,9 @@ class CenterPanel(QWidget):
             # matchLabel, stressHint 찾기
             ml = next((l for l in labels if l.objectName()=="matchLabel"), None)
             hl = self.week_hints[i]
+            _ymb = self.week_ym_btns[i] if i < len(getattr(self, "week_ym_btns", [])) else None
+            if _ymb is not None:
+                _ymb.hide()
 
             # [2026-07 추가] 부상 중이면 그 부상이 남아있는 날짜만큼은 무슨
             # 요일이든(경기 예정일이었어도) 훈련 선택 콤보 대신 "🚑 부상"을
@@ -1364,11 +1428,24 @@ class CenterPanel(QWidget):
                 # 제외한다.
                 if prev_mi and prev_mi.get("pending"):
                     prev_mi = None
-                if prev_mi:
+                # [2026-12-07 MYG] 유스 경기 다음 날도 강제 휴식(주 경계는 직전 처리일 기준)
+                _ym_rest = (not prev_mi) and not _mil_duty(d, p) and (
+                    (_ym_idx is not None and i == _ym_idx + 1) or (i == 0 and _ym_first_rest))
+                if prev_mi or _ym_rest:
                     cb.hide()
-                    hl.setText("🛌 경기 다음날 (스트레스 -15)")
+                    if (_ym_rest and _ymb is not None and not self._step_mode and _ym_idx is not None
+                            and i == _ym_idx + 1 and not _ym_has_match and _ym_day_ok(d, p)):
+                        _ymb.show()
+                    if _ym_rest:
+                        try:   # 유스 경기 다음 날은 평범한 휴식 — 실제 휴식 스트레스를 보여준다
+                            from game_engine import effective_training_stress as _ets_ym
+                            hl.setText(f"🛌 유스 경기 다음날 (스트레스 {_ets_ym(p, '휴식'):+d})")
+                        except Exception:
+                            hl.setText("🛌 유스 경기 다음날 휴식")
+                    else:
+                        hl.setText("🛌 경기 다음날 (스트레스 -15)")
                     if ml:
-                        ml.setText("🛌 경기 다음날 휴식")
+                        ml.setText("🛌 유스 경기 다음날 휴식" if _ym_rest else "🛌 경기 다음날 휴식")
                         # [2026-08 색상 확정, 신민용 최종 승인]
                         ml.setStyleSheet("color:#88bbff;font-weight:bold;font-size:12px;"
                                          "background:#1a243a;border-radius:4px;padding:4px;")
@@ -1397,6 +1474,26 @@ class CenterPanel(QWidget):
                     cb.setEnabled(True)
                     hl.setText("")
                     cb.show()
+
+        # [2026-12-07 MYG] 유스 경기 선택지 — 조건이 맞는 날만 고를 수 있게(묶음에 1번)
+        _ym_ok = set()
+        for _k, _cbk in enumerate(self.week_combos):
+            _ix = _cbk.findText(_YM_LABEL)
+            if _ix < 0:
+                continue
+            _ok = not _ym_has_match and _ym_day_ok(bundle_start + _k, p)
+            try:
+                _it = _cbk.model().item(_ix)
+                if _it is not None:
+                    _it.setEnabled(bool(_ok))
+            except Exception:
+                pass
+            if _ok:
+                _ym_ok.add(_k)
+        self._ym_ok = _ym_ok
+        self._ym_idx_cur = _ym_idx
+        self._ym_last_text = {_k: _cbk.currentText() for _k, _cbk in enumerate(self.week_combos)}
+        self._ym_bundle_start = bundle_start
 
         # 버튼 활성/비활성
         from constants import SEASON_PHASES
@@ -1841,6 +1938,53 @@ class CenterPanel(QWidget):
         from competition import club_world_cup_engine
         return club_world_cup_engine.has_my_cwc_match_between(week, week)
 
+    def _ym_combo_changed(self, idx, text):
+        """[2026-12-07 MYG] 유스 경기 선택·해제·옮기기. 묶음에 유스 경기는 1번 — 다른 날에서 유스 경기를 고르면
+        원래 유스 경기 날은 그 날의 이전 일정(유스 경기를 고르기 전 선택)으로 되돌린다. 그 뒤 화면을 다시 배치한다
+        (다음 날 강제 휴식·옮기기 버튼). 유스 경기와 무관한 변경은 그대로."""
+        last = getattr(self, "_ym_last_text", None)
+        if last is None:
+            last = self._ym_last_text = {}
+        prev = last.get(idx)
+        last[idx] = text
+        if getattr(self, "_restoring", False) or getattr(self, "_ym_moving", False):
+            return
+        if text != _YM_LABEL and prev != _YM_LABEL:
+            return
+        prev_sel = getattr(self, "_ym_prev_sel", None)
+        if prev_sel is None:
+            prev_sel = self._ym_prev_sel = {}
+        bs = getattr(self, "_ym_bundle_start", 0)
+        if text == _YM_LABEL:
+            if prev and prev != _YM_LABEL:
+                prev_sel[bs + idx] = prev              # 이 날의 이전 일정(옮겨 가면 이걸로 되돌린다)
+            self._ym_moving = True
+            try:
+                for _k, _cbk in enumerate(self.week_combos):
+                    if _k != idx and _cbk.currentText() == _YM_LABEL:
+                        _back = prev_sel.pop(bs + _k, None) or TRAIN_DEFAULTS[_k]
+                        if _back == _YM_LABEL:
+                            _back = "휴식"
+                        _cbk.setCurrentText(_back)
+            finally:
+                self._ym_moving = False
+        if getattr(self, "_ym_relayout_busy", False):
+            return
+        self._ym_relayout_busy = True
+
+        def _go():
+            try:
+                self.refresh()
+            finally:
+                self._ym_relayout_busy = False
+        QTimer.singleShot(0, _go)
+
+    def _ym_move_here(self, idx):
+        """[MYG] 유스 경기 다음 날(강제 휴식) 카드의 '유스 경기로 변경' 버튼 — 유스 경기를 이 날로 옮긴다."""
+        if self._step_mode or idx >= len(self.week_combos):
+            return
+        self.week_combos[idx].setCurrentText(_YM_LABEL)
+
     def _on_day_combo_changed(self, idx, text):
         """[2026-07 추가] 콤보 idx번(0~6)이 바뀌었을 때, 지금 그게 실제로
         가리키는 연중 일자(day)를 계산해서 '사용자가 직접 고른 값'으로
@@ -1900,6 +2044,10 @@ class CenterPanel(QWidget):
                 continue
             sel   = cb.currentText()
             ttype = TRAIN_MAP_KO.get(sel, "중강도")
+            _ym_no = ttype == "유스경기" and (i not in getattr(self, "_ym_ok", set())
+                                               or i != getattr(self, "_ym_idx_cur", i))
+            if _ym_no:
+                ttype = "휴식"          # [MYG] 조건 미달 유스 경기는 실제로 휴식으로 처리된다(_ym_sanitize)
             s_chg = effective_training_stress(p, ttype)
             l_chg = effective_training_injury_load(p, ttype)
             total_stress += s_chg
@@ -1908,7 +2056,8 @@ class CenterPanel(QWidget):
             if ttype == "휴식":
                 rest_count += 1
             sign = "+" if s_chg >= 0 else ""
-            self.week_hints[i].setText(f"스트레스 {sign}{s_chg}")
+            self.week_hints[i].setText(f"유스 경기 불가 → 휴식 (스트레스 {sign}{s_chg})" if _ym_no
+                                       else f"스트레스 {sign}{s_chg}")
 
         ss = "+" if total_stress >= 0 else ""
         if total_stress_hi != total_stress:
@@ -2277,7 +2426,7 @@ class CenterPanel(QWidget):
                         ttype = _mil_duty(d, p)   # [2026-10] 복무 중 고정 일정
                     # 강점/약점훈련은 엔진이 스탯을 자동 선별하므로 detail 불필요.
                     sched.append((d, ttype, None))
-            return sched
+            return _ym_sanitize(sched, p)      # [MYG] 유스 경기 규칙
 
         if not self._step_mode:
             # 1주(7일) 한 번에
@@ -2312,7 +2461,7 @@ class CenterPanel(QWidget):
                         elif _mil_duty(d, p):
                             ttype = _mil_duty(d, p)   # [2026-10] 복무 중 고정 일정
                         sched.append((d, ttype, None))
-                self._locked_sched = sched
+                self._locked_sched = _ym_sanitize(sched, p)      # [MYG] 유스 경기 규칙
             # 인덱스 안전 클램프 (혹시라도 범위를 벗어나면 마지막 날로)
             idx = max(0, min(self._step_idx, len(self._locked_sched) - 1))
             schedule = [self._locked_sched[idx]]
@@ -2659,7 +2808,7 @@ class CenterPanel(QWidget):
                 elif _mil_duty(d, p):
                     ttype = _mil_duty(d, p)   # [2026-10] 복무 중 고정 일정
                 sched.append((d, ttype, None))
-        return sched
+        return _ym_sanitize(sched, p)      # [MYG] 유스 경기 규칙(1년 넘기기 패턴에도 동일)
 
     def _advance_year_start(self):
         from PyQt6.QtWidgets import QApplication

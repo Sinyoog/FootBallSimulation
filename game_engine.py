@@ -1261,6 +1261,18 @@ def create_player(name: str, position: str, sub_role: str,
         stat_vals[s] = 0
         stat_vals[f"{s}_max"] = mx
 
+    # [2026-12-07 MYG, 신민용 확정] 일반 최대 OVR = 재능 상한 × 0.9 — 위에서 만든 16개 천장을 같은 비율로 줄인다
+    # (주특기 높고 약점 낮은 모양 유지). 난수를 쓰지 않는다. 재능없음의 일반 최대가 재능 상한을 넘던 문제도 함께 정리.
+    if getattr(_C_MYG, "MYG_ON", False):
+        from database import _WEIGHT_ITEMS as _WI, _WEIGHT_SUMS as _WSm
+        _items = _WI.get(position, _WI["CM"]); _wsum = _WSm.get(position, _WSm["CM"])
+        _M = sum(stat_vals[f"{_s}_max"] * _w for _s, _w in _items) / _wsum
+        if _M > 0:
+            _k = _C_MYG.MYG_GENERAL_MAX_FRAC * talent_cap / _M
+            for s in ALL_STATS:
+                _bc = stat_break_cap(position, body_type, s, talent_cap)
+                stat_vals[f"{s}_max"] = round(min(_bc, stat_vals[f"{s}_max"] * _k), 1)
+
     # [2026-08 버그수정] 신 등급이면 talent_cap(100~105)을 그대로 상한으로
     # 써야 실제로 100을 넘길 수 있다 — calc_ovr 기본 cap(100)만 쓰면
     # TALENT_TIERS["god"]의 cap_max=105 설정이 여기서 다시 100으로 잘림.
@@ -1434,6 +1446,14 @@ def create_player(name: str, position: str, sub_role: str,
     # 있었을 수도 있으므로(예: 새 게임 시작 전 화면 로딩 등) 새 시즌 상태로
     # 강제 무효화 — 다음 get_state()가 방금 쓴 값을 새로 읽어온다.
     _invalidate_state_cache()
+
+    # [2026-12-07 MYG, 신민용 확정] 14·15세 시작은 13세부터 무소속 가상 성장(고강도·휴식 반복)을 거친 값으로 시작한다.
+    # 별도 난수(게임 난수 상태를 저장했다가 되돌림) — 세계 생성·AI 쪽 난수 흐름은 그대로. 16세+는 기존 동작(0 시작) 유지.
+    if getattr(_C_MYG, "MYG_ON", False) and _start_age in getattr(_C_MYG, "MYG_VIRTUAL_START_AGES", ()):
+        try:
+            _myg_virtual_growth(_start_age)
+        except Exception as _e_vg:
+            print(f"[MYG] 가상 성장 실패(0 시작으로 진행): {_e_vg}")
 
     # [실시간 전환] 이제까지는 시즌 1(=게임 시작 연도)의 전 세계 일정 생성이
     # 연도 전환 시점(_advance_week)에서만 호출돼서, 정작 첫 시즌(2000년 등)엔
@@ -2498,6 +2518,8 @@ def _advance_days_impl(schedule: list, progress_cb=None):
 
         # ── 이번 날짜 처리 ──
         _had_match = False
+        _myg_inj_day = bool(p.get("injured"))
+        _myg_reset_played()
         if p.get("injured"):
             _process_injury_week(p, week, day=day)
             # [2026-07 버그수정] 예전엔 부상 중일 때 국내리그만 AI로 대신
@@ -2638,6 +2660,10 @@ def _advance_days_impl(schedule: list, progress_cb=None):
             else:
                 _process_training(p, week, stype, detail, day=day)
                 _sim_my_unscheduled_match(week, p, cur_season, day=day)
+
+        # [2026-12-07 MYG] 실제로 출전한 경기가 있었으면 경기 성장(훈련과 같은 대상 선정 + 돌파 25%)
+        if _myg_take_played() and _had_match and not _myg_inj_day and _myg_on():
+            _myg_match_growth(week, day)
 
         _dispatch_total = _time_day.perf_counter() - _day_t0
         if _dispatch_total >= 0.05:
@@ -3728,8 +3754,13 @@ def _apply_rest_stat_decay(p):
         _mx = p.get(f"{stat}_max", 80)
         _start = _stat_starts.get(stat, p.get(stat, 40))
         _rest_soft = _progress_soft(cur, _start, _mx)
-        dec = round(random.uniform(_lo_cfg["gain_min"], _lo_cfg["gain_max"])
-                    * _REST_PENALTY_MULT * _rest_soft, 1)
+        if _myg_on():
+            # [2026-12-07 MYG] 휴식 감소는 저강도와 분리된 전용 값(−0.1~0.4, 진행률 감속 적용)
+            _rl, _rh = _C_MYG.MYG_REST_DECAY
+            dec = round(random.uniform(_rl, _rh) * _TRAIN_GAIN_SCALE_MYG() * _rest_soft, 1)
+        else:
+            dec = round(random.uniform(_lo_cfg["gain_min"], _lo_cfg["gain_max"])
+                        * _REST_PENALTY_MULT * _rest_soft, 1)
         new_val = round(max(20, cur - dec), 1)
         if new_val != cur:
             stat_changes[stat] = round(new_val - cur, 1)
@@ -3775,6 +3806,279 @@ def _progress_soft(cur, start, mx):
     return 1.0 - (1.0 - PROGRESS_SOFTCAP_FLOOR) * (t ** PROGRESS_SOFTCAP_POWER)
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# [2026-12-07 신설, 신민용 확정 — 내 선수 성장 개편(MYG)] constants.MYG_* 참고. 내 선수 전용(AI 무관).
+# ═══════════════════════════════════════════════════════════════════════════
+_MYG_PLAYED = False      # 이번 날 경기에 실제로 출전했는가(_player_perf / _chain_me_result가 켠다) → 경기 성장 판정
+_MYG_VIRTUAL = False     # 생성 시 가상 성장 중(로그·부상·돌파 없음)
+
+
+def _myg_on():
+    return bool(getattr(_C_MYG, "MYG_ON", False))
+
+
+def _myg_reset_played():
+    global _MYG_PLAYED
+    _MYG_PLAYED = False
+
+
+def _myg_take_played():
+    global _MYG_PLAYED
+    v = _MYG_PLAYED
+    _MYG_PLAYED = False
+    return v
+
+
+def _myg_match_growth(week, day):
+    """[MYG] 실제 경기에 출전한 날: 훈련과 같은 대상 선정으로 경기 성장 + 돌파 판정(25%)."""
+    p = get_player()
+    if not p or _my_is_serving(p):
+        return
+    _process_training(p, week, "경기실전", day=day)
+
+
+import constants as _C_MYG
+
+
+def _myg_raw_ovr(p, over=None):
+    """소수점 OVR(가중 평균, 반올림·클램프 전). over={스탯: 값}이면 그 값으로 덮어 계산."""
+    from database import _WEIGHT_ITEMS, _WEIGHT_SUMS
+    pos = p.get("position") or "CM"
+    items = _WEIGHT_ITEMS.get(pos, _WEIGHT_ITEMS["CM"])
+    ws = _WEIGHT_SUMS.get(pos, _WEIGHT_SUMS["CM"])
+    over = over or {}
+    return sum((over[s] if s in over else p.get(s, 0)) * w for s, w in items) / ws
+
+
+def _myg_cap(p):
+    """재능 상한(OVR 최종 한계). 신급이 아니면 99도 넘지 않는다."""
+    cap = float(p.get("talent_cap", 100) or 100)
+    return cap if p.get("talent_tier") == "god" else min(cap, 99.0)
+
+
+def _myg_env(p):
+    """성장 환경: solo(무소속) / youth(가상 유스) / bteam(산하팀) / first(1군)."""
+    if p.get("vy_team_id"):
+        return "youth"
+    tid = p.get("current_team_id") or 0
+    if not tid:
+        return "solo"
+    try:
+        c = get_conn()
+        r = c.execute("SELECT classification_status FROM teams WHERE id=?", (tid,)).fetchone()
+        c.close()
+        if r and (r[0] or "") == "AFFILIATE":
+            return "bteam"
+    except Exception:
+        pass
+    return "first"
+
+
+def _myg_line(p, env):
+    """나이 기준선(재능 상한 × F(나이 + 1 + (25 − 피크) × shift)). 무소속이면 무소속 천장."""
+    F = _C_MYG.MYG_LINE_F
+    a = p.get("age", 20) + 1 + (25 - p.get("peak_age", 25)) * _C_MYG.MYG_LINE_PEAK_SHIFT
+    lo = max(min(F), min(max(F), int(a)))
+    hi = min(max(F), lo + 1)
+    t = max(0.0, min(1.0, a - lo))
+    line = float(p.get("talent_cap", 100) or 100) * (F[lo] * (1 - t) + F[hi] * t)
+    if env == "solo":
+        line -= _C_MYG.MYG_SOLO_GAP.get(p.get("age", 20), _C_MYG.MYG_SOLO_GAP_DEFAULT)
+    return line
+
+
+def _myg_growth_mult(p, ttype):
+    """일반 성장 배율 = 재능 상한/100 × 환경 배율(훈련만) × 나이 기준선 배율."""
+    env = _myg_env(p)
+    m = float(p.get("talent_cap", 100) or 100) / 100.0
+    if ttype not in _C_MYG.MYG_MATCH_TTYPES:
+        m *= _C_MYG.MYG_ENV_TRAIN.get(env, 1.0)
+    raw = _myg_raw_ovr(p)
+    line = _myg_line(p, env)
+    m *= 1 + min(_C_MYG.MYG_CATCHUP_MAX, max(0.0, (line - raw) / _C_MYG.MYG_CATCHUP_DIV))
+    if raw > line + _C_MYG.MYG_ABOVE_MARGIN:
+        m *= _C_MYG.MYG_SOLO_ABOVE_MULT if env == "solo" else _C_MYG.MYG_ABOVE_MULT
+    return m
+
+
+def _myg_cap_trim(p, stat_changes):
+    """일반 성장 후 소수점 OVR이 재능 상한을 넘으면, 이번에 오른 능력치들을 같은 비율로 줄여 상한에 맞춘다."""
+    real = {k: v for k, v in stat_changes.items() if not k.endswith("_max_up") and v > 0}
+    if not real:
+        return
+    cap = _myg_cap(p)
+    r0 = _myg_raw_ovr(p)
+    r1 = _myg_raw_ovr(p, {k: p.get(k, 0) + v for k, v in real.items()})
+    if r1 <= cap:
+        return
+    f = max(0.0, (cap - r0) / (r1 - r0)) if r1 > r0 else 0.0
+    for k, v in real.items():
+        nv = math.floor(v * f * 1000) / 1000      # 내림 — 반올림으로 상한을 미세하게 넘지 않게
+        if nv > 0:
+            stat_changes[k] = nv
+        else:
+            stat_changes.pop(k, None)
+
+
+def _myg_try_break(p, ttype, stat_changes):
+    """한계 돌파 1회 판정(활동별 확률). 성공하면 능력치 1개의 일반 최대 +1(재능 상한 넘으면 남은 만큼만)."""
+    prob = _C_MYG.MYG_BREAK_PROB.get(ttype, 0.0)
+    if prob <= 0 or _MYG_VIRTUAL:
+        return
+    if ttype not in _C_MYG.MYG_MATCH_TTYPES and _myg_env(p) == "solo":
+        return                                       # 무소속은 훈련 돌파 없음
+    if random.random() >= prob:
+        return
+    from database import WEIGHTS as _W
+    pos = p.get("position") or "CM"
+    w = _W.get(pos, {})
+    cur = {s: p.get(s, 0) + (stat_changes.get(s, 0) if not s.endswith("_max_up") else 0) for s in ALL_STATS}
+    mx = {s: p.get(f"{s}_max", 80) for s in ALL_STATS}
+    for k, v in stat_changes.items():
+        if k.endswith("_max_up"):
+            mx[v[0]] = v[1]
+    tol = _C_MYG.MYG_MAX_TOL
+    cand = []
+    for s in ALL_STATS:
+        if w.get(s, 0) <= 0:
+            continue
+        bc = stat_break_cap(pos, p.get("body_type"), s, p.get("talent_cap", 88))
+        if cur[s] >= mx[s] - tol and mx[s] < bc:
+            cand.append((s, bc))
+    if not cand:
+        return
+    cap = _myg_cap(p)
+    raw = _myg_raw_ovr(p, cur)
+    if raw >= cap - 1e-3:
+        return                                       # 재능 상한 도달 — 돌파 무효(0.001 미만 차이는 도달로 본다)
+    tot = sum(w.get(s, 0) + 0.5 for s, _ in cand)
+    r = random.random() * tot
+    pick, bc = cand[-1]
+    for s, b in cand:
+        r -= w.get(s, 0) + 0.5
+        if r <= 0:
+            pick, bc = s, b
+            break
+    from database import _WEIGHT_SUMS
+    ws = _WEIGHT_SUMS.get(pos, _WEIGHT_SUMS["CM"])
+    inc = min(_C_MYG.MYG_BREAK_STEP, bc - mx[pick], (cap - raw) * ws / w[pick])
+    if inc <= 0:
+        return
+    new_mx = math.floor((mx[pick] + inc) * 1000 + 1e-6) / 1000   # 내림 — 상한을 미세하게도 넘지 않게
+    if new_mx <= mx[pick]:
+        return
+    stat_changes[f"{pick}_max_up"] = (pick, new_mx)
+    stat_changes[pick] = round(new_mx - p.get(pick, 0), 3)   # 현재값 = 새 일반 최대
+
+
+def _myg_slots(p, pos, focus, targets):
+    """[멘탈 1칸 + 비핵심 1칸] 진행률이 가장 낮은 것을 대상에 추가. 반환: 성장량 분배 배율(기존 수 ÷ 최종 수)."""
+    n0 = len(targets)
+    starts = _get_stat_start_map(p)
+
+    def _prog(s):
+        a = starts.get(s, 0)
+        m = p.get(f"{s}_max", 80)
+        return (p.get(s, 0) - a) / max(1e-6, m - a)
+
+    tol = _C_MYG.MYG_MAX_TOL
+    mc = [s for s in MENTAL_STATS if p.get(s, 0) < p.get(f"{s}_max", 80) - tol and s not in targets]
+    if mc:
+        targets.append(min(mc, key=_prog))
+    from database import WEIGHTS as _W
+    w = _W.get(pos, {})
+    nc = [s for s in ALL_STATS if w.get(s, 0) > 0 and s not in focus and s not in MENTAL_STATS
+          and s not in targets and p.get(s, 0) < p.get(f"{s}_max", 80) - tol]
+    if nc:
+        targets.append(min(nc, key=_prog))
+    return n0 / len(targets) if targets else 1.0
+
+
+def _myg_ensure_snap_col():
+    # 매번 확인한다(부상 중 하루 1번뿐) — 새 게임·다른 세이브를 불러와 표가 새로 만들어져도 칸이 빠지지 않게.
+    try:
+        c = get_conn()
+        cols = {r[1] for r in c.execute("PRAGMA table_info(my_player)")}
+        if "injury_stat_snap" not in cols:
+            c.execute("ALTER TABLE my_player ADD COLUMN injury_stat_snap TEXT DEFAULT ''")
+            c.commit()
+        c.close()
+    except Exception as _e:
+        print(f"[MYG] injury_stat_snap 칸 준비 실패: {_e}")
+
+
+def _apply_injury_stat_decay(p):
+    """[MYG] 부상 중 하루 감소 — 휴식과 별도 설정. 부상 시작 시점(첫 부상일) 능력치를 저장해 두고
+    각 능력치는 max(저장 × 0.92, 저장 − 6) 아래로 깎지 않는다. 반환: ({스탯: 변화량}, 저장 JSON)."""
+    if _my_is_serving(p):
+        return {}, None
+    _myg_ensure_snap_col()
+    raw = p.get("injury_stat_snap") or ""
+    try:
+        snap = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        snap = {}
+    new_snap = None
+    _key = f"{p.get('injury_detail') or ''}|{p.get('injury_body_part') or ''}"
+    if not snap or snap.get("_key") != _key:
+        snap = {s: p.get(s, 0) for s in ALL_STATS}
+        snap["_key"] = _key
+        new_snap = json.dumps(snap, ensure_ascii=False)
+    starts = _ensure_stat_start(p, ALL_STATS)
+    phy = [s for s in PHYSICAL_STATS if s in FOCUS_TRAIN_STATS.get(p["position"], PHYSICAL_STATS)]
+    tech = [s for s in TECHNICAL_STATS if s in FOCUS_TRAIN_STATS.get(p["position"], TECHNICAL_STATS)]
+    pool = (phy or PHYSICAL_STATS) + (tech or TECHNICAL_STATS)
+    lo, hi = _C_MYG.MYG_INJURY_DECAY
+    fr, fa = _C_MYG.MYG_INJURY_FLOOR
+    out = {}
+    n = random.choices([1, 2], weights=[60, 40])[0]
+    below = [s for s in pool if p.get(s, 0) > 20]
+    for s in random.sample(below, min(n, len(below))):
+        cur = p.get(s, 0)
+        soft = _progress_soft(cur, starts.get(s, cur), p.get(f"{s}_max", 80))
+        dec = round(random.uniform(lo, hi) * _TRAIN_GAIN_SCALE_MYG() * soft, 1)
+        base = snap.get(s, cur)
+        floor = max(base * fr, base - fa)
+        nv = round(max(floor, cur - dec), 2)
+        if nv < cur:
+            out[s] = round(nv - cur, 2)
+    return out, new_snap
+
+
+def _TRAIN_GAIN_SCALE_MYG():
+    return getattr(_C_MYG, "_TRAIN_GAIN_SCALE", 4 / 7)
+
+
+def _myg_virtual_growth(start_age):
+    """[MYG] 14·15세 시작: 13세부터 (시작 나이 − 13)년 무소속 가상 성장. 별도 난수(게임 난수 상태 보존),
+    로그·부상·돌파 없음, 스트레스·신체부담·행복은 원래 값으로 되돌린다."""
+    global _MYG_VIRTUAL
+    years = start_age - 13
+    if years <= 0:
+        return
+    p0 = get_player()
+    keep = {k: p0.get(k) for k in ("stress", "happiness", "injury_load", "slump", "last_training_type", "ovr", "peak_ovr")}
+    state = random.getstate()
+    random.seed(f"myg_virtual:{p0.get('name')}:{p0.get('birth_year')}:{p0.get('talent_cap')}:{p0.get('position')}")
+    _MYG_VIRTUAL = True
+    try:
+        for y in range(years):
+            for wk in range(52):
+                for t in _C_MYG.MYG_VIRTUAL_WEEK:
+                    p = get_player()
+                    p["age"] = 13 + y
+                    p["slump"] = 0
+                    _process_training(p, 1, t, day=None)
+    finally:
+        _MYG_VIRTUAL = False
+        random.setstate(state)
+    p = get_player()
+    ovr = p.get("ovr", 0)
+    update_player(stress=keep["stress"] or 0, happiness=keep["happiness"] if keep["happiness"] is not None else 50,
+                  injury_load=keep["injury_load"] or 0, slump=0, last_training_type="",
+                  peak_ovr=ovr)
+
+
 def _process_training(p, week, ttype, focus_stat=None, day=None):
     # [2026-10 신민용 확정] 복무 중엔 훈련 선택이 없고(일과·유격·혹한기·휴식으로 고정) 훈련·휴식으로
     # 능력치가 바뀌지 않는다 — 스트레스·신체부담만 반영(_process_military_duty).
@@ -3802,6 +4106,12 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
     # 슬럼프 패널티
     if p.get("slump"):
         eff *= SLUMP_TRAIN_PENALTY
+
+    # [2026-12-07 MYG] 재능 상한/100 × 환경 배율(훈련만) × 나이 기준선 배율
+    _myg = _myg_on()
+    _is_match_act = ttype in getattr(_C_MYG, "MYG_MATCH_TTYPES", ())
+    if _myg and ttype != "휴식":
+        eff *= _myg_growth_mult(p, ttype)
 
     stress_chg = effective_training_stress(p, ttype)
     injury_load_chg = effective_training_injury_load(p, ttype)
@@ -3857,6 +4167,18 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
         from constants import PHYSICAL_TRAIT_EFFECTS, calc_injury_probability
         trait_fx = PHYSICAL_TRAIT_EFFECTS.get(p.get("physical_trait", "무난함"), {})
         immune = bool(trait_fx.get("injury_immune"))
+        if _myg and (ttype == "경기실전" or _MYG_VIRTUAL):
+            immune = True       # [MYG] 실제 경기 부상은 경기 엔진이 이미 판정 / 가상 성장은 부상 없음
+        if not immune and _myg and ttype == "유스경기":
+            # [MYG] 유스 경기: 실제 경기와 같은 경기 부상 규칙(기본 1%, 신체부담 배율, 전날 고강도 ×1.5)
+            from constants import calc_match_injury_probability as _cmip
+            immune = True
+            if new_stress >= 100 or new_load >= 100 or random.random() < _cmip(
+                    new_load, p.get("physical_trait", "무난함"),
+                    prev_day_high_intensity=(p.get("last_training_type") == "고강도")):
+                _apply_injury(p, week, day=day, stress=new_stress, injury_load=new_load,
+                              activity_type="match", training_type=ttype)
+                return
         if not immune:
             if new_stress >= 100 or new_load >= 100:
                 _apply_injury(p, week, day=day, stress=new_stress, injury_load=new_load,
@@ -3899,27 +4221,48 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
                 # 강점/약점 판정은 '현재 수치' 기준.
                 return p.get(s, 40)
 
-            if focus_mode == "strong":
-                # 강점: 현재 높은 순으로 강점군 확정 → 그 안에서 집중.
-                ranked = sorted(_cand, key=_score, reverse=True)
+            if _myg:
+                # [2026-12-07 MYG, 신민용 확정] 포지션 강점·약점 = OVR 가중치.
+                #  - 강점훈련: 가중치가 포지션 평균(stat_break_cap과 같은 평균)보다 높은 능력치 중
+                #             일반 최대 미도달, 현재 수치 높은 순
+                #  - 약점훈련: 가중치가 0보다 크고 포지션 평균 이하인 능력치(강점 후보의 나머지) 중
+                #             일반 최대 미도달, 가중치 × 남은 여지(일반 최대 − 현재) 큰 순
+                #  - 2~3개(후보가 적으면 있는 만큼, 없으면 성장 없음). 동점은 무작위로 섞은 뒤 정렬해 갈린다.
+                _tol = _C_MYG.MYG_MAX_TOL
+                _open = [s for s in _cand if p.get(s, 0) < p.get(f"{s}_max", 80) - _tol]
+                _avg_w = (sum(_posw.values()) / len(_posw)) if _posw else 0.0
+                if focus_mode == "strong":
+                    _pool = [s for s in _open if _posw.get(s, 0) > _avg_w]
+                    _key = lambda s: p.get(s, 0)
+                else:
+                    _pool = [s for s in _open if 0 < _posw.get(s, 0) <= _avg_w]
+                    _key = lambda s: _posw.get(s, 0) * (p.get(f"{s}_max", 80) - p.get(s, 0))
+                random.shuffle(_pool)
+                ordered = sorted(_pool, key=_key, reverse=True)
             else:
-                # 약점: 현재 낮은 순으로 약점군 확정 → 그 안에서 집중.
-                ranked = sorted(_cand, key=_score)
-            half = ranked[:max(3, len(ranked) // 2)]   # 상위/하위 절반(최소3)이 대상군
-            # 더 올릴 여지 있는(아직 안 찬) 스탯을 우선, 없으면 그대로 둬서
-            # max 돌파 로직이 받게 한다.
-            if focus_mode == "strong":
-                room = [s for s in half if p.get(s, 40) < _cap_f]
-            else:
-                room = [s for s in half if p.get(s, 40) < p.get(f"{s}_max", 80)]
-            ordered = room + [s for s in half if s not in room]
+                if focus_mode == "strong":
+                    # 강점: 현재 높은 순으로 강점군 확정 → 그 안에서 집중.
+                    ranked = sorted(_cand, key=_score, reverse=True)
+                else:
+                    # 약점: 현재 낮은 순으로 약점군 확정 → 그 안에서 집중.
+                    ranked = sorted(_cand, key=_score)
+                half = ranked[:max(3, len(ranked) // 2)]   # 상위/하위 절반(최소3)이 대상군
+                # 더 올릴 여지 있는(아직 안 찬) 스탯을 우선, 없으면 그대로 둬서
+                # max 돌파 로직이 받게 한다.
+                if focus_mode == "strong":
+                    room = [s for s in half if p.get(s, 40) < _cap_f]
+                else:
+                    room = [s for s in half if p.get(s, 40) < p.get(f"{s}_max", 80)]
+                ordered = room + [s for s in half if s not in room]
             cnt = random.choices([2, 3], weights=[55, 45])[0]
             targets = ordered[:cnt]
             _slow_targets = set()
+            _myg_split = 1.0
         elif ttype == "집중훈련" and focus_stat:
             # (구버전 호환) 단일 스탯 집중
             targets = [focus_stat]
             _slow_targets = set()
+            _myg_split = 1.0
         else:
             pos = p["position"]
             # 포지션별 신체/기술 pool 분리
@@ -3980,6 +4323,8 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
             else:
                 tech_pick = _pick_tech(2)
             targets = phy_pick + tech_pick
+            # [2026-12-07 MYG] 멘탈 1칸 + 비핵심 1칸(진행률 최저), 성장 총량은 대상 수로 나눠 유지
+            _myg_split = _myg_slots(p, pos, focus, targets) if _myg else 1.0
 
             # [B] 비focus 기술 스탯도 천천히 성장.
             #   포커스가 다 차면 남는 성장 여력이 안 찬 비focus(예: ST의 패스)로
@@ -4050,6 +4395,8 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
                 gmul *= pe.get("mental_growth_mult", 1.0)   # 성격 천재
             if gmul != 1.0:
                 g_min *= gmul; g_max *= gmul
+            if _myg and _myg_split != 1.0 and stat not in _slow_targets:
+                g_min *= _myg_split; g_max *= _myg_split
             # [B] 비focus 스탯은 아주 천천히만 성장 (gain 대폭 감소)
             if stat in _slow_targets:
                 g_min *= 0.30; g_max *= 0.30
@@ -4071,6 +4418,8 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
                     raw = random.uniform(g_min, g_max) * eff * soft
                     gain = round(raw, 1)  # [2026-07] 0.1 단위로 매번 눈에 보이게 누적(예전 확률적 1/0 방식 폐지)
                     new_val = round(min(mx, cur + gain), 1)  # 부동소수 오차 누적 방지
+                elif _myg:
+                    new_val = cur        # [MYG] 훈련 돌파 없음 — 돌파는 _myg_try_break(활동별 확률)
                 else:
                     # _max 도달: 한 번 훈련 시 HIGH_BREAK_PROB(30%) 확률로 _max를 +1
                     #   끌어올려 talent_cap+α(강점 100+ 가능)까지 점진 돌파.
@@ -4097,6 +4446,8 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
                     raw = random.uniform(g_min, g_max) * eff * soft
                     gain = round(raw, 1)  # [2026-07] 0.1 단위로 매번 눈에 보이게 누적(예전 확률적 1/0 방식 폐지)
                     new_val = round(min(mx, cur + gain), 1)  # 부동소수 오차 누적 방지
+                elif _myg:
+                    new_val = cur        # [MYG] 훈련 돌파 없음
                 else:
                     # max 도달 → 낮은 확률로만 한계 돌파 (cap 이하)
                     #   강점훈련은 돌파를 강하게(특화), 약점훈련은 거의 안 함(안전).
@@ -4125,10 +4476,16 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
                 raw = random.uniform(g_min, g_max) * eff * soft
                 gain = round(raw, 1)  # [2026-07] 0.1 단위로 매번 눈에 보이게 누적(예전 확률적 1/0 방식 폐지)
                 new_val = round(min(mx, cur + gain), 1)  # 부동소수 오차 누적 방지
+            if _myg and cur < mx <= new_val + _C_MYG.MYG_MAX_TOL:
+                new_val = mx     # [MYG] 일반 최대까지 0.1 이내면 최대값으로(반올림 때문에 영원히 못 닿는 문제 방지)
             if new_val > cur:
                 stat_changes[stat] = new_val - cur
 
-        label = f"[{ttype}]"
+        if _myg:
+            _myg_cap_trim(p, stat_changes)          # [MYG] 일반 성장도 재능 상한을 넘지 않게
+            _myg_try_break(p, ttype, stat_changes)  # [MYG] 한계 돌파(활동별 확률, 1개, +1)
+
+        label = {"경기실전": "[경기 성장]", "유스경기": "[유스 경기]"}.get(ttype, f"[{ttype}]")
         log_parts = [f"🏃 {label}  {_day_label(week, day)}"]
         max_ups      = {k: v for k, v in stat_changes.items() if k.endswith("_max_up")}
         real_changes = {k: v for k, v in stat_changes.items() if not k.endswith("_max_up")}
@@ -4153,13 +4510,15 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
     max_ups   = {k: v for k, v in stat_changes.items() if k.endswith("_max_up")}
     real_changes = {k: v for k, v in stat_changes.items() if not k.endswith("_max_up")}
     for s, delta in real_changes.items():
-        updates[s] = p.get(s, 40) + delta
+        updates[s] = round(p.get(s, 40) + delta, 3) if _myg else p.get(s, 40) + delta
     for _, (stat, new_mx) in max_ups.items():
         updates[f"{stat}_max"] = new_mx
 
     # 슬럼프 체크
     slump = p.get("slump", 0)
-    if not slump:
+    if _myg and (ttype == "경기실전" or _MYG_VIRTUAL):
+        pass                                     # [MYG] 경기 성장 호출·가상 성장은 슬럼프 판정 없음(경기 엔진이 따로 처리)
+    elif not slump:
         # 강철멘탈: 슬럼프 완전 면역
         if pe.get("no_slump"):
             pass
@@ -4221,9 +4580,12 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
     # 안 나오게 못박는다.
     if p.get("talent_tier") != "god":
         updates["ovr"] = min(updates["ovr"], 99)
+    if _myg:
+        updates["ovr"] = min(updates["ovr"], int(p.get("talent_cap", 100) or 100))   # [MYG] 재능 상한
     update_player(**updates)
-    for line in log_parts:
-        add_log(line, "training")
+    if not _MYG_VIRTUAL:
+        for line in log_parts:
+            add_log(line, "training")
 
 
 def get_active_recurrence_vulnerability(player_id, today_year, today_day):
@@ -4416,14 +4778,24 @@ def _process_injury_week(p, week, day=None):
     # 감소가 있어야"] 부상 중엔 훈련을 아예 못 하니 실질적으로 매일이
     # "강제 휴식"인데, 지금까지는 이 기간에 스탯 감소가 전혀 없었다 —
     # 일반 휴식과 동일한 로직(_apply_rest_stat_decay)을 매일 그대로 적용.
-    _stat_chg = _apply_rest_stat_decay(p)
+    _snap_upd = {}
+    if _myg_on():
+        # [2026-12-07 MYG] 부상 감소는 휴식과 별도(−0.2~0.5) + 부상 직전 능력치 기준 하한(92% / −6)
+        _stat_chg, _new_snap = _apply_injury_stat_decay(p)
+        if _new_snap is not None:
+            _snap_upd["injury_stat_snap"] = _new_snap
+    else:
+        _stat_chg = _apply_rest_stat_decay(p)
     _stat_updates = {s: p.get(s, 40) + d for s, d in _stat_chg.items()}
 
     left = p["injury_weeks"] - 1
     if left <= 0:
+        if _myg_on():
+            _myg_ensure_snap_col()
+            _snap_upd = {"injury_stat_snap": ""}      # 회복 → 하한 해제
         update_player(injured=0, injury_weeks=0, injury_type="", injury_detail="",
                       injury_body_part="", stress=new_stress, injury_load=new_load,
-                      **_stat_updates)
+                      **_stat_updates, **_snap_upd)
         _record_injury_history_return(p.get("id", 1), day)
         add_log(f"✅ {p.get('injury_detail') or '부상'} 회복!  {_day_label(week, day)}", "injury")
     else:
@@ -4437,7 +4809,7 @@ def _process_injury_week(p, week, day=None):
         if pop > 0 and random.random() < 0.15:
             pop_updates["popularity"] = pop - 1
         update_player(injury_weeks=left, stress=new_stress, injury_load=new_load,
-                      **_stat_updates, **pop_updates)
+                      **_stat_updates, **pop_updates, **_snap_upd)
         detail = p.get("injury_detail") or "부상"
         add_log(f"🚑 {detail} 휴식  {_day_label(week, day)}  ({left}일 남음)", "injury")
 
@@ -5162,7 +5534,9 @@ def _simulate_match(p, week, info: dict, day=None):
                         f"{_day_label(week, day)}  ({_idays}일 휴식 필요)", "injury")
 
     mental_updates = {}
-    if played:
+    if _myg_on():
+        pass        # [2026-12-07 MYG] 경기 멘탈 +1(출전)/−1(결장) 규칙 삭제 — 멘탈은 경기·훈련 성장 슬롯으로 오른다
+    elif played:
         n_up = random.choices([1, 2], weights=[70, 30])[0]
         for ms in random.sample(MENTAL_STATS, n_up):
             cur = p.get(ms, 40)
@@ -6043,6 +6417,8 @@ def _chain_me_result(p, sim, is_home, field):
            "yellow": 0, "red_reason": None}
     if not res["appeared"]:
         return res
+    global _MYG_PLAYED
+    _MYG_PLAYED = True          # [2026-12-07 MYG] 실제 출전 → 경기 성장 대상
     hs, as_ = sim["home_score"], sim["away_score"]
     my_score, opp_score = (hs, as_) if is_home else (as_, hs)
     _pe = PERSONALITY_EFFECTS.get(p.get("personality", ""), {})
@@ -6798,6 +7174,8 @@ def _player_perf(p, outcome, is_home, hs, as_, c=None, opp_ovr=None, opp_sot=Non
     동일한 "이 경기가 중요경기인가"를 여기로도 넘긴다. 성격 "승부사"의
     슈팅 시도↑/정확도↓ 하이리스크 효과가 이 플래그에 게이트된다.
     """
+    global _MYG_PLAYED
+    _MYG_PLAYED = True          # [2026-12-07 MYG] 실제 출전(체인 엔진 폴백 경로) → 경기 성장 대상
     _pe = PERSONALITY_EFFECTS.get(p.get("personality", ""), {})
     pos       = get_field_pos(p)
     # [2026-08 신설, 신민용 확정: "일단 내 선수만"] 배치 포지션(pos)이 주

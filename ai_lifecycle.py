@@ -16210,7 +16210,63 @@ def _explayer_pool(c, year):
         birth = int(ry) - int(age)
         if MANAGER_ROOKIE_AGE_MIN <= year - birth <= MANAGER_ROOKIE_AGE_MAX:
             pool.setdefault(nat, []).append((pid, birth, pk))   # pk = 선수 시절 최고 OVR(⑥)
+    # [2026-12 선수 시절 무대] 칸 비율을 쓸 때만 4번째 값(0 국대 · 1 1부 · 2 2부 · 3 3~4부 · 4 5부↓)을 붙인다.
+    from constants import MANAGER_EXPLAYER_LEVEL_MIX
+    if MANAGER_EXPLAYER_LEVEL_MIX and pool:
+        lv = _explayer_levels(c, [x[0] for lst in pool.values() for x in lst])
+        for nat, lst in pool.items():
+            pool[nat] = [x + (lv.get(x[0], 4),) for x in lst]
     return pool
+
+
+def _explayer_levels(c, pids):
+    """[2026-12] 은퇴 선수 → 선수 시절 최고 무대 칸(0 국대 · 1 1부 · 2 2부 · 3 3~4부 · 4 5부↓).
+    국대 = ai_nt_career 행이 있음. 나머지는 hist.ai_player_season_stats의 (연도, 팀)을 그 해
+    hist.league_season_standings의 리그로 풀어 가장 높은 부(leagues.tier). 그 해 순위 행이 없으면
+    팀의 지금 리그로. 군대 리그는 빼고, 기록이 하나도 없으면 5부↓."""
+    out = {}
+    if not pids:
+        return out
+    try:
+        import database as _db
+        _db.history_sync_for_read()       # 비동기 기록을 읽기 전에 맞춘다(결정성)
+    except Exception:
+        pass
+    from military_service import get_military_league_ids as _mil_lids
+    mil = set(_mil_lids(c) or ())
+    ltier = {int(r[0]): int(r[1] or 9) for r in c.execute("SELECT id, tier FROM leagues")
+             if int(r[0]) not in mil}
+    team_lg = {int(r[0]): int(r[1] or 0) for r in c.execute("SELECT id, league_id FROM teams")}
+    # (연도, 팀) → 그 해 부. 순위 행은 한 번만 읽는다(청크마다 다시 읽으면 10시즌 세이브에서 14초).
+    yt = {}
+    for r in c.execute("SELECT year, team_id, league_id FROM hist.league_season_standings"):
+        t = ltier.get(int(r[2] or 0))
+        if t is not None:
+            yt[(int(r[0]), int(r[1]))] = t
+    nt = {int(r[0]) for r in c.execute("SELECT player_id FROM ai_nt_career")}
+    best = {}
+    ids = sorted(set(int(p) for p in pids))
+    for i in range(0, len(ids), 900):
+        ch = ids[i:i + 900]
+        ph = ",".join("?" * len(ch))
+        for r in c.execute(
+                f"SELECT player_id, year, team_id FROM hist.ai_player_season_stats WHERE player_id IN ({ph})",
+                ch):
+            pid, tid = int(r[0]), int(r[2] or 0)
+            t = yt.get((int(r[1]), tid))
+            if t is None:
+                t = ltier.get(team_lg.get(tid, 0))
+                if t is None:
+                    continue
+            if t < best.get(pid, 99):
+                best[pid] = t
+    for p in ids:
+        if p in nt:
+            out[p] = 0
+            continue
+        t = best.get(p)
+        out[p] = 4 if t is None else (1 if t == 1 else 2 if t == 2 else 3 if t <= 4 else 4)
+    return out
 
 
 def _take_explayer(pool, nationality, rng, target=None):
@@ -16227,6 +16283,21 @@ def _take_explayer(pool, nationality, rng, target=None):
     lst = pool.get(nationality or "")
     if not lst:
         return None
+    # [2026-12 선수 시절 무대] 칸을 먼저 뽑고(난수 1회 추가), 그 칸 후보만 아래 ⑥ 가중에 넘긴다.
+    # 빈 칸이면 가까운 칸 — 같은 거리면 위쪽 칸(국대 쪽)부터. pool이 4번째 값을 가질 때만.
+    from constants import MANAGER_EXPLAYER_LEVEL_MIX as _mix
+    full = lst
+    if _mix and len(lst[0]) > 3:
+        u = rng.random() * sum(_mix)
+        b = len(_mix) - 1
+        for k, w in enumerate(_mix):
+            u -= w
+            if u <= 0:
+                b = k
+                break
+        present = {x[3] for x in lst}
+        b = min(present, key=lambda k: (abs(k - b), k))
+        lst = [x for x in lst if x[3] == b]
     # [2026-10 ⑥] target(그 자리 팀 전력)이 있으면 선수 시절 최고 OVR이 가까울수록 잘 뽑힌다
     # (constants.MANAGER_EXPLAYER_PEAK_SIGMA 주석). 난수는 어느 쪽이든 1회.
     from constants import MANAGER_EXPLAYER_PEAK_SIGMA as _sig, MANAGER_EXPLAYER_PEAK_FLOOR as _flo
@@ -16242,6 +16313,10 @@ def _take_explayer(pool, nationality, rng, target=None):
                 break
     else:
         i = rng.randrange(len(lst))
+    pick = lst[i]
+    if lst is not full:                 # 칸으로 걸렀으면 원래 목록에서 뺀다
+        full.remove(pick)
+        return pick
     lst[i], lst[-1] = lst[-1], lst[i]
     return lst.pop()
 
