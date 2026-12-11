@@ -1585,6 +1585,7 @@ class _RosterPanel(QScrollArea):
         # [2026-10 신설 — 감독 표시 ③단계] 명단 맨 위 감독 줄(없으면 None).
         self._mgr_btn = None
         self._manager = None
+        self._assistant = None   # [2026-12 수석코치 3단계 UI] 감독 아래 수석코치 줄(없으면 None)
 
     def _make_manager_button(self, mgr: dict) -> QPushButton:
         """[2026-10 신설 — 감독 표시 ③단계, 신민용 요청: "메인 화면 팀 명단도
@@ -1613,6 +1614,21 @@ class _RosterPanel(QScrollArea):
                 nav.open_manager_popup(self._manager or mgr, self.team_panel)
         btn.clicked.connect(_open)
         return btn
+
+    def _make_assistant_row(self, asst: dict) -> QLabel:
+        """[2026-12 수석코치 3단계 UI] 수석코치 줄 — 감독 줄과 같은 칸(이름 | 능력 | 국적), 색만 청록.
+        능력 칸은 코치 능력(감독 능력은 감독이 되기 전까지 숨김), 어려움 난이도에선 숨긴다."""
+        from ui.world_browser_window import _ASST_ROW_QSS, install_manager_row, assistant_tooltip
+        lbl = QLabel()
+        install_manager_row(lbl, asst, 10)
+        lbl.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        lbl.setMinimumHeight(29)
+        style = _ASST_ROW_QSS.replace("font-size:11px", "font-size:10px").replace("padding:5px 8px;", "padding:0px;")
+        if asst.get("is_foreign"):
+            style += "border:1px solid #FF7F00;"
+        lbl.setStyleSheet(style)
+        lbl.setToolTip(assistant_tooltip(asst))
+        return lbl
 
     def set_manager_highlight(self, on: bool):
         btn = self._mgr_btn
@@ -1765,7 +1781,7 @@ class _RosterPanel(QScrollArea):
         return btn
 
     def set_roster(self, players: list, starter_ids: set, team_country: str = "",
-                   manager: dict = None):
+                   manager: dict = None, assistant: dict = None):
         # [2026-09 신설] 이후 _make_player_button 호출들이 참조할 수
         # 있도록 인스턴스에 보관해둔다 — update_player_name처럼 버튼을
         # 새로 만들지 않고 재사용하는 경로에서도 값이 남아있어야 하므로.
@@ -1778,6 +1794,7 @@ class _RosterPanel(QScrollArea):
         self._selected_id = None
         self._mgr_btn = None
         self._manager = dict(manager) if manager else None
+        self._assistant = dict(assistant) if assistant else None   # [2026-12 수석코치 3단계 UI]
         self._starter_set = set(starter_ids or ())   # [2026-11] 이름만 다시 쓸 때 선발 여부(유효 OVR) 판정용
         _hard = is_hard_mode()   # [2026-08 최적화] 버튼마다 DB 재조회하지 않도록 한 번만
         # 기존 버튼/라벨 정리
@@ -1816,6 +1833,15 @@ class _RosterPanel(QScrollArea):
             self._grid.addWidget(_mh, row, 0); row += 1
             self._mgr_btn = self._make_manager_button(self._manager)
             self._grid.addWidget(self._mgr_btn, row, 0); row += 1
+        if self._assistant:
+            # [2026-12 수석코치 3단계 UI] 감독 → 수석코치 → 주전 → 후보. 수석은 선수단 자리가 아니라 감독
+            # 아래 스태프 정보 — W/S 이동·이름 일괄변경(get_full_roster_ordered) 대상이 아니고, 클릭 동작도 없다.
+            _ah = QLabel("수석코치")
+            _ah.setStyleSheet(
+                "color:#5aa9ff;font-size:13px;font-weight:bold;"
+                "padding:4px 2px 2px 2px;border-bottom:1px solid #2a2a2a;")
+            self._grid.addWidget(_ah, row, 0); row += 1
+            self._grid.addWidget(self._make_assistant_row(self._assistant), row, 0); row += 1
         if starters:
             self._grid.addWidget(self._make_group_header("주전", len(starters)), row, 0); row += 1
             for pl in starters:
@@ -1898,6 +1924,7 @@ class _TeamPanel(QWidget):
         self.is_opponent = is_opponent
         self.nav = None
         self.manager = None   # [2026-10 ③단계] FormationWidget이 팀을 불러올 때 채운다
+        self.assistant = None   # [2026-12 수석코치 3단계 UI] 감독 아래 수석코치(없으면 None)
         _LIVE_TEAM_PANELS.add(self)   # [2026-08 신설] apply_custom_name_live용 등록
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
@@ -1920,7 +1947,7 @@ class _TeamPanel(QWidget):
         _apply_bench_ctx_positions(self.canvas)   # [2026-11] 후보도 팀이 요구한 자리(당시 포지션)로
         self.roster.set_roster(self.canvas._roster, self.canvas._starter_ids,
                                 team_country=self.canvas._team_country,
-                                manager=self.manager)
+                                manager=self.manager, assistant=self.assistant)
 
     def get_starters_ordered(self) -> list:
         """[2026-08 신설, 신민용 요청: "W/S로 우측 포메이션 기준 위/아래
@@ -2891,6 +2918,8 @@ class FormationWidget(QWidget):
         self._ctx_tournament_id = _tid
         self._my_panel.manager = (self._resolve_manager(country=my_nat, tournament_id=_tid)
                                   if is_intl else self._resolve_manager(team_id=team_id))
+        self._my_panel.assistant = (self._resolve_assistant(country=my_nat, tournament_id=_tid)
+                                    if is_intl else self._resolve_assistant(team_id=team_id))
         self._my_panel.refresh_roster()
 
         # ── 좌측 레이블: 국제전 → 국가명+OVR / 리그 → 팀명+OVR
@@ -3133,9 +3162,13 @@ class FormationWidget(QWidget):
         self._opp_canvas.load_opp_team(t)
         if t.get("team_id"):
             self._opp_panel.manager = self._resolve_manager(team_id=t["team_id"])
+            self._opp_panel.assistant = self._resolve_assistant(team_id=t["team_id"])
         else:
             # 국제대회 상대(나라) — team_id 없이 나라 이름만 온다.
             self._opp_panel.manager = self._resolve_manager(
+                country=t.get("name") or "",
+                tournament_id=getattr(self, "_ctx_tournament_id", None))
+            self._opp_panel.assistant = self._resolve_assistant(
                 country=t.get("name") or "",
                 tournament_id=getattr(self, "_ctx_tournament_id", None))
         self._opp_panel.refresh_roster()
@@ -3170,6 +3203,21 @@ class FormationWidget(QWidget):
             return b
         except Exception:
             return None   # 감독 표가 없는 구세이브 등 — 감독 줄 없이 예전 모양
+
+    def _resolve_assistant(self, team_id=None, country="", tournament_id=None):
+        """[2026-12 수석코치 3단계 UI] 지금 이 화면 팀의 수석코치 요약 또는 None — 감독과 같은 연도 규칙.
+        클럽은 올해 수석, 대표팀은 이 대회 연도의 수석(올림픽이면 U-23 수석, 대회 문맥이 없으면 올해 성인 대표팀)."""
+        try:
+            import world_browser as wb
+            if team_id:
+                return wb.get_team_assistant_for_year(team_id, wb.get_current_game_year())
+            if not country:
+                return None
+            if tournament_id:
+                return wb.get_national_assistant_for_tournament(tournament_id, country)
+            return wb.get_national_assistant_for_year(country, wb.get_current_game_year(), "nation")
+        except Exception:
+            return None   # 수석 표가 없는 세이브 — 수석 줄 없이 예전 모양
 
     def open_manager_popup(self, manager: dict, panel: "_TeamPanel" = None):
         """명단 감독 줄 클릭 — 기록실과 같은 간단 변경 팝업(QuickManagerEditPopup).

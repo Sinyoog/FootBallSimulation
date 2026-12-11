@@ -882,7 +882,9 @@ def sim_my_cl_match_as_ai(week, p, reason="injury", day=None):
                             0.0 if m["stage"] in CHAMPIONS_CFG.neutral_stages else _home_advantage(),
                             extra_time=(m["stage"] != "league" and _leg != 1),
                             agg_home=_agg[0], agg_away=_agg[1],
-                            strength_rule=_cont_rule(CHAMPIONS_CFG, t))
+                            strength_rule=_cont_rule(CHAMPIONS_CFG, t),
+                            match_ctx=__import__("team_plan").match_ctx("cont", m["stage"], "cl_matches", m["id"],
+                                                                        m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
     _sim_ai_match(t, m, my_played=False, reason=reason,
                   forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     from game_engine import update_player, _calc_manager_rel
@@ -1013,7 +1015,9 @@ def simulate_my_cl_match(week, p, day=None):
             extra_time=(m["stage"] != "league" and _leg != 1),
             agg_home=_agg[0], agg_away=_agg[1],
             me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
-            strength_rule=_cont_rule(CHAMPIONS_CFG, t))   # [2026-11 전력 기준 통일] + 득점 배율
+            strength_rule=_cont_rule(CHAMPIONS_CFG, t),   # [2026-11 전력 기준 통일] + 득점 배율
+            match_ctx=__import__("team_plan").match_ctx("cont", m["stage"], "cl_matches", m["id"],
+                                                        m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
         went_et = bool(sim.get("went_extra_time"))

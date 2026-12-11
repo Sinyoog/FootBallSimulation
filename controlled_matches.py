@@ -346,11 +346,13 @@ def covered(entry_table, match_table, tournament_id, my_tid=None):
 
 
 def sim_cover_match(hid, aid, *, home_adv, extra_time=False, agg_home=0, agg_away=0, comp, tkey,
-                    my_tid=None, targets=None, prior=None, strength_rule=None):
+                    my_tid=None, targets=None, prior=None, strength_rule=None, match_ctx=None):
     """내가 참가하는 대회의 AI 경기 — 엔진으로 돌리고 실측 기록. 반환: None(대상 아님·엔진 실패 → 호출부 공식)
     또는 {"hs","as","detail_id": None,"sim"}. 내 소속팀 경기(G1)·G2 대상 경기는 여기서 다루지 않는다.
     strength_rule: [2026-11 신민용 확정] 그 대회 AI 경기·내 경기와 같은 팀 전력 가산 — 같은 대회에서 내 경기·AI 공식
-    경기·AI끼리 체인 경기가 서로 다른 전력 계산을 쓰지 않게 한다. None이면 가산 없음(예전과 같음)."""
+    경기·AI끼리 체인 경기가 서로 다른 전력 계산을 쓰지 않게 한다. None이면 가산 없음(예전과 같음).
+    match_ctx: [2026-12-12 B 확장, 신민용 확정] 호출부가 team_plan.match_ctx(...)로 만든 경기 정보 — 양 팀 AI 로테이션.
+    내 선수가 없는 경기(me=None)라 내 선수 보호·선발 보장 로직은 타지 않는다. None이면 예전과 비트 단위로 같다."""
     if prior is not None:
         # G2(감독 팀·구단주 구단) 경기는 이미 엔진으로 돌았다 — 그 결과를 실측으로만 쌓는다.
         if prior.get("sim"):
@@ -373,7 +375,8 @@ def sim_cover_match(hid, aid, *, home_adv, extra_time=False, agg_home=0, agg_awa
         finally:
             c0.close()
         sim = simulate_my_match(hid, aid, hf, af, home_adv=home_adv, extra_time=extra_time,
-                                agg_home=agg_home, agg_away=agg_away, me=None, strength_rule=strength_rule)
+                                agg_home=agg_home, agg_away=agg_away, me=None, strength_rule=strength_rule,
+                                match_ctx=match_ctx)
     except Exception as e:
         ge._chain_note_error("cover", e)
         return None

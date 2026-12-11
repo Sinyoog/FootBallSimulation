@@ -276,7 +276,7 @@ def _resolve_bench(team_id, lineup, ids):
     return out
 
 
-def build_team_plan(team_id, formation, conn=None, with_lineup=True):
+def build_team_plan(team_id, formation, conn=None, with_lineup=True, match_ctx=None, opp_id=None):
     """이 팀이 이번 경기에 나오는 모양.
 
     반환: {"team_id", "controller", "formation", "lineup", "bench", "style"}
@@ -288,20 +288,280 @@ def build_team_plan(team_id, formation, conn=None, with_lineup=True):
 
     AI 팀은 예전 tactical_engine.simulate_my_match 안에서 하던 호출과 똑같은 함수를
     똑같은 인자로 부른다(_select_lineup → select_bench, get_team_manager) — 난수를
-    쓰지 않는 함수들이라 결과가 비트 단위로 같다."""
+    쓰지 않는 함수들이라 결과가 비트 단위로 같다.
+
+    match_ctx / opp_id: [2026-12-11 신설 — AI 로테이션(B)] 내 소속팀이 나오는 클럽 경기(tactical_engine.
+    simulate_my_match)와 [2026-12-12 확장] 내가 참가하는 대회의 AI끼리 엔진 경기(controlled_matches.sim_cover_match)만
+    넘긴다. 넘어오면 AI 팀은 경기 중요도에 따라 선발 일부를 쉬게 하고(rotation_lineup), 결과를
+    "rotation"에 싣는다. 안 넘어오면(league_live·전력 계산·화면 등 다른 모든 호출부) 예전과 비트 단위로 같다."""
     from match_sim.match_flow import select_bench
     ctrl = team_controller(team_id, conn)
     lineup = bench = None
+    rot = None
     if with_lineup:
         up = get_user_plan(team_id, conn) if ctrl == CONTROLLER_USER else None
         if up and up.get("lineup_ids"):
             lineup = _resolve_lineup(team_id, formation, up["lineup_ids"])
             bench = _resolve_bench(team_id, lineup, up.get("bench_ids"))
+        elif match_ctx is not None:
+            lineup, bench, rot = rotation_lineup(team_id, formation, match_ctx, opp_id)
         else:
             lineup = ai_lineup(team_id, formation)
             bench = select_bench(team_id, lineup)
-    return {"team_id": team_id, "controller": ctrl, "formation": formation,
-            "lineup": lineup, "bench": bench, "style": _style_of(team_id, conn)}
+    out = {"team_id": team_id, "controller": ctrl, "formation": formation,
+           "lineup": lineup, "bench": bench, "style": _style_of(team_id, conn)}
+    if rot is not None:
+        out["rotation"] = rot
+    return out
+
+
+# ════════════════════════════════════════════════════════════════
+# [2026-12-11 신설, 신민용 확정 — AI 로테이션(B)] 경기 중요도에 따른 AI 선발 휴식
+#
+# 적용 범위: 내 소속팀이 나오는 클럽 경기(체인 엔진 경로)의 양 팀 AI 선수 — 상대 AI 팀 + 우리 팀 AI 동료.
+#   내 선수 본인(벤치 판정은 game_engine._check_bench 그대로)·AI끼리 경기·league_live·전력 계산·화면 선발은 대상이 아니다.
+# 흐름: 출전 가능 선수(player_available — 지금은 전원) → 기본 최적 선발 → 경기 성격·전력 우위·직전 경기 간격·감독
+#   성향으로 휴식 인원 → GK·보호 선수 제외 후 해시 순서로 휴식 선수 → 남은 선수로 다시 최적 배치(전력외는 부족할 때만).
+# 공용 난수를 쓰지 않는다(해시) · DB에 쓰지 않는다 · 휴식 0명이면 예전 선발·벤치와 비트 단위로 같다.
+# ════════════════════════════════════════════════════════════════
+_ROT_MATCH_TABLES = (   # (경기 표, 대회 표) — 직전 경기 조회용. 대회 표가 None이면 경기 표의 year 칸을 쓴다.
+    ("match_results", None), ("cup_matches", "cup_tournaments"), ("lower_cup_matches", "lower_cup_tournaments"),
+    ("cl_matches", "cl_tournaments"), ("el_matches", "el_tournaments"), ("ecl_matches", "ecl_tournaments"),
+    ("cwc_matches", "cwc_tournaments"), ("sc_matches", "sc_tournaments"),
+    ("domestic_sc_matches", "domestic_sc_tournaments"), ("po_matches", "po_tournaments"),
+)
+
+
+def match_ctx(kind, stage=None, table=None, match_id=None, tournament_id=None, day=None):
+    """대회 엔진 호출부가 simulate_my_match(match_ctx=...)로 넘기는 경기 정보.
+    kind: "league" / "cup" / "lower_cup" / "cont"(챔스·유로파·컨퍼런스) / "super_cup" / "dom_super" / "cwc" / "po".
+    stage: 컵은 round_name, 대륙 대회는 stage. table·match_id: 이 경기의 행(직전 경기 조회에서 제외·해시 키).
+    day: 경기 날짜(None이면 현재 날짜). 연도는 rotation_lineup이 현재 상태에서 읽는다."""
+    return {"kind": kind, "stage": stage, "table": table, "match_id": match_id,
+            "tournament_id": tournament_id, "day": day}
+
+
+def rotation_category(ctx):
+    """경기 성격 → constants.ROTATION_REST_TABLE 키."""
+    kind = (ctx or {}).get("kind")
+    stage = (ctx or {}).get("stage") or ""
+    if kind == "league":
+        return "league"
+    if kind in ("cup", "lower_cup"):
+        if stage in ("결승", "4강"):
+            return "top"
+        if stage == "3·4위전":
+            return "cup_3rd"
+        if stage == "8강":
+            return "cup_qf"
+        if stage == "16강":
+            return "cup_r16"
+        return "cup_early"
+    if kind == "cont":
+        return "cont_league" if stage == "league" else "top"
+    return "top"        # super_cup / dom_super / cwc / po / 모르는 값 — 최상(휴식 없음)
+
+
+def player_available(p, ctx=None):
+    """[부상 확장 지점] 이 경기에 출전 가능한가. 지금은 전원 가능(부상 DB·회복일·발생 로직 없음) — 나중에 AI 부상이
+    들어오면 여기서 출전 불가 선수만 False로 돌려 후보에서 뺀다."""
+    return True
+
+
+def _rot_hash(key):
+    import hashlib
+    return int.from_bytes(hashlib.md5(key.encode("utf-8")).digest()[:8], "big")
+
+
+def _rot_top11_avg(c, team_id):
+    rows = c.execute("SELECT ovr FROM ai_players WHERE team_id=? ORDER BY ovr DESC LIMIT 11", (team_id,)).fetchall()
+    v = [r[0] or 0 for r in rows]
+    return (sum(v) / len(v)) if v else 0.0
+
+
+def _rot_prev_day(c, team_id, year, day, ctx):
+    """[2026-12-12 B 확장, 신민용 확정 — 일정표 기준] 이 팀의 이번 시즌 일정(10개 경기 표) 중 경기일이 0 < 날짜 ≤ day인
+    가장 최근 경기 날짜(없으면 None). 결과 기록 여부·처리 시각·DB 기록 순서는 보지 않는다 — AI끼리 경기는 주 단위로
+    몰아서 늦게 계산되므로, 결과 기준이면 처리 순서에 따라 직전 경기를 놓칠 수 있었다. 현재 경기는 식별자(표·id)로 뺀다.
+    같은 날 잡힌 다른 경기는 처리 순서와 관계없이 잡힌다(간격 0). 날짜 미배정 행(day=0·NULL — 컵·대륙 대회는 다음 주
+    경기까지만 날짜를 배정하고, 슈퍼컵은 대진 확정 때 배정한다)은 뺀다. 직전 경기는 항상 이번 경기일 이하라 이미 배정돼 있다.
+    이 게임에는 연기·취소·무효 상태가 없다 — 날짜가 배정된 일정 행 = 실제로 치를 경기."""
+    best = None
+    ex_t, ex_id = (ctx or {}).get("table"), (ctx or {}).get("match_id")
+    for mt, tt in _ROT_MATCH_TABLES:
+        ex = " AND m.id != ?" if (ex_t == mt and ex_id is not None) else ""
+        args = [team_id, team_id, day]
+        if tt is None:
+            # +m.day / +m.year: 연도·날짜 인덱스를 타면 시즌 전 경기를 훑는다(11.8ms) — 팀 인덱스(OR)로만 찾게 한다(0.01ms).
+            sql = (f"SELECT MAX(m.day) FROM {mt} m WHERE (m.home_team_id=? OR m.away_team_id=?) "
+                   f"AND +m.day>0 AND +m.day<=? AND +m.year=?{ex}")
+            args.append(year)
+        else:
+            sql = (f"SELECT MAX(m.day) FROM {mt} m JOIN {tt} t ON t.id=m.tournament_id WHERE (m.home_team_id=? OR "
+                   f"m.away_team_id=?) AND m.day>0 AND m.day<=? AND t.year=?{ex}")
+            args.append(year)
+        if ex:
+            args.append(ex_id)
+        try:
+            v = c.execute(sql, args).fetchone()[0]
+        except sqlite3.OperationalError:
+            v = None
+        if v is not None and (best is None or v > best):
+            best = v
+    return best
+
+
+def rotation_rest_count(category, gap, congested, manager_type):
+    """휴식 인원(정수). 표 → 혼잡 가산 → 상한 → 감독 성향 배율(내림)."""
+    from constants import (ROTATION_REST_TABLE, ROTATION_CONGEST_ADD, ROTATION_MAX_REST, ROTATION_GAP_HI,
+                           ROTATION_GAP_MID, ROTATION_MANAGER_MULT)
+    hi, mid, lo = ROTATION_REST_TABLE.get(category, (0, 0, 0))
+    n = hi if gap >= ROTATION_GAP_HI else (mid if gap >= ROTATION_GAP_MID else lo)
+    if congested:
+        n += ROTATION_CONGEST_ADD.get(category, 0)
+    n = min(n, ROTATION_MAX_REST)
+    mult = ROTATION_MANAGER_MULT.get(manager_type or "", 1.0)
+    return int(n * mult + 1e-9)
+
+
+def rotation_protected(xi, slots, roster):
+    """보호 선수 id 집합 — 선발 필드 AI 선수 중 "같은 자리 최선 비선발 선수와의 유효 적합도 격차" 상위
+    ROTATION_PROTECT_N명(동점: 유효 적합도 높은 순 → id 순). 내 선수(id 음수·비정수)는 후보가 아니다."""
+    import formation_logic as _fl
+    from constants import ROTATION_PROTECT_N
+    ids = {q.get("id") for q in xi if q}
+    rest = [q for q in roster if q and q.get("id") not in ids and q.get("position") != "GK"]
+    cands = []
+    for q, s in zip(xi, slots):
+        if not q or s == "GK" or q.get("position") == "GK":
+            continue
+        qid = q.get("id")
+        if not isinstance(qid, int) or qid < 0:
+            continue
+        own = _fl._slot_value(q, s)
+        best = max((_fl._slot_value(r, s) for r in rest), default=0.0)
+        cands.append((-(own - best), -own, qid))
+    cands.sort()
+    return {t[2] for t in cands[:ROTATION_PROTECT_N]}
+
+
+def _rot_pool(roster, rest_ids, base_ids, slots, keep=()):
+    """휴식 선수를 뺀 후보. 전력외(역할)는 다른 선수로 GK 1명·필드 자리를 못 채울 때 부족한 수만큼만(OVR 순) 넣는다.
+    keep: 항상 남길 선수(내 선수 등 — 로스터 밖이면 무시)."""
+    import formation_logic as _fl
+    ai = [q for q in roster if q and q.get("id") not in rest_ids]
+    roles = _fl.compute_squad_roles([(q["id"], q.get("position"), q.get("ovr"), q.get("age")) for q in roster
+                                     if q and isinstance(q.get("id"), int) and q["id"] >= 0],
+                                    {i for i in base_ids if isinstance(i, int) and i >= 0})
+    main = [q for q in ai if roles.get(q.get("id")) != "전력외"]
+    outs = sorted((q for q in ai if roles.get(q.get("id")) == "전력외"), key=lambda q: (-(q.get("ovr") or 0), q.get("id")))
+    n_gk_slot = sum(1 for s in slots if s == "GK")
+    n_field_slot = len(slots) - n_gk_slot
+    need_gk = max(0, n_gk_slot - sum(1 for q in main if q.get("position") == "GK"))
+    need_f = max(0, n_field_slot - len(keep) - sum(1 for q in main if q.get("position") != "GK"))
+    add = [q for q in outs if q.get("position") == "GK"][:need_gk] + [q for q in outs if q.get("position") != "GK"][:need_f]
+    return main + add, roles
+
+
+def _rot_clean(q):
+    return {k: v for k, v in q.items() if k != "_slot_idx"}
+
+
+def rotation_decide(team_id, base_xi, slots, roster, ctx, opp_id, conn=None):
+    """휴식 판단(선수 선정까지). 반환 dict: category, gap, prev_day, congested, manager_type, n_target, rest_ids,
+    protected_ids, eligible_ids, key."""
+    from database import get_conn, get_team_manager
+    _own = conn is None
+    c = conn or get_conn()
+    try:
+        return _rotation_decide(c, team_id, base_xi, slots, roster, ctx, opp_id, get_team_manager)
+    finally:
+        if _own:
+            c.close()
+
+
+def _rotation_decide(c, team_id, base_xi, slots, roster, ctx, opp_id, get_team_manager):
+    try:
+        from game_engine import get_state
+        st = get_state()
+    except Exception:
+        st = {}
+    year = (ctx or {}).get("year") or st.get("current_year")
+    day = (ctx or {}).get("day")
+    if day is None:
+        day = st.get("current_day")
+    cat = rotation_category(ctx)
+    gap = (_rot_top11_avg(c, team_id) - _rot_top11_avg(c, opp_id)) if opp_id else 0.0
+    from constants import ROTATION_CONGEST_DAYS
+    prev = _rot_prev_day(c, team_id, year, day, ctx) if day is not None else None
+    congested = (prev is not None and day - prev <= ROTATION_CONGEST_DAYS)
+    _m = get_team_manager(team_id, conn=c)
+    mt = (_m or {}).get("manager_type") or ""
+    n = rotation_rest_count(cat, gap, congested, mt)
+    prot = rotation_protected(base_xi, slots, roster) if n > 0 else set()
+    elig = [q.get("id") for q, s in zip(base_xi, slots)
+            if q and s != "GK" and q.get("position") != "GK" and isinstance(q.get("id"), int) and q["id"] >= 0
+            and q["id"] not in prot]
+    key = f"{team_id}|{year}|{day}|{(ctx or {}).get('kind')}:{(ctx or {}).get('tournament_id')}|" \
+          f"{(ctx or {}).get('table')}:{(ctx or {}).get('match_id')}"
+    order = sorted(elig, key=lambda i: (_rot_hash(f"{key}|{i}"), i))
+    rest = order[:min(n, len(order))]
+    return {"category": cat, "gap": gap, "prev_day": prev, "day": day, "year": year, "congested": congested,
+            "manager_type": mt, "n_target": n, "rest_ids": rest, "protected_ids": sorted(prot),
+            "eligible_ids": elig, "key": key}
+
+
+def rotation_lineup(team_id, formation, ctx, opp_id):
+    """AI 팀의 이번 경기 선발·벤치(로테이션 반영). 반환 (lineup, bench, rotation_info).
+    휴식 0명이면 ai_lineup·select_bench와 같은 호출 그대로(비트 단위 동일)."""
+    from constants import FORMATION_SLOTS
+    from match_sim.match_flow import _fetch_roster, select_bench
+    slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
+    roster = [q for q in _fetch_roster(team_id) if player_available(q, ctx)]
+    base = optimal_lineup(roster, formation)
+    info = rotation_decide(team_id, base, slots, roster, ctx, opp_id)
+    if not info["rest_ids"]:
+        info["replaced"] = []
+        lineup = ai_lineup(team_id, formation)
+        return lineup, select_bench(team_id, lineup), info
+    fresh = [_rot_clean(q) for q in roster]
+    pool, roles = _rot_pool(fresh, set(info["rest_ids"]), {q.get("id") for q in base if q}, slots)
+    lineup = optimal_lineup(pool, formation)
+    base_ids = {q.get("id") for q in base if q}
+    info["replaced"] = [(q.get("id"), roles.get(q.get("id"), "")) for q in lineup if q and q.get("id") not in base_ids]
+    info["strength_base"] = lineup_strength(base, formation)
+    info["strength_rot"] = lineup_strength(lineup, formation)
+    return lineup, select_bench(team_id, lineup, roster=fresh), info
+
+
+def rotation_my_start_lineup(team_id, slots, me, ctx, opp_id):
+    """내가 선발인 내 팀 경기 — club_lineup_with_me 경로에 로테이션을 건다(나는 휴식·보호 후보가 아니고 항상 선발).
+    반환 (lineup, bench, rotation_info). 휴식 0명이면 예전 호출(club_lineup_with_me → select_bench(team_id, lineup))과 같다."""
+    from match_sim.match_flow import _fetch_roster, select_bench
+    roster = [q for q in _fetch_roster(team_id) if player_available(q, ctx)]
+    placed, _, _ = club_lineup_with_me(roster, slots, me, "start")
+    base = list(placed)
+    info = rotation_decide(team_id, base, slots, roster, ctx, opp_id)
+    if not info["rest_ids"]:
+        info["replaced"] = []
+        return base, select_bench(team_id, base), info
+    fresh = [_rot_clean(q) for q in roster]
+    me2 = _rot_clean(me)
+    pool, roles = _rot_pool(fresh, set(info["rest_ids"]), {q.get("id") for q in base if q}, slots, keep=(me2,))
+    placed2, _, _ = club_lineup_with_me(pool, slots, me2, "start")
+    lineup = list(placed2)
+    base_ids = {q.get("id") for q in base if q}
+    info["replaced"] = [(q.get("id"), roles.get(q.get("id"), "")) for q in lineup if q and q.get("id") not in base_ids]
+    info["strength_base"] = _strength_slots(base, slots)
+    info["strength_rot"] = _strength_slots(lineup, slots)
+    return lineup, select_bench(team_id, lineup, roster=fresh), info
+
+
+def _strength_slots(lineup, slots):
+    """lineup_strength와 같은 값(슬롯 목록을 직접 받는다 — 내 선수가 낀 선발용)."""
+    import formation_logic as _fl
+    vals = [_fl._slot_value(p, s) for p, s in zip(lineup or [], slots) if p]
+    return (sum(vals) / len(vals)) if vals else None
 
 
 # ════════════════════════════════════════════════════════════════

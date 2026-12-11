@@ -1618,6 +1618,52 @@ def _migrate_manager_tier_scale_v1():
         conn.close()
 
 
+def _migrate_assistants():
+    """[2026-12 신설 — 수석코치 2단계] 새 세계(감독 생성·능력 채움 직후)와 수석이 없는 기존 세이브에
+    감독이 있는 자리(클럽·대표팀·U-23)마다 비선출 수석 1명. 이미 수석 기록이 있으면 아무것도 안 한다.
+    반드시 _migrate_manager_abilities 뒤 — 수석은 능력을 갖고 태어나서 감독 능력 일괄 채움(대량 순위
+    변환)에 끼지 않는다."""
+    conn = get_conn()
+    try:
+        import assistant_coach
+        if not assistant_coach.enabled():
+            return 0
+        r = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
+        year = int(r[0]) if (r and r[0]) else int(get_game_start_year())
+        n = assistant_coach.seed_if_needed(conn, year, verbose=True)
+        conn.commit()
+        return n
+    except Exception as e:
+        print(f"[MIGRATE] 수석코치 시작 생성 건너뜀: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
+def _migrate_orphan_assistants():
+    """[2026-12 버그 수정] 새 게임 시작(reset_game_data)이 감독을 지우고 다시 만들면서 수석 재임
+    (team_assistants)은 남겨, 재임이 managers에 없는 사람을 가리키는 세이브가 생겼다 — 그 시즌은 모든
+    팀 수석이 공석으로 보인다. 그런 행만 지운다(사람이 없으니 표시·승격·동행 어디에도 쓰일 수 없다).
+    전부 지워져 표가 비면 바로 뒤 _migrate_assistants가 현재 연도 기준으로 시작 수석을 다시 심는다.
+    이미 첫 오프시즌을 지난 세이브는 그때 빈자리 충원으로 수석이 채워졌으므로 지난 시즌 공석 기록만 남는다."""
+    conn = get_conn()
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_assistants'").fetchone():
+            return 0
+        n = conn.execute(
+            """DELETE FROM team_assistants
+               WHERE manager_id NOT IN (SELECT id FROM managers)""").rowcount
+        conn.commit()
+        if n:
+            print(f"[MIGRATE] 주인 없는 수석 재임 {n}건 정리")
+        return n
+    except Exception as e:
+        print(f"[MIGRATE] 수석 재임 정리 건너뜀: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
 def _migrate_manager_abilities():
     """[2026-10 신설 — 6번 감독 능력치 1단계] 능력치가 비어 있는 감독을 채운다.
     새 게임이면 시작 시점 자리로 직접 생성하고, 기존 세이브 첫 실행이면 이미
@@ -1750,6 +1796,22 @@ def seed_manager_nationality(conn, country, job_level, salt, key, p_dom, weight_
         if x <= 0:
             return n
     return wl[-1][0]
+
+
+# [2026-12 신설 — 수석코치 1단계] 수석코치도 managers 표의 사람이다(같은 MG 코드·같은 ID 체계).
+# 이 상태들은 "감독"이 아니다 — 감독을 뜻하는 질의(시장 후보·은퇴·능력 성장·인구 집계 등)는
+# NOT_ASSISTANT_SQL로 뺀다. 기존 상태('club'·'free'·'nation'·'u23'·'retired')를 양(+)으로 거르는
+# 질의는 원래 이 상태들을 안 잡으므로 손댈 필요가 없다.
+ASSISTANT_STATUSES = ("assistant", "asst_free", "asst_retired")
+_ASST_IN = "('assistant','asst_free','asst_retired')"
+
+
+def not_assistant_sql(alias=""):
+    """감독만 남기는 WHERE 조각. alias='m.' 처럼 점까지 넘긴다."""
+    return f"COALESCE({alias}status,'') NOT IN {_ASST_IN}"
+
+
+NOT_ASSISTANT_SQL = not_assistant_sql()
 
 
 MANAGER_INSERT_SQL = """INSERT INTO managers(name, nationality, birth_year, retired,
@@ -2763,6 +2825,51 @@ def history_enqueue_background(kind, rows):
     _history_queue.put(HistoryTask(0, _HISTORY_WAKE, ()))   # 큐에서 잠든 쓰기 스레드를 깨운다
 
 
+# [2026-12 성능, 1차 패치 database.py 부분 복구] 기록 쓰기를 한 행씩(executemany) 넣지 않고 여러 행을 한 문장
+# (INSERT ... VALUES (...),(...),...)으로 넣는다. 한 행씩 넣으면 26만 행을 쓰는 동안 이 스레드가 행마다 GIL을 잡았다
+# 놓기를 반복해, 진행 스레드의 큰 SELECT가 몇 배 느려졌다(43주차 실측: 선수 27만 명 조회 0.43초 → 3.25초, 리스케일
+# 2.9만 명 조회 0.29초 → 2.5초).
+# [결과 동일] SQLite는 여러 행 VALUES를 앞에서부터 한 행씩, 행마다 같은 충돌 처리(OR REPLACE / OR IGNORE)로 넣는다 —
+# 같은 문장 안에서 같은 키가 겹쳐도 한 행씩 넣은 것과 같다(REPLACE는 나중 행, IGNORE는 먼저 행이 남는다). 행 순서도
+# 그대로 넘긴다. 바인딩 변수 상한(SQLITE_LIMIT_VARIABLE_NUMBER — 빌드에 따라 999 또는 32766)을 넘지 않게 나눈다.
+# 열 수가 안 맞는 행이 섞여 있거나 문장 모양을 못 알아보면 예전처럼 executemany(그 경우 오류도 예전과 같다).
+_HISTORY_MULTI_ROWS = 200
+_HISTORY_MULTI_CACHE: dict = {}     # (kind, 행 수) -> 문장
+
+
+def _history_var_limit(conn):
+    try:
+        return int(conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER))
+    except Exception:
+        return 999
+
+
+def _history_exec_rows(conn, kind, sql, rows):
+    k = sql.rfind("VALUES")
+    tail = sql[k + 6:] if k >= 0 else ""
+    ncols = tail.count("?")
+    if k < 0 or ncols <= 0 or tail.strip().replace(" ", "") != "(" + ",".join("?" * ncols) + ")":
+        conn.executemany(sql, rows)
+        return
+    rows = rows if isinstance(rows, (list, tuple)) else list(rows)
+    if any(len(r) != ncols for r in rows):
+        conn.executemany(sql, rows)
+        return
+    per = max(1, min(_HISTORY_MULTI_ROWS, _history_var_limit(conn) // ncols))
+    head = sql[:k] + "VALUES "
+    grp = "(" + ",".join("?" * ncols) + ")"
+    for i in range(0, len(rows), per):
+        chunk = rows[i:i + per]
+        n = len(chunk)
+        stmt = _HISTORY_MULTI_CACHE.get((kind, n))
+        if stmt is None:
+            stmt = _HISTORY_MULTI_CACHE[(kind, n)] = head + ",".join([grp] * n)
+        params = []
+        for r in chunk:
+            params.extend(r)
+        conn.execute(stmt, params)
+
+
 def _history_worker_loop():
     global _history_worker_error, _history_worker_dead, _history_last_completed_seq, _history_pending
     conn = sqlite3.connect(_history_db_path(), timeout=30)
@@ -2794,7 +2901,7 @@ def _history_worker_loop():
                         continue   # 뒤쪽 작업 깨우기 신호(아래 history_enqueue_background) — 할 일 없음
                     sql = _HISTORY_TASK_SQL[task.kind]
                     if task.rows:
-                        conn.executemany(sql, task.rows)
+                        _history_exec_rows(conn, task.kind, sql, task.rows)
                     conn.commit()
                     with _history_metrics_lock:
                         _history_last_completed_seq = task.seq
@@ -4104,6 +4211,27 @@ def init_db(load=True):
                  ON team_managers(team_id, end_year)""")
     c.execute("""CREATE INDEX IF NOT EXISTS idx_team_managers_manager
                  ON team_managers(manager_id, start_year)""")
+    # [2026-12 신설 — 수석코치 1단계, 신민용 확정] 수석코치 재임 기록. 사람은 managers 표에 그대로 있고
+    # (status 'assistant'·'asst_free'·'asst_retired', 감독과 같은 MG 코드), 재임만 이 표에 둔다 — 감독
+    # 기록 표(team_managers)를 223곳이 읽으므로 거기 섞으면 감독 검색·연봉·대표팀 후보·인구 집계가 전부
+    # 오염된다. 승격하면 같은 managers 행의 status만 감독 쪽으로 바뀌어 ID·from_player_id·능력이 유지된다.
+    #   job_kind: 'club'(team_id) · 'nation'(country_id, 성인 대표팀) · 'u23'(country_id, 올림픽 대표팀)
+    #   under_manager_id: 지금 모시는 감독 — 자리의 현직 감독과 다르면 "감독이 바뀐 자리"다(연도 전환 정리 기준).
+    #   job_level: 부임 때 그 자리 수준(기록용) · end_reason: 'followed'(감독 따라감) · 'replaced'(새 감독이
+    #   데려온 수석에게 밀림) · 'promoted'(감독 승격) · 'hired_manager'(다른 팀 감독) · 'retired'
+    c.execute("""CREATE TABLE IF NOT EXISTS team_assistants(
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        manager_id INTEGER, job_kind TEXT DEFAULT 'club',
+        team_id INTEGER DEFAULT NULL, country_id INTEGER DEFAULT NULL,
+        start_year INTEGER, end_year INTEGER DEFAULT NULL,
+        end_reason TEXT DEFAULT '', job_level REAL DEFAULT NULL,
+        under_manager_id INTEGER DEFAULT NULL)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_team_asst_current
+                 ON team_assistants(team_id, end_year)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_team_asst_country
+                 ON team_assistants(country_id, job_kind, end_year)""")
+    c.execute("""CREATE INDEX IF NOT EXISTS idx_team_asst_manager
+                 ON team_assistants(manager_id, start_year)""")
     # [2026-09 신설 — ③-d] 대표팀 감독 재임 이력 + 목표 스냅샷.
     # 정의는 파일 상단 _NAT_MGR_COLS / _NAT_OBJ_COLS 한 곳에만 있다.
     c.execute(f"""CREATE TABLE IF NOT EXISTS national_team_managers(
@@ -5433,6 +5561,11 @@ def init_db(load=True):
     # military_service.MILITARY_*_COLS 한 곳에만 있다.
     # [2026-10 신설] U-23 올림픽 표·컬럼(competition/olympics.py) — OLYMPICS_ENABLED가 꺼져 있으면
     # 빈 목록이라 스키마가 하나도 안 바뀐다.
+    # [2026-12 신설] 수석코치 1단계 — 코치 능력(감독 능력과 독립). 감독 행은 전부 0으로 남는다.
+    "ALTER TABLE managers ADD COLUMN assistant_ability INTEGER DEFAULT 0",
+    "ALTER TABLE team_assistants ADD COLUMN under_manager_id INTEGER DEFAULT NULL",
+    # [2026-12 D안] 시작 세계에 배치한 비선출 수석 표시(1) — 자리를 잃으면 수석 재취업 후보에서 빠진다.
+    "ALTER TABLE managers ADD COLUMN asst_seed INTEGER DEFAULT 0",
     ] + et_score_migrations() + two_leg_migrations() + military_migrations() + _oly_migrations() + _card_rule_migrations() + _real_stats_migrations() + _club_goal_migrations() + _nat_eval_migrations():
         # [정리] bare except → sqlite3.OperationalError로 좁힘.
         # (ALTER TABLE 재실행 시 "duplicate column" 등 예상된 실패만 무시하고,
@@ -6028,6 +6161,8 @@ def init_db(load=True):
     _migrate_national_manager_ability_v2()   # [2026-10] 대표팀 감독 능력 기준을 클럽과 통일(1회) — 반드시 아래보다 먼저
     _migrate_manager_abilities()   # [2026-10] 감독 능력치·숨은 상한 채움 (6번 1단계)
     _migrate_manager_tier_scale_v1()   # [2026-10] 부수 배수 6~8부 분리 — 무직 감독 자리 수준 1회 옮김
+    _migrate_orphan_assistants()   # [2026-12] 없는 사람을 가리키는 수석 재임 정리(새 게임 감독 재생성 버그로 생긴 것) — 아래 시드보다 먼저
+    _migrate_assistants()   # [2026-12] 수석코치 — 수석이 하나도 없으면 감독 자리마다 비선출 수석 1명(1회, 감독 능력 채움 뒤)
     _migrate_backfill_career_years()  # career_years 컬럼 1회성 백필 (아래 참고)
     _migrate_backfill_award_kind_competition()  # 개인상 award_kind/competition 1회성 백필 (아래 참고)
     _migrate_sia_unique_country()   # [2026-11] 개인상 중복 판정에 나라 포함 — 같은 이름 대회 상 누락 (1회성, 아래 참고)
@@ -8629,6 +8764,10 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               # 경기 로직이 감독을 읽는다). 비워두면 같은 init_db 안의
               # _migrate_managers가 새 월드 기준으로 전부 다시 만든다.
               "team_managers","managers",
+              # [2026-12 수석코치] 수석 재임도 같은 함정 — 수석 사람(managers 행)은 위에서 지워지는데
+              # 재임 기록만 남으면, 아래 _migrate_assistants가 "이미 있음"으로 보고 건너뛰어
+              # 새 게임 시작 시즌 수석이 전부 없는 감독을 가리켰다(전 팀 수석 공석으로 보임).
+              "team_assistants",
               # [2026-10] 사용자 감독 팀 선발 선택 — team_id 재사용 함정 동일.
               "user_team_plans",
               # [2026-10] 구단 구매 — 소유·예산·예산 기록도 같은 함정.
@@ -8813,6 +8952,21 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
             c.execute(f"DELETE FROM {_t}")
         except sqlite3.OperationalError:
             pass
+    # [2026-12-08 버그수정, 신민용 확정] 가상 유스 V3·EX 기록 표 — 새 게임에서만 비운다(불러오기는 그대로 유지).
+    # 처음 쓸 때 만들어지는 표라 없을 수 있다. 실측: 이전 판 행이 새 게임에 그대로 남았다(vy3_talent 2.5만 행·
+    # vy_grace 541행·vy3_meta 월드 키 등 — id 비재사용이라 동작 영향은 없었지만 같은 "삭제 목록 누락" 유형).
+    #   vy_exit_wait  95+ 유스 외부 진출 대기 기록(youth_paths.run_exit95)
+    #   vy3_meta      V3 월드 키(virtual_youth._v3_key — 새 월드는 새 키)
+    #   vy3_talent    V3 잠재력 단계(특급 판정 — youth_supply·youth_market)
+    #   vy3_pot_lift  V3 잠재력 보정 기록(검증용)
+    #   vy3_rare95    V3 희귀 95+ 기록(검증용)
+    #   vy_grace      유스팀 자격 유예·폐쇄 상태(virtual_youth·my_youth)
+    # 아래 build_world(새 월드 가상 유스 생성)보다 앞이라, 새 월드가 만든 기록은 지워지지 않는다.
+    for _t in ("vy_exit_wait", "vy3_meta", "vy3_talent", "vy3_pot_lift", "vy3_rare95", "vy_grace"):
+        try:
+            c.execute(f"DELETE FROM {_t}")
+        except sqlite3.OperationalError:
+            pass
     # [2026-09 DB 분리 2차] hist로 옮긴 표들이 (마이그레이션이 아직 안
     # 끝났거나 한 번 실패한 세이브에서) main에 그대로 남아있을 수 있다 —
     # 그 경우 무자격 이름은 main을 먼저 가리키므로, 위 hist. DELETE만으론
@@ -8847,6 +9001,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     # [2026-10] 대회별 카드 규칙 상태(card_rules) — 대회 id가 새 판에서 재사용된다.
     c.execute("DELETE FROM meta WHERE key LIKE 'card_state:%'")
     c.execute("DELETE FROM meta WHERE key='card_rules_legacy_v1'")
+    c.execute("DELETE FROM meta WHERE key='career_season_salary'")   # [2026-12-11] 승강 전 시즌 연봉(커리어 표시용)
     # [2026-11-06] GK 2명 연속 판정 기록(ai_lifecycle._GK_SHORT_META_KEY) — team_id가 새 판에서 재사용된다.
     c.execute("DELETE FROM meta WHERE key='gk_short_after_offseason'")
     c.execute("DELETE FROM meta WHERE key='ai_age_year'")   # [2026-12-05] 새 게임 = 나이가 시작 연도 나이(fill_retired_extra_fields)
@@ -8935,6 +9090,11 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         _migrate_manager_abilities()
     except Exception as _e:
         print(f"[RESET] 감독 능력치 생성 실패(계속 진행): {_e}")
+    # [2026-12 수석코치] 새 월드 감독 자리마다 시작 수석 — 감독 능력 채움 뒤(init_db와 같은 순서).
+    try:
+        _migrate_assistants()
+    except Exception as _e:
+        print(f"[RESET] 수석코치 생성 실패(계속 진행): {_e}")
     # [2026-10] 새 월드는 처음부터 새 기준(대표팀 = 베스트11)으로 만들었다 — 대표팀
     # 감독 능력 재산정(_migrate_national_manager_ability_v2)이 다시 돌지 않게 표시.
     try:
@@ -11055,7 +11215,7 @@ def get_country_nationals_for_positions(country, positions):
     return [dict(r) for r in rows]
 
 
-def get_country_nationals_by_position(country):
+def get_country_nationals_by_position(country, max_age=None):
     """[2026-09 성능, 신민용 리포트: "25·26주차(국제대회) 딜레이가 심하다"]
     위 get_country_nationals_for_positions를 "포지션별로 미리 나눠놓은" 형태로
     한 번에 돌려준다 — {position: [선수dict, ...]}.
@@ -11076,15 +11236,30 @@ def get_country_nationals_by_position(country):
     """
     conn = get_conn()
     _stat_cols = ",".join(f"ap.{s}" for s in ALL_STATS)
-    rows = conn.execute(
-        f"""SELECT ap.id, ap.name, ap.position, ap.ovr, ap.age, ap.peak_ovr, ap.sub_role,
+    if max_age is not None:
+        # [2026-12 성능] U-23 올림픽 후보(competition/olympics.build_pool)는 나이 상한 이하만 먼저 쓴다 — 같은 문장에
+        # 나이 조건만 더하고, 행 순서는 원래 문장과 같은 인덱스 순서(포지션, OVR 내림차순, id)로 못박는다(위 "결과
+        # 불변" 항목의 순서). 나이 판정은 호출부의 (age or 0) <= 상한과 같다.
+        rows = conn.execute(
+            f"""SELECT ap.id, ap.name, ap.position, ap.ovr, ap.age, ap.peak_ovr, ap.sub_role,
+                   ap.foot,
+                       {_stat_cols},
+                       t.name AS club, t.current_tier AS club_tier, cn.name AS club_country
+                FROM ai_players ap JOIN teams t ON ap.team_id=t.id
+                {_VY_nt_join()}
+                WHERE ap.true_nationality=? AND COALESCE(ap.age, 0) <= ?
+                ORDER BY ap.position, ap.ovr DESC, ap.id""",
+            (country, max_age)).fetchall()
+    else:
+        rows = conn.execute(
+            f"""SELECT ap.id, ap.name, ap.position, ap.ovr, ap.age, ap.peak_ovr, ap.sub_role,
                ap.foot,
                    {_stat_cols},
                    t.name AS club, t.current_tier AS club_tier, cn.name AS club_country
             FROM ai_players ap JOIN teams t ON ap.team_id=t.id
             {_VY_nt_join()}
             WHERE ap.true_nationality=?""",
-        (country,)).fetchall()
+            (country,)).fetchall()
     # [2026-10 병역 시스템] 복무 중(군팀 소속)인 선수는 국가대표에 안 뽑힌다.
     from military_service import drop_military_countries
     rows = drop_military_countries(rows, "club_country")
@@ -11094,6 +11269,62 @@ def get_country_nationals_by_position(country):
     for r in rows:
         d = dict(r)
         out.setdefault(d["position"], []).append(d)
+    return out
+
+
+def get_country_nationals_shortlist(country, per_pos):
+    """[2026-12 성능] get_country_nationals_by_position(country)에서 포지션마다 OVR 상위 per_pos명만 남긴 것과 같은
+    결과 — {position: [선수dict, ...]}(목록은 OVR 내림차순, 같은 OVR은 원래 행 순서).
+
+    [왜] 국가대표 v4 후보(intl_engine._v4_candidates)와 선발 지표(_intl_metrics_for_country)는 포지션별 OVR 상위
+    _INTL_SEL_SHORTLIST_PER_POS(40)명만 쓰는데, 원래 함수는 그 나라 국적자 전원(브라질 5천여 명)을 스탯 30여 컬럼까지
+    읽어 dict로 만들었다 — 네이션스 예선 명단 날 188개국 처리의 약 4분의 1.
+    [결과 동일] ① 가벼운 조회(id·포지션·OVR·소속 나라)를 원래 문장과 같은 조인·조건·같은 인덱스 순서(포지션, OVR
+    내림차순, id — idx_aiplayers_truenat_pos_ovr, 원래 함수 주석 참고)로 읽고 ② 원래와 같은 제외(군 복무·국대 은퇴)를
+    한 뒤 ③ 포지션별로 OVR 내림차순 안정 정렬해 상위 per_pos명을 고르고 ④ 그 선수들만 원래 문장(컬럼 동일)으로
+    다시 읽어 같은 dict를 만든다. 호출부는 어차피 포지션별로 OVR 내림차순 안정 정렬 후 상위 per_pos명을 쓰므로
+    받는 목록·순서·내용이 원래와 같다."""
+    conn = get_conn()
+    _join = _VY_nt_join()
+    light = conn.execute(
+        f"""SELECT ap.id, ap.position, ap.ovr, cn.name AS club_country
+            FROM ai_players ap JOIN teams t ON ap.team_id=t.id
+            {_join}
+            WHERE ap.true_nationality=?
+            ORDER BY ap.position, ap.ovr DESC, ap.id""",
+        (country,)).fetchall()
+    from military_service import drop_military_countries
+    light = drop_military_countries(light, "club_country")
+    light = drop_nt_retired(light, conn, country)
+    by_pos: dict = {}
+    for r in light:
+        by_pos.setdefault(r["position"], []).append(r)
+    keep_ids = []
+    order: dict = {}
+    for _pos, lst in by_pos.items():
+        top = sorted(lst, key=lambda r: -(r["ovr"] or 0))[:per_pos]
+        order[_pos] = [r["id"] for r in top]
+        keep_ids.extend(order[_pos])
+    full: dict = {}
+    if keep_ids:
+        _stat_cols = ",".join(f"ap.{s}" for s in ALL_STATS)
+        for i in range(0, len(keep_ids), 900):
+            ch = keep_ids[i:i + 900]
+            ph = ",".join("?" * len(ch))
+            for r in conn.execute(
+                    f"""SELECT ap.id, ap.name, ap.position, ap.ovr, ap.age, ap.peak_ovr, ap.sub_role,
+                           ap.foot,
+                               {_stat_cols},
+                               t.name AS club, t.current_tier AS club_tier, cn.name AS club_country
+                        FROM ai_players ap JOIN teams t ON ap.team_id=t.id
+                        {_join}
+                        WHERE ap.true_nationality=? AND ap.id IN ({ph})""",
+                    (country, *ch)):
+                full[r["id"]] = dict(r)
+    conn.close()
+    out: dict = {}
+    for _pos, ids in order.items():
+        out[_pos] = [full[i] for i in ids if i in full]
     return out
 
 

@@ -579,7 +579,17 @@ class PlayerPanel(QWidget):
         elif p.get("vy_wait_parent"):
             # [2026-12-04 ③] 유스 이동 대기 — 다음 오퍼 창(프리시즌 1주차)까지 기다려야 한다는 안내
             team_name = "없음 (유스 이동 대기)"
-            league_name = "다음 프리시즌 1주차 입단 창에서 새 유스·성인 오퍼를 받을 수 있습니다"
+            # [2026-12-11 신민용 리포트: "유스팀에서 나간 그 순간 바로 유스팀이나 성인팀에 입단할 수 있어야 하는데 다음 프리시즌이라고
+            # 뜬다"] 유스 계약 종료는 연말(52주→새해) 처리라 이 표시가 처음 보이는 때가 이미 새 시즌 1주차 — 그 주엔 팀 입단 버튼으로
+            # 곧바로 새 유스·성인 오퍼를 받는다. 1주차가 지난 뒤(입단 안 함)에만 다음 프리시즌 안내.
+            try:
+                from game_engine import get_state as _gs_w, preseason_offer_open as _pre_w
+                _wk_w = (_gs_w() or {}).get("current_week") or 0
+                _now_w = _pre_w(_wk_w)
+            except Exception:
+                _now_w = False
+            league_name = ("지금(프리시즌 1주차) 팀 입단 버튼으로 새 유스·성인 오퍼를 받을 수 있습니다" if _now_w
+                           else "다음 프리시즌 1주차 팀 입단 창에서 새 유스·성인 오퍼를 받을 수 있습니다")
 
         fame_lbl = _fame(p.get("fame",0), lang)
         salary   = p.get("salary",0)

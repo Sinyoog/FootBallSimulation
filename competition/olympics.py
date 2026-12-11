@@ -359,10 +359,11 @@ def build_pool(country, year, p=None, include_me=False):
     """올림픽 후보 풀. 반환 (pool, max_age_used, pos_stat).
     23세 이하로 GK 2명·전체 18명이 안 되면 모자란 자리만 24 → 25 → 26세… 순으로 보충."""
     from database import get_country_nationals_by_position
-    nat_by_pos = get_country_nationals_by_position(country)
-    all_rows = [c for _pos in sorted(nat_by_pos) for c in nat_by_pos[_pos]]
     max_age = C.OLYMPIC_MAX_AGE
-    pool = [c for c in all_rows if (c.get("age") or 0) <= max_age]
+    # [2026-12 성능] 나이 상한 이하만 먼저 읽는다(예전: 국적자 전원을 읽고 나이로 거름 — 같은 목록·같은 순서,
+    # database.get_country_nationals_by_position max_age 주석). 상한을 넘는 선수는 아래 보충이 필요할 때만 읽는다.
+    _young = get_country_nationals_by_position(country, max_age=max_age)
+    pool = [c for _pos in sorted(_young) for c in _young[_pos]]
     pos_stat = _score_candidates(pool, year, country)
     me = None
     if include_me and p:
@@ -373,6 +374,8 @@ def build_pool(country, year, p=None, include_me=False):
     used_age = max_age
     n_gk = sum(1 for c in pool if c["position"] == "GK")
     if n_gk < C.OLYMPIC_GK or len(pool) < C.OLYMPIC_SQUAD_SIZE:
+        nat_by_pos = get_country_nationals_by_position(country)
+        all_rows = [c for _pos in sorted(nat_by_pos) for c in nat_by_pos[_pos]]
         older = [c for c in all_rows if (c.get("age") or 0) > max_age]
         if me is not None:
             older.append(me)
@@ -870,14 +873,16 @@ def _create_qual(year, conf, p, my_nats, nat_info, committed):
     in_scope = [n for n in my_nats if n and nat_info.get(n, {}).get("continent") in cont_set]
     cand_nats = _my_cand_nats(p, in_scope, committed) if my_eligible(p, year) else []
     plans = {}
-    for r in rows:
-        mine = r["name"] in cand_nats
-        plan = select_squad(r["name"], year, OLY_QUAL_KIND, p=p if mine else None,
-                            include_me=mine, allow_flip=False)
-        # 내가 후보인 나라: 내가 뽑힐 실력이면 그 나라 전력에 내 OVR이 들어간다(성인 예선의
-        # _apply_my_ovr_to_qual_rows와 같은 취지). 실제 명단은 발탁 수락 때 다시 뽑는다.
-        r["ovr"] = plan["ovr"]
-        plans[r["name"]] = plan
+    from intl_engine import team_so_far_scope   # [2026-12 성능] 명단만 짜는 구간 — 클럽 경기 없음(intl_engine 주석)
+    with team_so_far_scope():
+        for r in rows:
+            mine = r["name"] in cand_nats
+            plan = select_squad(r["name"], year, OLY_QUAL_KIND, p=p if mine else None,
+                                include_me=mine, allow_flip=False)
+            # 내가 후보인 나라: 내가 뽑힐 실력이면 그 나라 전력에 내 OVR이 들어간다(성인 예선의
+            # _apply_my_ovr_to_qual_rows와 같은 취지). 실제 명단은 발탁 수락 때 다시 뽑는다.
+            r["ovr"] = plan["ovr"]
+            plans[r["name"]] = plan
     rows.sort(key=lambda r: r["ovr"], reverse=True)
     cutoff_n = cfg.get("cutoff_bottom", 0)
     top_rows = rows[: len(rows) - cutoff_n]
@@ -1055,12 +1060,14 @@ def _create_finals(year, p):
     my_sel = 3 if cand else 2
 
     plans = {}
-    for e in entries:
-        mine = e["country"] in cand
-        plan = select_squad(e["country"], year, OLY_KIND, p=p if mine else None,
-                            include_me=mine, allow_flip=False)
-        e["ovr"] = plan["ovr"]
-        plans[e["country"]] = plan
+    from intl_engine import team_so_far_scope   # [2026-12 성능] 명단만 짜는 구간 — 클럽 경기 없음(intl_engine 주석)
+    with team_so_far_scope():
+        for e in entries:
+            mine = e["country"] in cand
+            plan = select_squad(e["country"], year, OLY_KIND, p=p if mine else None,
+                                include_me=mine, allow_flip=False)
+            e["ovr"] = plan["ovr"]
+            plans[e["country"]] = plan
 
     # 본선 시작 — 경고 누적만 초기화(예선 퇴장으로 남은 출전정지 oly_suspension은 넘긴다).
     try:

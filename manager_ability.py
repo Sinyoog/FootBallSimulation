@@ -540,7 +540,9 @@ def apply_yearly_progression(conn, year, club_season=None, mgr_rows=None, job_ab
         """SELECT id, birth_year, status, jobless_since,
                   COALESCE(manager_ability,0), COALESCE(manager_potential,0),
                   COALESCE(recent_perf,0)
-           FROM managers WHERE retired=0 AND COALESCE(manager_ability,0)>0""").fetchall()
+           FROM managers WHERE retired=0 AND COALESCE(manager_ability,0)>0
+             AND COALESCE(status,'') NOT IN ('assistant','asst_free','asst_retired')""").fetchall()
+    # [2026-12 수석코치 1단계] 수석의 감독 능력은 감독이 되기 전까지 고정 — 성장·감쇠 대상이 아니다.
     club_team = {int(r[0]): int(r[1]) for r in conn.execute(
         "SELECT manager_id, team_id FROM team_managers WHERE end_year IS NULL AND job_kind='club'")}
     nat_country = {}

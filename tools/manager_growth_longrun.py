@@ -82,7 +82,8 @@ def _snapshot(conn, snap, year, market):
         """SELECT id, birth_year, retired, status, COALESCE(manager_ability,0),
                   COALESCE(manager_potential,0), COALESCE(reputation,0),
                   CASE WHEN from_player_id IS NULL THEN 0 ELSE 1 END
-           FROM managers""").fetchall()
+           FROM managers
+           WHERE COALESCE(status,'') NOT IN ('assistant','asst_free','asst_retired')""").fetchall()
     snap.execute("DELETE FROM snap WHERE year=?", (year,))
     snap.executemany("INSERT INTO snap VALUES(?,?,?,?,?,?,?,?,?)",
                      [(year,) + tuple(r) for r in rows])

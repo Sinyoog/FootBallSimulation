@@ -528,10 +528,19 @@ class OfferWindow(QDialog):
             "fa": "소속 없음 — 제대 후 FA",
         }.get(mo.get("contract_plan") or "",
               "원소속 계약이 복무 기간보다 길면 제대 후 원소속팀 복귀,\n짧으면 계약 해지 → 제대 후 FA")
+        # [2026-12-11] 12월(52주차) 입대는 예약 — 시즌 종료 처리(개인상 등)는 현 소속팀으로 끝내고 새 시즌 1주차에 입대.
+        try:
+            from game_engine import get_state as _gs_m
+            _st_m = _gs_m() or {}
+            _dec = (_st_m.get("current_week") or 1) >= 27
+        except Exception:
+            _st_m, _dec = {}, False
+        _when = (f"※ 누르면 입대 예약 — 이번 시즌이 끝나면 {(_st_m.get('current_year') or 0) + 1}년 1주차에 입대\n"
+                 "(남은 경기·시즌 개인상은 현 소속팀 기준)" if _dec else "※ 누르면 바로 입대합니다")
         info = QLabel(f"군대 · {mo.get('league_name', '')} ({div})\n"
                       "복무 2년 · 연봉 0원 · 복무 중 이적/임대 불가\n"
                       f"{_plan_txt}\n"
-                      "※ 누르면 바로 입대합니다")
+                      f"{_when}")
         info.setStyleSheet("color:#cccccc;border:none;")
         info.setWordWrap(True)
         lay.addWidget(title)
@@ -582,6 +591,9 @@ class OfferWindow(QDialog):
         않고 앞으로 가져온다(center_panel._do_world_browser와 동일 패턴)."""
         if tid is None:
             return
+        # [2026-12-11 신민용 요청] 리그 밖 유스팀(제주SK FC U-15 등)은 기록실 팀 화면이 없다 — 모구단(제주SK FC)을 연다.
+        from ui.world_browser_window import youth_parent_target
+        tid, tname = youth_parent_target(tid, tname)
         for w in self._team_info_wins:
             if getattr(w, "_info_team_id", None) == tid:
                 w.raise_(); w.activateWindow()
@@ -637,6 +649,9 @@ class OfferWindow(QDialog):
         "po_releg":   ("승강 PO 강등",  "#ff5555"),
         "po_fail":    ("승격 PO 탈락",  "#ffa040"),
         "po_survive": ("강등 PO 생존",  "#ff9e9e"),
+        # [2026-12-11] 군데스리가 — 팀은 그대로, 선수단만 이동
+        "mil_promo":  ("승강전 승리 · 선수단 진급", "#4da6ff"),
+        "mil_releg":  ("승강전 패배 · 선수단 강등", "#ff5555"),
     }
 
     @staticmethod

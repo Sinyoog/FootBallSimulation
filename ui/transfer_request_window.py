@@ -187,13 +187,18 @@ class TransferRequestDialog(QDialog):
         self._header("📣 이적 요청")
         self._note("오퍼가 없어도 구단에 이적을 요청할 수 있습니다. 구단이 받아들이면 다음 이적 시장 동안 이적 "
                    "명단에 올라 다른 구단의 관심이 늘어나고, 오퍼를 꺼 두었어도 오퍼가 옵니다.", "#bbb")
-        self._note(f"· 요청하면 구단의 승인 여부와 관계없이 감독 관계가 약 {TRANSFER_REQUEST_REL_PENALTY} 떨어집니다.", "#bbb")
+        if not ls.get("club_selling"):
+            self._note(f"· 요청하면 구단의 승인 여부와 관계없이 감독 관계가 약 {TRANSFER_REQUEST_REL_PENALTY} 떨어집니다.", "#bbb")
         self._note("· 팀 내 비중이 클수록 잘 보내주지 않습니다. 계약이 얼마 남지 않았거나 감독과 사이가 나쁘면 "
                    "보내줄 가능성이 커집니다(이적 요청 때문에 나빠진 관계는 제외).", "#bbb")
         self._note("· 시즌당 1번만 요청할 수 있고, 거절되면 다음 시즌까지 다시 요청할 수 없습니다.", "#bbb")
         self._note("· 같은 구단에서 3시즌 안에 두 번째 요청이면 구단이 보유 의향을 재평가합니다.", "#bbb")
         self._note("※ 다른 구단 오퍼를 수락했는데 구단이 거절하면, 그 오퍼에 대한 재요청은 이 창에서 따로 할 수 있습니다.")
-        if ls["can_request"]:
+        if ls["can_request"] and ls.get("club_selling"):
+            # [2026-12-11 신민용 확정] 구단이 이미 판매를 추진 중이면 요청은 자동 승인, 감독 관계 하락 없음.
+            self._note("구단이 이미 당신의 판매를 추진 중입니다 — 요청하면 바로 이적 명단에 오르고, "
+                       "감독 관계는 떨어지지 않습니다.", "#ffcc33")
+        elif ls["can_request"]:
             try:
                 prob, det = transfer_listing_approve_prob(p)
                 _txt = f"구단이 보내줄 가능성: {_chance_word(prob)}"

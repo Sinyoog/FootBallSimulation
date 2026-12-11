@@ -926,6 +926,9 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # [2026-10] 이번 오프시즌 이적 행의 시작점 — 뉴스에 최종 행선지를 붙일 때 쓴다
     # (_build_offseason_transfer_news). 읽기만 하므로 결과·난수에 영향 없음.
     _tlog_start_id = c.execute("SELECT COALESCE(MAX(id), 0) FROM ai_transfer_log").fetchone()[0]
+    # [2026-12-11 자유계약 이적] 오프시즌 시작 시점 계약 만료연도(읽기만 — 결과·난수 영향 없음). 끝에서
+    # _free_agent_relabel이 "옮기기 직전 계약이 이 시즌으로 끝난 선수"를 가리는 기준으로 쓴다.
+    _fa_pre_cend = {r[0]: (r[1] or 0) for r in c.execute("SELECT id, contract_end_year FROM ai_players").fetchall()}
     _news_sink = []
     _news_lines = []
 
@@ -1354,6 +1357,18 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
                 _mgr_changed = set(_mgr_changed or ()) | _own_changed
         except Exception as _e:
             print(f"[구단주] 감독 선임 적용 실패(계속 진행): {_e}")
+        # [2026-12 수석코치 2단계] 감독 시장·구단주 선임이 끝난 뒤 수석 정리(감독이 된 수석 재임 닫기 ·
+        # 동행/유지/교체 · 은퇴 · 빈 자리 충원). 꺼져 있으면 아무것도 안 한다. 포메이션과는 무관.
+        try:
+            import assistant_coach as _AC
+            if _AC.enabled():
+                _ac_st = _AC.offseason_pass(c, year)
+                try:
+                    _LAST_MANAGER_MARKET.update({"ac_" + k: v for k, v in _ac_st.items()})
+                except Exception:
+                    pass
+        except Exception as _e:
+            print(f"[수석코치] 연도 전환 처리 실패(계속 진행): {_e}")
         if _mgr_changed:
             _perf_log(f"[MANAGER] {year}년 감독 교체 {len(_mgr_changed)}팀")
     except Exception as _e:
@@ -1434,6 +1449,12 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
         except Exception as _e_news:
             print(f"[NEWS] 오프시즌 이적 뉴스 정리 실패(원래 문구로 남김): {_e_news}")
             _news_lines = [it["text"] for it in _news_sink]
+
+    # [2026-12-11 자유계약 이적] 오프시즌 선수 이동이 다 끝난 뒤(뉴스 정리 뒤) 이적 기록 칸(이적료·기록 종류)만 고친다.
+    try:
+        _free_agent_relabel(c, year, _tlog_start_id, _fa_pre_cend)
+    except Exception as _e_fa:
+        print(f"[FREE-AGENT] 자유계약 이적 기록 정리 실패(기록만 원래대로): {_e_fa}")
 
     import constants as _Cov
     if getattr(_Cov, "OVR_HIST_SEASON_START", False):
@@ -4645,10 +4666,17 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
     #   컬럼을 합쳐 1회 SELECT로 통합했었고(5.9만 행 전체스캔 2회 → 1회),
     #   이제 그 SELECT 자체도 호출부에서 넘겨받은 ai_rows로 재사용해
     #   _transfer_market과의 중복 스캔까지 없앤다(3회 → 2회).
+    # [2026-12-11 버그수정, 신민용 리포트: "AIG709가 군복무 중에 1군단 축구단 → 전남 드래곤즈(은퇴대체 영입)로 갔다 —
+    # 군복무 중인 애를 쓸 수는 없다, 차라리 유스를 올려야지"] 이 직접 조회는 노장 정리 R3(vet_cleanup, force_ids)가
+    # ai_rows 없이 부를 때만 탄다. 일반 은퇴(run_ai_offseason)가 넘기는 목록과 달리 군팀 선수를 빼지 않았고
+    # on_loan_from_team_id 컬럼도 없어 _build_buy_pools의 임대 제외도 꺼져 있었다 — 복무 중인 선수(군팀 임대)가
+    # 명문 대체 영입 후보 풀에 그대로 들어갔다. 일반 경로와 같은 조건(군팀 제외·임대 중 제외)으로 맞춘다 —
+    # 후보가 없으면 기존처럼 신인(유스) 생성으로 채워진다.
     _src_rows = ai_rows if ai_rows is not None else c.execute(
         "SELECT id, team_id, position, age, name, ovr, nationality, quota_local_country, "
-        "potential_ovr FROM ai_players").fetchall()
+        "potential_ovr, on_loan_from_team_id FROM ai_players ORDER BY id").fetchall()
     if ai_rows is None:
+        _src_rows = _drop_mil_teams(c, _src_rows, "team_id")   # [2026-12-11] 복무 중인 선수 제외(일반 경로와 동일)
         _src_rows = _VY.drop_rows(c, _src_rows, "team_id")   # [2026-11-22 1단계] 가상 유스 제외(virtual_youth)
     # [2026-09 제거] AI 실명 폐지로 팀 내 이름 중복 관리 자체가 불필요해졌다
     # (_build_name_cache 주석 참고) — 26만 행 전체를 돌며 팀별 이름 set을
@@ -7985,6 +8013,55 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
 # 뉴스에 아예 안 떴다. 오프시즌 이동이 전부 끝난 뒤 ai_transfer_log(이번 창구 행)로 경로를
 # 이어 붙여, 최종 행선지까지 한 줄에 보여 준다. 표시 전용 — 이적 판정·난수와 무관.
 _NEWS_SKIP_TRANSFER_TYPES = frozenset(("임대 복귀", "임대 연장", "연장", "입대", "제대", "1군 콜업"))
+_NEWS_MIL_TYPES = frozenset(("입대", "제대"))   # [2026-12-11] 위에서 빠지지만 우리 팀 관여 건은 병역 이동 뉴스로 따로 남긴다
+
+
+# ══════════════════════════════════════════════════════════════
+# [2026-12-11 신설, 신민용 확정 — 자유계약 이적] "계약이 끝나서 옮겼는데 이적료가 붙는다 — 계약 끝난 선수는 자유계약
+# 이적이고 이적료 0원. 계약 끝나기 전(예: 겨울)에 먼저 데려가려고 돈을 내는 건 자유계약 이적이 아니다."
+# 시즌 종료 후(is_mid_season=0) 완전 이적(is_loan=0) 중 옮기기 직전 계약이 이 시즌(year)으로 끝난 선수의 이적 기록만
+# 이적료 0 · 기록 종류 "자유계약 이적"으로 바꾼다. 경로(일반 이적시장·노장 정리·은퇴대체 영입·상위리그 발탁·명문팀/잠재력
+# 스카우팅·정원 정리 매각·유스 외부 이동 등)와 무관하게 이 함수 하나로 판정한다.
+# 유지(안 바꿈): 겨울 이적, 계약이 남은 선수, 임대 관련(임대·임대 복귀·임대 연장·임대 후 완전 이적 — 완전 이적은
+# _execute_loan_buys가 이미 만료 시 0), 맞교환(반대급부 쪽·GK 교환 이적·GK 정원 정리 이적), 같은 구단 안 이동(재계약·
+# 유스 승격·콜업), 병역 이동.
+# 이적 기록의 이적료·기록 종류는 게임 판단에 다시 쓰이지 않는다(기록실 표시 전용 — 2026-12-11 조사). 이 함수는
+# 오프시즌 이동·뉴스 정리가 다 끝난 뒤 이적 기록 두 칸만 UPDATE하고 난수를 쓰지 않는다.
+FREE_AGENT_TYPE = "자유계약 이적"
+_FA_GENERIC_TYPES = frozenset(("리그내", "국내 타부수", "국제 이동", "계약 만료 이적"))
+_FA_KEEP_TYPES = frozenset((
+    "완전 이적", "연장", "입대", "제대", "진급", "강등", "1군 콜업",
+    "GK 교환 이적", "GK 정원 정리 이적",
+    "유스 승격(1군)", "유스 승격(B팀)", "유스 승격(C팀)", "유스 승격(공급원)", "유스 승격(육성)",
+    "유스 사다리 승격(1군)", "유스 사다리 승격(B팀)", "유스 사다리 승격(C팀)", "유스 조기 콜업"))
+FREE_AGENT_LOG = []   # 검증용: (year, log_id, 원래 종류, 원래 이적료)
+
+
+def _fa_keep_type(t):
+    t = t or ""
+    return t in _FA_KEEP_TYPES or "반대급부" in t or "임대" in t
+
+
+def _free_agent_relabel(c, year, start_id, pre_cend):
+    """이번 오프시즌(start_id 다음) 이적 기록을 id 순으로 훑으며 선수마다 "옮기기 직전 계약 만료연도"를 따라간다 —
+    처음은 오프시즌 시작 시점 값(pre_cend), 그 뒤엔 앞 기록이 남긴 contract_end_year(재계약·이전 이동). 이번 오프시즌에
+    새로 생긴 선수(pre_cend에 없음)는 판정하지 않는다. 반환: 바꾼 건수."""
+    rows = c.execute(
+        "SELECT id, player_id, from_team_id, to_team_id, transfer_type, is_mid_season, is_loan, fee, contract_end_year "
+        "FROM ai_transfer_log WHERE id > ? ORDER BY id", (start_id,)).fetchall()
+    last = {}
+    upd = []
+    for lid, pid, ft, tt, ty, mid, loan, fee, cend in rows:
+        pre = last.get(pid, pre_cend.get(pid))
+        if (pre and pre > 0 and pre <= year and not mid and not loan and ft and tt and ft != tt
+                and not _fa_keep_type(ty) and ((fee or 0) > 0 or ty in _FA_GENERIC_TYPES)):
+            upd.append((FREE_AGENT_TYPE, lid))
+            FREE_AGENT_LOG.append((year, lid, ty, fee or 0))
+        if cend:
+            last[pid] = cend
+    if upd:
+        c.executemany("UPDATE ai_transfer_log SET transfer_type=?, fee=0 WHERE id=?", upd)
+    return len(upd)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -8259,8 +8336,12 @@ def _build_offseason_transfer_news(c, start_id, market_range, news_sink, my_team
         "player_position, player_ovr FROM ai_transfer_log WHERE id>? ORDER BY id",
         (start_id,)).fetchall()
     chains = {}
+    mil = []     # [2026-12-11] 우리 팀 관여 병역 이동(입대·제대) — 이동 경로(chains)에는 넣지 않고 따로 뉴스만
     for r in rows:
         if r["transfer_type"] in _NEWS_SKIP_TRANSFER_TYPES:
+            if (r["transfer_type"] in _NEWS_MIL_TYPES and my_team_id is not None
+                    and my_team_id in (r["from_team_id"], r["to_team_id"])):
+                mil.append(dict(r))
             continue
         chains.setdefault(r["player_id"], []).append(dict(r))
 
@@ -8268,6 +8349,8 @@ def _build_offseason_transfer_news(c, start_id, market_range, news_sink, my_team
     for _ch in chains.values():
         for h in _ch:
             _tids.add(h["from_team_id"]); _tids.add(h["to_team_id"])
+    for h in mil:
+        _tids.add(h["from_team_id"]); _tids.add(h["to_team_id"])
     if my_team_id is not None:
         _tids.add(my_team_id)
     _tids.discard(None)
@@ -8279,6 +8362,8 @@ def _build_offseason_transfer_news(c, start_id, market_range, news_sink, my_team
             tname[t["id"]] = t["name"]
 
     def _tn(tid):
+        if not tid:
+            return "무소속"
         return tname.get(tid, "?")
 
     def _label(h):
@@ -8327,13 +8412,30 @@ def _build_offseason_transfer_news(c, start_id, market_range, news_sink, my_team
                 if base is None:
                     _tag = get_ai_player_custom_name(pid) or ai_player_code(pid)
                     _head = (f"({h['player_position'] or ''} OVR{h['player_ovr'] or 0})")
-                    if h["from_team_id"] == my_team_id:
+                    if h["transfer_type"] in ("진급", "강등"):
+                        # [2026-12-11] 군 리그 승강전 선수단 이동 — 영입·방출이 아니라 진급·강등으로 적는다.
+                        base = (f"🔁 {h['transfer_type']} — {_tag} {_head} {_tn(h['from_team_id'])} → "
+                                f"{_tn(h['to_team_id'])}")
+                    elif h["from_team_id"] == my_team_id:
                         base = (f"📤 방출 — {_tag} {_head} {my_name} → {_tn(h['to_team_id'])}"
                                 f"  ({_label(h)})")
                     else:
                         base = (f"📥 영입 — {_tag} {_head} {_tn(h['from_team_id'])} → {my_name}"
                                 f"  ({_label(h)})")
                 events.append((h["id"], base + _suffix(ch, i)))
+        # [2026-12-11 신설, 신민용 요청: "군대에 있으면 뉴스에 구단 이적시장이 안 뜬다 — 전역하는 자와 입대하는 자를 표시"]
+        # 입대·제대는 이적이 아니라 위 이동 경로에서 빠지지만, 우리 팀이 관여한 건은 따로 한 줄씩 남긴다(군팀이면 전역자·입대자,
+        # 일반 구단이면 입대해 떠난 선수·전역해 돌아온 선수). 표시 전용 — 이동·기록과 무관.
+        if mil:
+            _n_out = sum(1 for h in mil if h["transfer_type"] == "제대")
+            _n_in = len(mil) - _n_out
+            events.append((min(h["id"] for h in mil) - 0.5,
+                           f"🪖 {my_name} 병역 이동 — 전역 {_n_out}명 · 입대 {_n_in}명"))
+            for h in mil:
+                _tag = get_ai_player_custom_name(h["player_id"]) or ai_player_code(h["player_id"])
+                _head = f"({h['player_position'] or ''} OVR{h['player_ovr'] or 0})"
+                _ic = "🎖 전역" if h["transfer_type"] == "제대" else "🪖 입대"
+                events.append((h["id"], f"{_ic} — {_tag} {_head} {_tn(h['from_team_id'])} → {_tn(h['to_team_id'])}"))
         events.sort(key=lambda e: e[0])
         lines.extend(t for _, t in events)
     return lines
@@ -16269,16 +16371,19 @@ def _explayer_levels(c, pids):
     return out
 
 
-def _take_explayer(pool, nationality, rng, target=None):
+def _take_explayer(pool, nationality, rng, target=None, share=None, mix=None):
     """pool에서 그 국적 은퇴 선수 하나를 확률(MANAGER_EXPLAYER_SHARE)로 꺼낸다 —
     (선수 id, 출생 연도, 선수 시절 최고 OVR) 또는 None. 꺼낸 선수는 pool에서 빠진다
     (한 시장에서 중복 부임 방지). 난수: random() 1회 + 뽑을 때 1회(target이 있으면
     가중 선택용 random(), 없으면 randrange). 호출 횟수는 같아도 두 방식의 내부 난수
     소비량은 달라서, 가중을 켜면 그 뒤 난수 흐름은 예전 코드와 달라진다."""
+    # [2026-12 수석코치 2단계] share/mix를 넘기면 그 값을 쓴다(감독 직행 = share 1.0 — 선출만,
+    # 수석 신규 진입 = 수석용 선수 시절 비율). 안 넘기면 예전 그대로(MANAGER_EXPLAYER_SHARE·
+    # MANAGER_EXPLAYER_LEVEL_MIX) — 난수 소비도 같다.
     from constants import MANAGER_EXPLAYER_SHARE
     if not pool:
         return None
-    if rng.random() >= MANAGER_EXPLAYER_SHARE:
+    if rng.random() >= (MANAGER_EXPLAYER_SHARE if share is None else share):
         return None
     lst = pool.get(nationality or "")
     if not lst:
@@ -16286,6 +16391,8 @@ def _take_explayer(pool, nationality, rng, target=None):
     # [2026-12 선수 시절 무대] 칸을 먼저 뽑고(난수 1회 추가), 그 칸 후보만 아래 ⑥ 가중에 넘긴다.
     # 빈 칸이면 가까운 칸 — 같은 거리면 위쪽 칸(국대 쪽)부터. pool이 4번째 값을 가질 때만.
     from constants import MANAGER_EXPLAYER_LEVEL_MIX as _mix
+    if mix is not None:
+        _mix = mix
     full = lst
     if _mix and len(lst[0]) > 3:
         u = rng.random() * sum(_mix)
@@ -16426,6 +16533,7 @@ def _manager_turnover_run(c, year, season=None):
                            manager_reputation, manager_max_level,
                            manager_career_floor, manager_step_down_mult)
     from database import build_manager_row, MANAGER_INSERT_SQL, get_world_salt
+    from database import NOT_ASSISTANT_SQL as _NOT_ASST   # [2026-12 수석코치] 수석은 감독 시장 밖
     from data.prestige_clubs import prestige_level
     import zlib
 
@@ -16493,7 +16601,7 @@ def _manager_turnover_run(c, year, season=None):
                   seasons_managed, level_sum, titles_league, titles_cup,
                   titles_cont, titles_intl, target_hit, target_miss, recent_perf,
                   COALESCE(manager_ability, 0) AS manager_ability
-           FROM managers WHERE retired=0""")}
+           FROM managers WHERE retired=0 AND """ + _NOT_ASST + """""")}
     # [2026-10 — 감독 모드 대비] 사용자 감독과 그 팀은 AI 시장에서 통째로 뺀다 —
     # 평가(경질·재계약·계약 종료)·은퇴·이직·후보 풀 어디에도 안 들어간다. 팀은 현직
     # 재임 행이 남아 있으므로 공석도 아니다. 사용자 감독의 경질·제의·계약 만료는
@@ -16943,6 +17051,9 @@ def _manager_turnover_run(c, year, season=None):
     # [2026-10 선출 감독 전환] 신인 감독 후보가 될 은퇴 선수 풀 — 공석이 있을 때
     # 시즌당 한 번만 읽어 국적별로 묶는다(id 순, 결정성). 이미 감독인 선수는 뺀다.
     _xp_pool = _explayer_pool(c, year) if queue else {}
+    # [2026-12 수석코치 2단계] 내부 승격 · 수석 출신 신인 감독(assistant_coach 머리 주석). 꺼져 있으면 None.
+    import assistant_coach as _AC
+    _acx = _AC.MarketCtx(c, year, salt) if (queue and _AC.enabled()) else None
     # [2026-10 ⑤ 계측 — 순수 관찰, 난수·상태 불변] 51~200위(팀 OVR 순위) 클럽에 있는
     # 능력 90+ 현직 감독이 상위 50 공석에서 어느 단계에서 멈추는지 센다.
     # constants.MANAGER_MOVE_TRACE가 True일 때만(기본 False). 결과는 stats["mtrace"].
@@ -17651,9 +17762,40 @@ def _manager_turnover_run(c, year, season=None):
             row = build_manager_row(vr, _rk_nat, year,
                                     age_range=(MANAGER_ROOKIE_AGE_MIN,
                                                MANAGER_ROOKIE_AGE_MAX))
-            # [2026-10 선출 감독 전환] 이 확률로 같은 국적의 은퇴 선수를 감독으로
-            # 데려온다 — 나이(출생 연도)·선수 id만 바꾸고 스타일 등은 그대로.
-            _xp = _take_explayer(_xp_pool, _rk_nat, vr, target=_req_ab)
+            if _acx is not None:
+                # [2026-12 수석코치 2단계 — A안 확정] 시장이 "처음 감독이 되는 사람"에게 주기로 한 자리(신인
+                # 자리)에서만: ① 그 팀 수석 내부 승격(근무 2년+ · 감독 능력 vs 요구 능력 · 명문 배율, 국적 규칙
+                # 무관 — 자기 팀 스태프) → ② 수석 출신(ASSISTANT_ROOKIE_SHARE) / 은퇴 선수 직행(선출만).
+                # 한쪽이 비면 다른 쪽, 둘 다 없을 때만 예전처럼 비선출 신인(최후 수단 — 따로 센다).
+                # 새 감독 유입 총량은 기존 신인 수와 같다 — 무직 감독 재취업 몫을 빼앗지 않는다.
+                _pa = _acx.try_promote(tid, _req_ab, t.get("prestige"))
+                if _pa is not None:
+                    hires.append((_pa, tid, year + vr.randint(MANAGER_CONTRACT_YEARS_MIN,
+                                                              MANAGER_CONTRACT_YEARS_MAX), lv))
+                    stats["rookie"] += 1
+                    stats["asst_promoted"] = stats.get("asst_promoted", 0) + 1
+                    changed.add(tid)
+                    continue
+                _to_asst = _acx.route_is_assistant(tid)
+                _aid = _acx.take_for_manager(_rk_nat, _req_ab, tid) if _to_asst else None
+                _xp = None
+                if _aid is None:
+                    _xp = _take_explayer(_xp_pool, _rk_nat, vr, target=_req_ab, share=1.0)
+                    if _xp is None and not _to_asst:
+                        _aid = _acx.take_for_manager(_rk_nat, _req_ab, tid)
+                if _aid is not None:
+                    hires.append((_aid, tid, year + vr.randint(MANAGER_CONTRACT_YEARS_MIN,
+                                                               MANAGER_CONTRACT_YEARS_MAX), lv))
+                    stats["rookie"] += 1
+                    stats["rookie_from_asst"] = stats.get("rookie_from_asst", 0) + 1
+                    changed.add(tid)
+                    continue
+                if _xp is None:
+                    stats["rookie_np_fallback"] = stats.get("rookie_np_fallback", 0) + 1
+            else:
+                # [2026-10 선출 감독 전환] 이 확률로 같은 국적의 은퇴 선수를 감독으로
+                # 데려온다 — 나이(출생 연도)·선수 id만 바꾸고 스타일 등은 그대로.
+                _xp = _take_explayer(_xp_pool, _rk_nat, vr, target=_req_ab)
             if _xp is not None:
                 row = (row[0], row[1], _xp[1], row[3], _xp[0]) + tuple(row[5:])
                 stats["rookie_explayer"] = stats.get("rookie_explayer", 0) + 1
@@ -17815,6 +17957,8 @@ def _manager_turnover_run(c, year, season=None):
             c, year=year, mode="rookie")
     except Exception as _e:
         print(f"[MANAGER] 능력치 채움 실패(계속 진행): {_e}")
+    if _acx is not None:        # [2026-12 수석코치] 내부 승격 판정 수·승격 수 등(측정용)
+        stats.update({"ac_mkt_" + k: v for k, v in _acx.stats.items()})
     _LAST_MANAGER_MARKET = stats
     return changed
 

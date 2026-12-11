@@ -228,12 +228,15 @@ _YM_LABEL = "유스 경기"
 TRAIN_DEFAULTS = ["고강도","휴식","고강도","휴식","고강도","휴식","휴식"]
 
 
-def _ym_day_ok(d, p):
-    """[MYG] 그날 유스 경기를 고를 수 있는가(묶음 단위 조건 — 실제 경기·1회 제한 — 은 호출부에서)."""
+def _ym_pick_ok(d, p):
+    """[2026-12-08 MYG] 그날 콤보에서 유스 경기를 고를 수 있는가 — 가상 유스 소속, 부상·복무 아님(시즌 여부 무관)."""
     if not p or not p.get("vy_team_id") or p.get("injured"):
         return False
-    if _mil_duty(d, p):
-        return False
+    return not _mil_duty(d, p)
+
+
+def _ym_season(d):
+    """[MYG] 시즌(전·후반기) 주인가 — 아니면(프리시즌·중간 비시즌·국제대회 구간) 비시즌."""
     from constants import SEASON_PHASES, day_to_week
     w = day_to_week(d)
     a, b = SEASON_PHASES["first_half"]
@@ -241,14 +244,29 @@ def _ym_day_ok(d, p):
     return a <= w <= b or c <= w <= e
 
 
+def _ym_day_ok(d, p):
+    """[MYG] 그날 실제 유스 경기가 열리는가(묶음 단위 조건 — 실제 경기·1회 제한 — 은 호출부에서)."""
+    return _ym_pick_ok(d, p) and _ym_season(d)
+
+
+# [2026-12-08 신민용 확정] 비시즌에 고른 유스 경기는 고강도 훈련으로 처리 — 1주차에 유스 경기를 넣은 패턴으로 1년 넘기기를
+# 해도 시즌 주엔 유스 경기, 비시즌 주엔 고강도로 돈다. 고강도로 바뀐 날은 다음 날 강제 휴식이 없다(실제 유스 경기만 있음).
+_YM_OFF_AS = "고강도"
+
+
 def _ym_sanitize(sched, p):
-    """[MYG] 일정 묶음에 유스 경기 규칙 적용: 조건 미달·두 번째 선택은 휴식으로, 유스 경기 다음 날은 강제 휴식.
-    묶음 첫날은 직전 처리일 활동(last_training_type)으로 판정한다(주 경계)."""
+    """[MYG] 일정 묶음에 유스 경기 규칙 적용: 비시즌은 고강도로, 조건 미달·두 번째 선택은 휴식으로,
+    (시즌 중 실제) 유스 경기 다음 날은 강제 휴식. 묶음 첫날은 직전 처리일 활동(last_training_type)으로 판정한다(주 경계)."""
     has_match = any(t == "경기" for _d, t, _x in sched)
     out, seen = [], False
     for i, (d, t, det) in enumerate(sched):
         if t == "유스경기":
-            if seen or has_match or not _ym_day_ok(d, p):
+            if seen or not _ym_pick_ok(d, p):
+                t = "휴식"
+            elif not _ym_season(d):
+                t = _YM_OFF_AS              # [2026-12-08] 비시즌 → 고강도(묶음 1번 제한은 같이 센다)
+                seen = True
+            elif has_match:
                 t = "휴식"
             else:
                 seen = True
@@ -316,6 +334,18 @@ QFrame#div  { background-color: #2a2a2a; }
 """
 
 # 팝업(재계약·대표팀 선택) 공용 다크 스타일 — offer_window 톤과 통일
+
+def _sale_actual_discount_pct(proposal):
+    """[2026-12-11 신민용 확정] 판매 금액의 실제 할인율(%) = 1 − 판매 금액 ÷ 시장가. 판매 금액에 새 연봉 하한이 걸리면
+    명목 할인율(discount_pct)과 달라지므로 실제 값을 보여준다. 시장가가 없으면 명목 값."""
+    try:
+        mf = float(proposal.get("market_fee") or 0)
+        if mf > 0:
+            return max(0, int(round((1.0 - float(proposal.get("transfer_fee") or 0) / mf) * 100)))
+    except Exception:
+        pass
+    return int((proposal.get("discount_pct") or 0) * 100)
+
 _DIALOG_STYLE = """
 QDialog { background:#1e1e1e; color:#ccc; }
 QLabel  { color:#cccccc; font-size:13px; }
@@ -1476,12 +1506,19 @@ class CenterPanel(QWidget):
                     cb.show()
 
         # [2026-12-07 MYG] 유스 경기 선택지 — 조건이 맞는 날만 고를 수 있게(묶음에 1번)
+        # [2026-12-08] 비시즌 날도 고를 수 있다(실제 처리는 고강도 — _ym_sanitize). 시즌 날은 예전 조건 그대로.
         _ym_ok = set()
+        _ym_off_idx = None      # 고강도로 처리될 비시즌 유스 경기 날(묶음 첫 번째 선택만 — _ym_sanitize와 같은 순서)
         for _k, _cbk in enumerate(self.week_combos):
             _ix = _cbk.findText(_YM_LABEL)
             if _ix < 0:
                 continue
-            _ok = not _ym_has_match and _ym_day_ok(bundle_start + _k, p)
+            _dk = bundle_start + _k
+            _off = _ym_pick_ok(_dk, p) and not _ym_season(_dk)
+            _ok = _off or (not _ym_has_match and _ym_day_ok(_dk, p))
+            if (_off and _ym_off_idx is None and _cbk.currentText() == _YM_LABEL
+                    and (_ym_idx is None or _ym_idx > _k)):
+                _ym_off_idx = _k
             try:
                 _it = _cbk.model().item(_ix)
                 if _it is not None:
@@ -1491,7 +1528,8 @@ class CenterPanel(QWidget):
             if _ok:
                 _ym_ok.add(_k)
         self._ym_ok = _ym_ok
-        self._ym_idx_cur = _ym_idx
+        self._ym_idx_cur = None if (_ym_off_idx is not None and _ym_idx is not None and _ym_off_idx < _ym_idx) else _ym_idx
+        self._ym_off_idx = _ym_off_idx
         self._ym_last_text = {_k: _cbk.currentText() for _k, _cbk in enumerate(self.week_combos)}
         self._ym_bundle_start = bundle_start
 
@@ -2044,9 +2082,12 @@ class CenterPanel(QWidget):
                 continue
             sel   = cb.currentText()
             ttype = TRAIN_MAP_KO.get(sel, "중강도")
-            _ym_no = ttype == "유스경기" and (i not in getattr(self, "_ym_ok", set())
-                                               or i != getattr(self, "_ym_idx_cur", i))
-            if _ym_no:
+            _ym_off = ttype == "유스경기" and i == getattr(self, "_ym_off_idx", None)
+            _ym_no = ttype == "유스경기" and not _ym_off and (i not in getattr(self, "_ym_ok", set())
+                                                              or i != getattr(self, "_ym_idx_cur", i))
+            if _ym_off:
+                ttype = _YM_OFF_AS      # [2026-12-08] 비시즌 유스 경기는 실제로 고강도로 처리된다(_ym_sanitize)
+            elif _ym_no:
                 ttype = "휴식"          # [MYG] 조건 미달 유스 경기는 실제로 휴식으로 처리된다(_ym_sanitize)
             s_chg = effective_training_stress(p, ttype)
             l_chg = effective_training_injury_load(p, ttype)
@@ -2056,8 +2097,11 @@ class CenterPanel(QWidget):
             if ttype == "휴식":
                 rest_count += 1
             sign = "+" if s_chg >= 0 else ""
-            self.week_hints[i].setText(f"유스 경기 불가 → 휴식 (스트레스 {sign}{s_chg})" if _ym_no
-                                       else f"스트레스 {sign}{s_chg}")
+            if _ym_off:
+                self.week_hints[i].setText(f"비시즌 → {_YM_OFF_AS} 훈련 (스트레스 {sign}{s_chg})")
+            else:
+                self.week_hints[i].setText(f"유스 경기 불가 → 휴식 (스트레스 {sign}{s_chg})" if _ym_no
+                                           else f"스트레스 {sign}{s_chg}")
 
         ss = "+" if total_stress >= 0 else ""
         if total_stress_hi != total_stress:
@@ -2955,6 +2999,11 @@ class CenterPanel(QWidget):
             self._finalize_year_mode(refresh=True, revert_mode=False)
             show_toast(self, "🗓 연도 넘기기 완료!", "#006622", 2000)
             # [2026-12-04 유스 흐름 A] 넘기기가 프리시즌 1주차에서 끝났고 유스 소속이면 그 주의 자동 오퍼 창을 띄운다.
+            # [2026-12-11 버그수정, 신민용 리포트: "1년씩 돌리면 유스팀 1주차에 오퍼가 안 뜬다"] "이번 구간 자동 오퍼를 이미 띄움"
+            # 표시(_auto_offer_shown)는 1주씩·하루씩 진행(_on_advance_finished)에서만 새 구간 진입 때 풀렸다 — 1년 넘기기는 이 표시를
+            # 그대로 들고 52주를 지나, 작년 1주차에 유스 오퍼 창을 한 번 봤으면 올해 1주차 창이 "이미 띄움"으로 건너뛰어졌다(입대 카드만).
+            # 1년 넘기기는 언제나 52주 단위라 끝난 주는 늘 새 구간 — 여기서 푼다.
+            self._auto_offer_shown = False
             self._show_youth_offer(new_week)
             # [2026-08 변경] 새해 국적 강제확정이 걸려 있어도 팝업으로
             # 멈추지 않고 원 국적으로 자동 확정한다(_auto_commit_forced_
@@ -3705,8 +3754,8 @@ class CenterPanel(QWidget):
         완전히 다른 개념: "상대 구단이 나에게 이적을 제안"이 아니라
         "우리 구단이 이미 판매를 결정하고 완성된 조건을 승인받으려는
         것"이라서, 연봉/이적료를 협상하는 버튼이 없다 — 수락/거절만
-        가능하다. 우측엔 "관심 구단" 목록(실제 오퍼가 아니라 구매
-        의향이 있는 팀들)을 장식적으로 보여준다."""
+        가능하다. 우측엔 "다른 구매 희망 구단" 목록 — [2026-12-11] 주 후보와 같은 적합성 검사(역할 대기·전력외
+        제외, 하한·정원)를 통과한 구단과 그 구단에서의 역할을 보여준다(표시만, 수락은 주 후보로)."""
         raw = p.get("sale_push_proposal_json") or ""
         if not raw:
             return
@@ -3750,7 +3799,7 @@ class CenterPanel(QWidget):
             f"<b style='color:#ffcc33'>{fmt_money(proposal['transfer_fee'])}</b>  "
             f"<span style='color:#888;font-size:11px'>"
             f"(시장가 {fmt_money(proposal['market_fee'])} 대비 "
-            f"{int(proposal['discount_pct']*100)}% 할인)</span>"))
+            f"{_sale_actual_discount_pct(proposal)}% 할인)</span>"))
         cl.addWidget(QLabel(
             f"<span style='color:#bbb'>계약 기간</span>  "
             f"<b style='color:#fff'>{proposal['contract_years']}년</b>"))
@@ -3774,11 +3823,13 @@ class CenterPanel(QWidget):
         if interest:
             ibox = QFrame(); ibox.setObjectName("dlgCard")
             il = QVBoxLayout(ibox); il.setContentsMargins(10, 10, 10, 10); il.setSpacing(3)
-            il.addWidget(QLabel("<span style='color:#888;font-size:11px'>관심 구단</span>"))
+            # [2026-12-11 신민용 확정] 장식용 무작위 목록 → 같은 적합성(역할 대기·전력외 제외 등)을 통과한 다른 구매 희망 구단.
+            il.addWidget(QLabel("<span style='color:#888;font-size:11px'>다른 구매 희망 구단</span>"))
             for name in interest:
                 # [2026-10 버그수정] 관심 구단이 팀 정보 dict로 바뀐 뒤(2026-08) 화면엔 dict 문자열이 그대로 찍혔다.
                 if isinstance(name, dict):
-                    name = f"{name.get('flag', '')} {name.get('team_name', '')}".strip()
+                    _irole = name.get("role") or ""
+                    name = f"{name.get('flag', '')} {name.get('team_name', '')}".strip() + (f" ({_irole})" if _irole else "")
                 nl = QLabel(f"· {name}")
                 nl.setStyleSheet("color:#999;font-size:11px;")
                 il.addWidget(nl)
@@ -4643,6 +4694,11 @@ class CenterPanel(QWidget):
             if not offers:
                 if _mil_due:
                     self._show_military_only()
+                else:
+                    # [2026-12-11] 제안이 하나도 없으면 예전엔 아무 표시 없이 지나가 "창이 안 뜨는 것"과 구분이 안 됐다.
+                    self._auto_offer_shown = True
+                    show_toast(self, "🌱 이번 프리시즌 유스 소속 오퍼·제안이 없습니다 — 유스팀에 그대로 남습니다",
+                               "#556677", 2200)
                 return
         self._auto_offer_shown = True
         if _mil_due:

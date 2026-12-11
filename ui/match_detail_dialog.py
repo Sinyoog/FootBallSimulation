@@ -16,7 +16,7 @@ game_engine.get_match_detail(id) 가 돌려주는 dict 를 받아
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QScrollArea, QWidget, QFrame, QPushButton,
                              QSizePolicy)
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QEvent
 from PyQt6.QtGui import QPainter, QColor, QBrush, QPen, QFont, QFontMetrics
 
 from game_engine import is_hard_mode
@@ -800,8 +800,19 @@ class _MatchFormationPitch(QWidget):
     # 백5 등)을 고정 기준으로 써서, 원 지름이 포메이션 모양과 무관하게
     # 항상 같은 값으로 나오게 한다 — 실제 줄 수가 기준보다 적으면 그만큼
     # 여유 공간이 남을 뿐, 원 크기는 절대 변하지 않는다.
-    _REF_MAX_ROWS = 5
+    # [2026-12-11] 줄 기준 5 → 6: 4-1-2-1-2·4-2-2-2-W처럼 GK 포함 6줄인 포메이션이 있다 — 5로 잡으면 6줄 팀의
+    # 원·이름이 다음 줄과 겹친다.
+    _REF_MAX_ROWS = 6
     _REF_MAX_PER_ROW = 5
+    # [2026-12-11 신민용 요청: "화면에 맞춰서" → "원이 너무 작아 눈 아프다, 2배는 커야"] 캔버스는 라인업 평점 패널의
+    # 보이는 높이에 맞춰지되(LineupRatingsPanel.eventFilter) 원 지름 _TARGET_D(52px, 예전 26px의 2배)가 6줄
+    # 포메이션에서도 이름과 안 겹치게 들어가는 높이(_MIN_H)보다는 작아지지 않는다 — 더 낮으면 그만큼 스크롤.
+    # 라인업 평점을 열면 다이얼로그 높이도 화면 높이에 맞춰 늘어난다(MatchDetailDialog._resize_for_content).
+    # [2026-12-11 신민용 요청: "너무 크다 — 전체적으로 0.75 정도로"] 52 → 39px, 이름 줄 20 → 16px, 최소 높이 916 → 712.
+    # 원 옆 카드·골/도움/교체 표시도 원 크기에 비례(paintEvent).
+    _TARGET_D = 39
+    _NAME_H = 16           # 원 아래 이름 줄 높이
+    _MIN_H = 2 * 6 * (39 + 16) + 2 * 26   # = 712 (줄 6개 × (원 + 이름) × 양 팀 + 위아래 여백)
 
     def __init__(self, top_list, top_name, top_accent,
                  bottom_list, bottom_name, bottom_accent, parent=None,
@@ -851,7 +862,7 @@ class _MatchFormationPitch(QWidget):
         # 전체 높이는 다시 원래대로 되돌리고(_base_height), 이 캔버스만
         # 스크롤 가능한 패널 안에서 충분히 크게 그려지도록 최소 높이를
         # 넉넉히 잡는다 — 아래 라인업 목록은 그만큼 스크롤해서 보면 된다.
-        self.setMinimumHeight(680)
+        self.setMinimumHeight(self._MIN_H)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
 
     def _group_rows(self, entries, formation=""):
@@ -933,17 +944,21 @@ class _MatchFormationPitch(QWidget):
 
         usable_h = max(1.0, h - 2 * self._EDGE_PAD)
         half_h = usable_h / 2.0
-        row_h = half_h / max_rows
-
-        top_positions = self._positions_for(top_rows, top_sorted, w, row_h, halfway_y, direction=-1)
-        bot_positions = self._positions_for(bot_rows, bot_sorted, w, row_h, halfway_y, direction=+1)
+        # [2026-12-11 신민용 리포트: "FC 서울(위)이 위에서 밀려서 내려와 있다"] 예전엔 줄 간격을 두 팀 중 줄이 더
+        # 많은 쪽 기준 하나로 썼다 — 상대가 6줄(4-1-2-1-2)이고 우리가 4줄(4-3-3)이면 4줄 팀은 자기 절반의 4/6만
+        # 쓰고 골문 쪽 2/6이 통째로 비어, 하프라인 쪽으로 몰려 보였다. 이제 팀마다 자기 줄 수로 자기 절반을
+        # 꽉 채운다. 원 크기는 위처럼 고정 기준(_REF_MAX_ROWS)으로만 정하므로 두 팀 원 크기는 그대로 같다.
+        top_positions = self._positions_for(top_rows, top_sorted, w, half_h / rows_top, halfway_y, direction=-1)
+        bot_positions = self._positions_for(bot_rows, bot_sorted, w, half_h / rows_bot, halfway_y, direction=+1)
 
         # [2026-09 버그수정] d(원 지름)는 이 경기의 실제 max_row_cnt/
         # max_rows가 아니라 고정 기준값(_REF_MAX_PER_ROW/_REF_MAX_ROWS)만
         # 으로 계산 — 포메이션이 달라도(백4/백5, 4줄/5줄) 항상 같은 크기.
         ref_row_h = half_h / self._REF_MAX_ROWS
         ref_col_w = w / (self._REF_MAX_PER_ROW + 1)
-        d = int(max(30, min(84, ref_row_h * 0.62, ref_col_w * 0.68)))
+        # [2026-12-11] 원 지름 = 한 줄 높이(고정 기준 6줄)에서 이름 줄을 뺀 값, 최대 _TARGET_D — 캔버스가 _MIN_H 이상이면
+        # 항상 _TARGET_D(52px). 가로는 한 줄 최대 5명 기준.
+        d = int(max(26, min(self._TARGET_D, ref_row_h - self._NAME_H, ref_col_w * 0.68)))
 
         placements = [(x, y, entry, self._top_accent) for x, y, entry in top_positions]
         placements += [(x, y, entry, self._bottom_accent) for x, y, entry in bot_positions]
@@ -961,7 +976,7 @@ class _MatchFormationPitch(QWidget):
             painter.drawEllipse(x - r, y - r, d, d)
 
             rating_txt = f"{entry.get('rating', 0):.1f}" if entry else "-"
-            f = QFont(); f.setPointSize(max(7, min(15, d // 4))); f.setBold(True)
+            f = QFont(); f.setPixelSize(max(10, round(d * 0.34))); f.setBold(True)   # [2026-12-11] 평점 글씨도 원에 비례
             painter.setFont(f)
             painter.setPen(QPen(QColor("#000" if is_me else "#fff")))
             painter.drawText(x - r, y - r, d, d, Qt.AlignmentFlag.AlignCenter, rating_txt)
@@ -971,15 +986,15 @@ class _MatchFormationPitch(QWidget):
             painter.setPen(QPen(QColor("#666" if not entry else ("#ffe27a" if is_me else "#eee"))))
             # [2026-10 버그수정] [:8] 글자 수 자르기 → 실제 폭에 맞춰 글씨를 줄인다.
             name_w = _name_ws[_pi]
-            _pn.draw_fitted_text(painter, x - name_w // 2, y + r + 2, name_w, 16, name_txt,
-                                 Qt.AlignmentFlag.AlignCenter, max(7, min(11, d // 5)), bold=is_me)
+            _pn.draw_fitted_text(painter, x - name_w // 2, y + r + 1, name_w, self._NAME_H, name_txt,
+                                 Qt.AlignmentFlag.AlignCenter, max(7, min(11, round(d * 0.24))), bold=is_me)
 
             # [2026-10 신설, 신민용 확정] 옐로/레드 — 원 우측 위 작은 카드. 한 경기에 옐로와 레드를 다
             # 받았으면(경고 누적 퇴장) 둘 다 나란히. 이 경기에서 받은 카드만 — 다음 경기 포메이션엔 안 남는다.
             _yc, _rc = (entry.get("_cards") or (0, 0)) if entry else (0, 0)
             _cols = ([_YELLOW_CARD] if _yc else []) + ([_RED_CARD] if _rc else [])
             if _cols:
-                cw, ch = max(7, d // 7), max(10, d // 5)
+                cw, ch = max(6, round(d * 0.20)), max(9, round(d * 0.28))   # [2026-12-11] 원 크기에 비례
                 cx, cy = x + int(r * 0.50), y - r - int(ch * 0.25)
                 for _ci, _col in enumerate(_cols):
                     painter.setPen(QPen(QColor("#000"), 1))
@@ -999,15 +1014,16 @@ class _MatchFormationPitch(QWidget):
                 if entry.get("subbed_out"):
                     _items.append(("↓", "#ff5252"))
                 if _items:
-                    _bf = QFont(); _bf.setPointSize(max(6, min(10, d // 7))); _bf.setBold(True)
+                    _bf = QFont(); _bf.setPixelSize(max(9, round(d * 0.30))); _bf.setBold(True)   # [2026-12-11] 원 크기에 비례
                     painter.setFont(_bf)
                     _fm = QFontMetrics(_bf)
                     _gap = 3
                     _ws = [_fm.horizontalAdvance(t_) for t_, _c in _items]
                     _bh = _fm.height() + 2
                     _bw = sum(_ws) + _gap * (len(_items) - 1) + 8
-                    _bx = x + int(r * 0.30)
-                    _by = y + int(r * 0.55)
+                    # [2026-12-11] 원 오른쪽 아래 모서리에 붙이되 원 아래 이름 줄은 가리지 않게(알약 아래 끝 ≈ 원 아래 끝)
+                    _bx = x + int(r * 0.55)
+                    _by = y + r - _bh + 2
                     painter.setPen(QPen(QColor("#000"), 1))
                     painter.setBrush(QBrush(QColor("#1d1f22")))
                     painter.drawRoundedRect(_bx, _by, _bw, _bh, _bh / 2, _bh / 2)
@@ -1243,6 +1259,20 @@ class LineupRatingsPanel(QWidget):
 
         scroll.setWidget(inner)
         root.addWidget(scroll, 1)
+        # [2026-12-11 신민용 요청: "화면에 맞춰서"] 포메이션 캔버스 높이를 이 패널에서 실제로 보이는 높이에 맞춘다 —
+        # 창을 열면 양 팀 22명이 스크롤 없이 한 화면에 들어오고, 좌우 목록·교체는 그 아래로 스크롤해서 본다.
+        # 보이는 높이가 _MIN_H보다 작으면 _MIN_H(이름 겹침 방지)로 두고 스크롤.
+        self._pitch = pitch
+        self._scroll = scroll
+        scroll.viewport().installEventFilter(self)
+
+    def eventFilter(self, obj, ev):
+        if (ev.type() == QEvent.Type.Resize and getattr(self, "_scroll", None) is not None
+                and obj is self._scroll.viewport()):
+            _h = max(_MatchFormationPitch._MIN_H, obj.height())
+            if self._pitch.height() != _h:
+                self._pitch.setFixedHeight(_h)
+        return super().eventFilter(obj, ev)
 
 
 class MatchDetailDialog(QDialog):
@@ -1731,8 +1761,23 @@ class MatchDetailDialog(QDialog):
         left_w = 300 if self._left_stats_widget is not None else 0
         lineup_w = _LINEUP_PANEL_WIDTH if self._lineup_widget is not None else 0
         new_w = left_w + 420 + lineup_w
+        new_h = self._base_height
+        if self._lineup_widget is not None:
+            # [2026-12-11 신민용 요청: "원 2배"] 라인업 평점을 열면 높이를 화면에 맞춰 늘린다(최대 1100) — 세로 배치에서
+            # 원을 키우려면 높이가 필요하다. 닫으면 기본 높이로 돌아간다. 창이 화면 밖으로 나가면 위로 당긴다.
+            try:
+                _ag = self.screen().availableGeometry()
+                new_h = max(self._base_height, min(860, _ag.height() - 40))   # [2026-12-11] 1100 → 860(원 0.75배에 맞춤)
+            except Exception:
+                _ag = None
         self.setMinimumSize(420, self._base_height)
-        self.resize(new_w, self._base_height)
+        self.resize(new_w, new_h)
+        if self._lineup_widget is not None and _ag is not None:
+            _g = self.frameGeometry()
+            _x = min(max(_g.x(), _ag.x()), max(_ag.x(), _ag.right() - _g.width()))
+            _y = min(max(_g.y(), _ag.y()), max(_ag.y(), _ag.bottom() - _g.height()))
+            if (_x, _y) != (_g.x(), _g.y()):
+                self.move(_x, _y)
 
     def _show_stats(self):
         """[2026-08 버그수정, 신민용 리포트: "버튼 한 번 더 누르면 그

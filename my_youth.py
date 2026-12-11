@@ -1245,7 +1245,7 @@ def career_youth_rows(conn=None, p=None):
             wy = (p.get("vy_wait_year") or cur_year) + 1
             out.append(dict(start_year=wy, start_week=1, end_year=0, end_week=0, team_id=0,
                             parent_id=p.get("vy_wait_parent"), team_label="유스 이동 대기", stage="", cur_stage="",
-                            stage_label="", country="", kind="유스 이동 대기 · 다음 프리시즌 1주차 입단 창",
+                            stage_label="", country="", kind="유스 이동 대기 · 프리시즌 1주차 팀 입단 창",
                             exit_type="", exit_year=0, dest_team_id=0, comp=0, tenure=0.0, is_current=True, is_wait=True,
                             birth_year=p.get("birth_year")))
         return out

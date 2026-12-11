@@ -1114,6 +1114,35 @@ def get_military_po_outcome(conn, league_id, year):
     return set(), set()
 
 
+def military_po_final(conn, year):
+    """[2026-12-11 신민용 리포트: "승강전에서 졌는데 [강등 플레이오프 생존]으로 뜬다"] 그 해 군데스리가 최종 승강전
+    결과 (1부 팀 id, 2부 승자 id, 2부 승자가 이겼는가) — 읽기 전용. 실경기 PO(po_tournaments/po_matches의 F)를 먼저 보고,
+    없으면 military_po의 "승강 플레이오프" 행(연도 전환 때 옮겨 적은 기록·예전 자동 진행 기록). 승강전이 아직 안
+    끝났거나 군대가 없으면 None."""
+    try:
+        get_military_country_id(conn)
+        tier_of = _CACHE["league_tier"] or {}
+        l1 = next((l for l, t in tier_of.items() if t == 1), None)
+        if not l1:
+            return None
+        t = conn.execute("SELECT id FROM po_tournaments WHERE year=? AND upper_league_id=? ORDER BY id DESC LIMIT 1",
+                         (year, l1)).fetchone()
+        if t:
+            f = conn.execute("SELECT home_team_id, away_team_id, home_score, away_score, pso_winner FROM po_matches "
+                             "WHERE tournament_id=? AND match_key='F'", (t[0],)).fetchone()
+            if f and f[2] is not None and f[2] >= 0:
+                h, a, hs, as_, pw = f
+                w = pw if pw else (h if hs > as_ else a)
+                return h, a, w == a
+        r = conn.execute("SELECT home_team_id, away_team_id, winner_team_id FROM military_po "
+                         "WHERE year=? AND stage='승강 플레이오프' ORDER BY id DESC LIMIT 1", (year,)).fetchone()
+        if r:
+            return r[0], r[1], r[2] == r[1]
+    except Exception:
+        return None
+    return None
+
+
 def military_po_pending_slots(conn, year):
     """[실경기 PO] 시즌 종료 시점(_process_promotion_relegation)에 po_pending_slots 행을 만든다.
     lower(2부) offset 0~3 = 1~4위, upper(1부) offset 0 = 최하위. 군대가 없으면 []."""

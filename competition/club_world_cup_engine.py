@@ -296,7 +296,10 @@ def _sim_one(conn, m, forced=None):
             _g2 = _cm.sim_cover_match(m["home_team_id"], m["away_team_id"],
                                       home_adv=(0.0 if _neutral else _ha_cov()), extra_time=(m["stage"] != "group"),
                                       comp="cwc", tkey=f"cwc_tournaments:{m['tournament_id']}", targets=_g2_t, prior=_g2,
-                                      strength_rule=_cwc_rule())   # [2026-11] 대회별 전력 가산(D)
+                                      strength_rule=_cwc_rule(),   # [2026-11] 대회별 전력 가산(D)
+                                      match_ctx=__import__("team_plan").match_ctx(
+                                          "cwc", m["stage"], "cwc_matches", m["id"], m.get("tournament_id"),
+                                          m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
             forced = (_g2["hs"], _g2["as"])
     if forced is not None:   # [G1] 내 팀 경기(내가 결장) — 체인 엔진 스코어(연장 포함)
@@ -1231,7 +1234,9 @@ def sim_my_cwc_match_as_ai(week, p, reason="injury", day=None):
     from game_engine import _chain_team_score, _home_advantage
     _cs = _chain_team_score(m["home_team_id"], m["away_team_id"],
                             0.0 if m["stage"] in ("F", "TP") else _home_advantage(),
-                            extra_time=(m["stage"] != "group"))
+                            extra_time=(m["stage"] != "group"),
+                            match_ctx=__import__("team_plan").match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
+                                                                        m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
     _sim_one(conn, dict(m), forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     conn.commit()
     conn.close()
@@ -1327,7 +1332,9 @@ def simulate_my_cwc_match(week, p, day=None):
             m["home_team_id"], m["away_team_id"], home_formation, away_formation,
             home_adv=(0.0 if _neutral_stage else _home_advantage()),
             extra_time=(m["stage"] != "group"),
-            me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")))
+            me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
+            match_ctx=__import__("team_plan").match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
+                                                        m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
         went_et = bool(sim.get("went_extra_time"))

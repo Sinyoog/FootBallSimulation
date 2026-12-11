@@ -1125,7 +1125,10 @@ def _sim_ai_match(t, m, conn=None, reason="injury", batch=None, forced=None):
             # [2026-10 A안] 내가 참가하는 대회의 AI 경기 — 엔진으로 돌려 실측 기록(controlled_matches.sim_cover_match)
             _g2 = _cm.sim_cover_match(m["home_team_id"], m["away_team_id"], home_adv=cup_home_adv(m.get("round_name")), extra_time=True,
                                       comp="cup", tkey=f"cup:{t['id']}", targets=_g2_t, prior=_g2,
-                                      strength_rule="cup")   # [2026-11] 대회별 전력 가산(D)
+                                      strength_rule="cup",   # [2026-11] 대회별 전력 가산(D)
+                                      match_ctx=__import__("team_plan").match_ctx(
+                                          "cup", m.get("round_name"), "cup_matches", m["id"], m.get("tournament_id"),
+                                          m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
             forced = (_g2["hs"], _g2["as"])
     if forced is not None:   # [G1] 내 팀 경기(내가 결장) — 체인 엔진 스코어(연장 포함)
@@ -1214,8 +1217,11 @@ def sim_my_cup_match_as_ai(week, p, reason="injury", day=None):
     if m["home_score"] != -1:
         return  # 이미 처리됨(멱등)
     from game_engine import _chain_team_score
+    from team_plan import match_ctx as _mctx
     _cs = _chain_team_score(m["home_team_id"], m["away_team_id"], cup_home_adv(m.get("round_name")), extra_time=True,
-                            strength_rule="cup")   # [2026-11] 결승·3·4위전만 중립   # [2026-11 전력 기준 통일]
+                            strength_rule="cup",   # [2026-11] 결승·3·4위전만 중립   # [2026-11 전력 기준 통일]
+                            match_ctx=_mctx("cup", m.get("round_name"), "cup_matches", m["id"],
+                                            m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B] 로테이션
     _sim_ai_match(t, m, reason=reason,
                   forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     from game_engine import update_player, _calc_manager_rel
@@ -1319,7 +1325,9 @@ def simulate_my_cup_match(week, p, day=None):
             home_adv=cup_home_adv(m.get("round_name")),   # [2026-11] 결승·3·4위전만 중립, 그 전 라운드는 홈 이점
             extra_time=True,
             me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
-            strength_rule="cup")   # [2026-11 전력 기준 통일] AI 경기와 같은 전력
+            strength_rule="cup",   # [2026-11 전력 기준 통일] AI 경기와 같은 전력
+            match_ctx=__import__("team_plan").match_ctx("cup", m.get("round_name"), "cup_matches", m["id"],
+                                                        m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
         went_et = bool(sim.get("went_extra_time"))

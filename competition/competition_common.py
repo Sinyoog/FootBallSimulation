@@ -1515,7 +1515,10 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                 agg_home=_agg[0], agg_away=_agg[1],
                 comp={"sc_tournaments": "sc", "domestic_sc_tournaments": "dsc"}.get(cfg.tournament_table, "cl"),
                 tkey=f"{cfg.tournament_table}:{t['id']}", targets=_g2_t, prior=_g2,
-                strength_rule=cont_strength_rule(cfg, t))   # [2026-11] 대회별 전력 가산(D) + 득점 배율
+                strength_rule=cont_strength_rule(cfg, t),   # [2026-11] 대회별 전력 가산(D) + 득점 배율
+                match_ctx=__import__("team_plan").match_ctx(
+                    ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
+                    m["id"], m.get("tournament_id"), m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
             forced = (_g2["hs"], _g2["as"])
     if forced is not None:
@@ -2241,7 +2244,10 @@ def sim_my_match_as_ai(cfg, week, p, get_my_match_fn, reason="injury", day=None)
                             0.0 if m["stage"] in cfg.neutral_stages else _home_advantage(),
                             extra_time=(m["stage"] != "league" and _leg != 1),
                             agg_home=_agg[0], agg_away=_agg[1],
-                            strength_rule=cont_strength_rule(cfg, t))   # + 득점 배율(정의부 주석)
+                            strength_rule=cont_strength_rule(cfg, t),   # + 득점 배율(정의부 주석)
+                            match_ctx=__import__("team_plan").match_ctx(
+                                ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
+                                m["id"], m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B] 로테이션
     _forced = (_cs["home_score"], _cs["away_score"]) if _cs is not None else None
     sim_ai_match(cfg, t, m, my_played=False, reason=reason, forced=_forced)
     from game_engine import update_player, _calc_manager_rel
@@ -2375,7 +2381,10 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
             extra_time=(m["stage"] != "league" and _leg != 1),
             agg_home=_agg[0], agg_away=_agg[1],
             me=_chain_me_spec(p, is_home, _my_status),
-            strength_rule=cont_strength_rule(cfg, t))   # [2026-11 전력 기준 통일] + 득점 배율
+            strength_rule=cont_strength_rule(cfg, t),   # [2026-11 전력 기준 통일] + 득점 배율
+            match_ctx=__import__("team_plan").match_ctx(
+                ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
+                m["id"], m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B] 로테이션
         _chain = sim
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)

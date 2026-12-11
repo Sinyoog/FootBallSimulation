@@ -77,6 +77,8 @@ def _prob_label(prob: float, blocked, scale: float = 1.0):
         return "⛔ 해체 예정 유스팀 (불가)", "#888888"
     if blocked == "youth_closed":
         return "⛔ 해체된 유스팀", "#888888"
+    if blocked == "youth_foreign_u15":   # [2026-12-11 변경] U-15 해외는 그 유스팀 같은 나이대 중앙보다 잘해야 지원 가능
+        return "⛔ U-15 해외는 그 팀 동나이 중앙 이상만", "#888888"
     if blocked == "youth_scope":
         return "⛔ 해외 유스 영입 안 하는 구단", "#888888"
     if blocked:
@@ -198,13 +200,22 @@ class ApplyWindow(QDialog):
         # [2026-12-06 신설, 신민용 요청: "부수와 정렬 필터 사이에 유스 필터 — 구단의 B팀이랑 U-18 이런 팀들이 뜨게, 지금 있는
         # 유스팀만"] 켜면 리그 소속 산하팀(B·C팀)과 리그 밖 유스팀(내 나이 단계 U-15·U-18·U-21)만 — 폐쇄된 유스팀은 안 뜨고
         # 승강으로 새로 생긴 유스팀은 뜬다(world_browser.search_youth_teams). 부·등급·국가는 리그 밖 유스면 모구단 기준.
-        self.youth_combo = QComboBox()
-        self.youth_combo.addItem("유스 OFF", False)
-        self.youth_combo.addItem("유스팀만", True)
-        self.youth_combo.setToolTip("유스팀만: 구단의 B·C팀(리그 소속)과 U-15·U-18·U-21 유스팀(리그 없음)\n"
-                                    "해체된 유스팀은 뜨지 않습니다")
-        self.youth_combo.currentIndexChanged.connect(self._do_search)
-        search_row.addWidget(self.youth_combo, 1)
+        # [2026-12-11 신민용 요청: "드롭다운을 눌러 두 번 고르는 게 비효율적 — 기본은 꺼짐, 누르면 녹색으로 켜지고 유스팀만"]
+        # 기록실 팀 검색의 "유스" 버튼과 같은 모양의 켜고 끄는 버튼. 꺼짐 = 예전 "유스 OFF", 켜짐 = 예전 "유스팀만".
+        self.youth_btn = QPushButton("유스")
+        self.youth_btn.setCheckable(True)
+        self.youth_btn.setChecked(False)
+        self.youth_btn.setAutoDefault(False)
+        self.youth_btn.setDefault(False)
+        self.youth_btn.setStyleSheet(
+            "QPushButton{background:#2a2a2a;color:#888;border:1px solid #3a3a3a;"
+            "border-radius:4px;padding:4px 10px;font-size:11px;}"
+            "QPushButton:checked{background:#0d3d1a;color:#00cc44;border-color:#00cc44;}")
+        self.youth_btn.setToolTip("꺼짐(기본): 유스팀 제외\n"
+                                  "켜짐: 구단의 B·C팀(리그 소속)과 U-15·U-18·U-21 유스팀(리그 없음)만\n"
+                                  "해체된 유스팀은 뜨지 않습니다")
+        self.youth_btn.toggled.connect(self._do_search)
+        search_row.addWidget(self.youth_btn)
 
         # [2026-08 신설, 신민용 리포트: "부수 표시 옆에 평균OVR 오름차순/
         # 내림차순 필터 만들어줘"] 기본값은 기존 동작 그대로 무작위 셔플
@@ -356,7 +367,7 @@ class ApplyWindow(QDialog):
         country_id = self.country_combo.currentData()
         tier = self.tier_combo.currentData()
         sort = self.sort_combo.currentData()
-        self._youth_mode = bool(self.youth_combo.currentData())
+        self._youth_mode = bool(self.youth_btn.isChecked())
         self._refresh_ceiling()
         if self._youth_mode:
             _p = get_player() or {}

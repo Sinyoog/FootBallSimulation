@@ -2317,7 +2317,7 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
                        home_boost_position=None, away_boost_position=None,
                        home_adv=3.0, seed=None,
                        extra_time=False, agg_home=0, agg_away=0, me=None, strength_rule=None,
-                       goal_mult=None):
+                       goal_mult=None, match_ctx=None):
     """team_id 두 개만 받아서 로스터/포메이션 조회부터 시뮬레이션까지 전부
     처리하는 편의 함수. 내 소속 클럽의 클럽 대회 경기(리그·컵·하부컵·챔스류·클럽월드컵·
     국내 슈퍼컵·승강PO)가 모두 여기로 온다. 국가대표 경기는 simulate_tactical_match를 직접
@@ -2333,12 +2333,25 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
     내 선수는 다른 22명과 같은 규칙(경합·체력·교체 판단·카드·퇴장 후 교체 불가)으로 뛰고,
     캐리 보정(boost)은 쓰지 않는다 — 호출부도 0을 넘긴다.
     sim["me"]: 내 선수가 실제로 뛴 기록(아래 _me_summary).
-    strength_rule: [2026-11] 팀 전력 가산 규칙(위 _STRENGTH_RULES 주석). None이면 예전과 같다."""
+    strength_rule: [2026-11] 팀 전력 가산 규칙(위 _STRENGTH_RULES 주석). None이면 예전과 같다.
+    match_ctx: [2026-12-11 AI 로테이션(B)] 대회 엔진이 team_plan.match_ctx(...)로 넘기는 경기 정보. 넘어오면 양 팀 AI
+      선수(상대 팀 + 우리 팀 AI 동료)에 경기 중요도 로테이션을 건다 — 내 선수 본인은 휴식·보호 대상이 아니다.
+      None이면 예전과 비트 단위로 같다. 결과는 sim["rotation"] = {"home": 정보, "away": 정보}(검증·기록용, DB 저장 없음)."""
     from team_plan import build_team_plan
     from constants import FORMATION_SLOTS
     from match_sim.chain_engine import simulate_chain_match
-    hp = build_team_plan(home_team_id, home_formation)
-    ap = build_team_plan(away_team_id, away_formation)
+    # [2026-12-12 B] 내가 선발인 AI 팀은 아래 rotation_my_start_lineup이 선발·벤치를 다시 정한다 — 그 팀의
+    #   build_team_plan에서는 로테이션을 계산하지 않는다(버려질 계산 — 경기당 연산 절약, 결과는 같다).
+    _skip_rot = None
+    if match_ctx is not None and me and me.get("status") == "start" and me.get("player"):
+        from team_plan import team_controller as _tc, CONTROLLER_AI as _CAI0
+        if _tc(home_team_id if me.get("side") == "home" else away_team_id) == _CAI0:
+            _skip_rot = me.get("side")
+    hp = build_team_plan(home_team_id, home_formation, match_ctx=(None if _skip_rot == "home" else match_ctx),
+                         opp_id=away_team_id)
+    ap = build_team_plan(away_team_id, away_formation, match_ctx=(None if _skip_rot == "away" else match_ctx),
+                         opp_id=home_team_id)
+    _rot = {"home": hp.get("rotation"), "away": ap.get("rotation")}
     home_lineup, away_lineup = list(hp["lineup"]), list(ap["lineup"])
     home_bench, away_bench = list(hp["bench"] or []), list(ap["bench"] or [])
     pmods = None
@@ -2356,9 +2369,16 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
         if me["status"] == "start" and _my_plan.get("controller") == _CAI:
             from team_plan import club_lineup_with_me
             from match_sim.match_flow import _fetch_roster, select_bench
-            _placed, _, _ = club_lineup_with_me(_fetch_roster(_my_tid), _slots, me["player"], "start")
-            _lu = list(_placed)
-            _bn = select_bench(_my_tid, _lu)
+            if match_ctx is not None:
+                # [2026-12-11 B] 우리 팀 AI 동료 로테이션 — 나를 포함한 기본 선발에서 휴식 선수를 고르고 나는 항상 선발.
+                from team_plan import rotation_my_start_lineup
+                _lu, _bn, _rot[my_side] = rotation_my_start_lineup(
+                    _my_tid, _slots, me["player"], match_ctx,
+                    away_team_id if my_side == "home" else home_team_id)
+            else:
+                _placed, _, _ = club_lineup_with_me(_fetch_roster(_my_tid), _slots, me["player"], "start")
+                _lu = list(_placed)
+                _bn = select_bench(_my_tid, _lu)
             if my_side == "home":
                 home_lineup, home_bench = _lu, _bn
             else:
@@ -2408,6 +2428,8 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
                                away_prem_scale=star_prem_base_scale(away_team_id),
                                goal_mult=chain_goal_mult(home_team_id, strength_rule, goal_mult))
     sim["me"] = _me_summary(sim, me, my_side)
+    if match_ctx is not None:
+        sim["rotation"] = _rot
     return sim
 
 

@@ -3286,8 +3286,10 @@ def _v4_candidates(country, year=None):
     key = (country, year)
     if key in _v4_cand_cache:
         return _v4_cand_cache[key]
-    from database import get_country_nationals_by_position, get_player_total_intl_appearances
-    nat_by_pos = get_country_nationals_by_position(country)
+    from database import get_country_nationals_shortlist, get_player_total_intl_appearances
+    # [2026-12 성능] 포지션별 OVR 상위 _INTL_SEL_SHORTLIST_PER_POS명만 읽는다 — 아래 두 곳 모두 그 상위만 쓰므로 결과 동일
+    # (database.get_country_nationals_shortlist 주석).
+    nat_by_pos = get_country_nationals_shortlist(country, _INTL_SEL_SHORTLIST_PER_POS)
     metrics = _intl_metrics_for_country(country, nat_by_pos, year=year)
     cands = []
     for _pos in sorted(nat_by_pos):
@@ -3587,8 +3589,8 @@ def _intl_metrics_for_country(country, nat_by_pos=None, year=None):
     if key in _intl_metrics_cache:
         return _intl_metrics_cache[key]
     if nat_by_pos is None:
-        from database import get_country_nationals_by_position
-        nat_by_pos = get_country_nationals_by_position(country)
+        from database import get_country_nationals_shortlist   # [2026-12 성능] 아래도 상위만 쓴다(결과 동일)
+        nat_by_pos = get_country_nationals_shortlist(country, _INTL_SEL_SHORTLIST_PER_POS)
     shortlist = []
     for _pos, lst in nat_by_pos.items():
         ranked = sorted(lst, key=lambda c: -(c["ovr"] or 0))
@@ -5920,10 +5922,13 @@ def process_intl_week(week, day=None):
     st = get_state()
     if not st:
         return
-    for t in get_tournaments(st["current_year"]):
-        if t.get("status") == "done":
-            continue
-        _process_one_tournament_week(t, week, day=day)
+    # [2026-12 성능] 국제대회 처리 안에서는 클럽 경기가 진행되지 않는다 — 팀별 그 해 경기 합계를 이 호출 동안 한 번만
+    # 만든다(_TSF_SCOPE 주석). 같은 날 대회 여러 개(대륙별 예선 등)가 각자 다시 훑던 것을 한 번으로.
+    with team_so_far_scope():
+        for t in get_tournaments(st["current_year"]):
+            if t.get("status") == "done":
+                continue
+            _process_one_tournament_week(t, week, day=day)
 
 
 def _process_one_tournament_week(t, week, day=None):
@@ -5966,8 +5971,9 @@ def _process_one_tournament_week(t, week, day=None):
     if pending:
         conn2 = get_conn()
         _batch = []
-        for m in pending:
-            _sim_ai_match(t, m, batch=_batch)
+        with team_so_far_scope():      # [2026-12 성능] 이 묶음 안에서는 클럽 경기가 진행되지 않는다(_TSF_SCOPE 주석)
+            for m in pending:
+                _sim_ai_match(t, m, batch=_batch)
         if _batch:
             conn2.executemany(
                 """UPDATE intl_matches SET home_score=?, away_score=?,
@@ -9675,12 +9681,179 @@ def _v41_phase(year=None):
     return y, ("full" if wk >= INTL_OFFSEASON_WEEK_START else "half")
 
 
+# [2026-12 성능] 팀별 그 해 경기 합계 재사용 범위 — 국가대표 명단을 여러 나라 한꺼번에 짜는 구간(국제대회 경기 묶음
+# 처리·U-23 예선/본선 생성)에서만 켠다. 나라마다 리그·컵·대륙대회 경기표를 다시 훑던 것을(188개국이면 188번) 범위
+# 안에서 한 번만 훑어 전 팀 합계를 만들어 둔다. 이 구간에서는 클럽 경기가 진행되지 않으므로(국가대표 경기·명단·
+# 브레이크아웃만 — 경기표는 안 바뀐다) 값이 나라마다 다시 훑은 것과 같다. 범위를 벗어나면 예전처럼 매번 조회.
+_TSF_SCOPE = [None]     # None = 꺼짐 / dict = {연도: {팀: [경기, 무실점, 실점]} 또는 False(조회 실패 — 예전 방식)}
+
+
+class _TeamSoFarScope:
+    __slots__ = ("_outer",)
+
+    def __enter__(self):
+        self._outer = _TSF_SCOPE[0] is not None
+        if not self._outer:
+            _TSF_SCOPE[0] = {}
+            _AVG_SCOPE[0] = {"on": None, "t": {}, "l": {}, "dirty": set(), "reset": False, "team_league": None}
+        return self
+
+    def __exit__(self, *exc):
+        if not self._outer:
+            _TSF_SCOPE[0] = None
+            _avg_scope_close()
+        return False
+
+
+# [2026-12 성능] 팀·리그 평균 OVR 재사용 — 위와 같은 범위 안에서만. 나라마다 소속 리그(나라당 수십 개, 빅리그는 거의
+# 모든 나라에 겹친다)의 평균 OVR을 다시 묻던 것을 한 번 구한 값으로 재사용한다(네이션스·월드컵 예선 첫날 약 2초).
+# 이 구간 안에서도 국대 브레이크아웃 등으로 선수 OVR이 바뀔 수 있으므로, 범위가 켜져 있는 동안만 ai_players·teams에
+# 임시 트리거를 걸어 바뀐 행을 알아낸다:
+#   · 선수 추가·삭제·OVR/소속팀 변경 → 그 선수의 (예전·지금) 팀과 그 팀 리그의 재사용 값만 버린다(다음에 다시 조회)
+#   · teams 추가·삭제·리그 변경 → 재사용 값 전부 버린다
+# 바뀐 곳은 항상 다시 조회하므로 값은 매번 조회한 것과 같다. 트리거는 범위를 벗어날 때 지운다(세이브에는 안 남는다 —
+# 임시 트리거는 이 커넥션 메모리에만 있다). 트리거 설치에 실패하면 예전처럼 매번 조회한다.
+_AVG_SCOPE = [None]
+_AVG_TRIGGERS = (
+    ("_intl_avg_tr_pi", "AFTER INSERT ON main.ai_players BEGIN SELECT _intl_avg_touch(NEW.team_id, NULL); END"),
+    ("_intl_avg_tr_pd", "AFTER DELETE ON main.ai_players BEGIN SELECT _intl_avg_touch(OLD.team_id, NULL); END"),
+    ("_intl_avg_tr_pu", "AFTER UPDATE OF ovr, team_id ON main.ai_players "
+                        "BEGIN SELECT _intl_avg_touch(OLD.team_id, NEW.team_id); END"),
+    ("_intl_avg_tr_ti", "AFTER INSERT ON main.teams BEGIN SELECT _intl_avg_reset(); END"),
+    ("_intl_avg_tr_td", "AFTER DELETE ON main.teams BEGIN SELECT _intl_avg_reset(); END"),
+    ("_intl_avg_tr_tu", "AFTER UPDATE OF id, league_id ON main.teams BEGIN SELECT _intl_avg_reset(); END"),
+)
+
+
+def _avg_touch(old_tid, new_tid):
+    sc = _AVG_SCOPE[0]
+    if sc is not None:
+        sc["dirty"].add(old_tid)
+        sc["dirty"].add(new_tid)
+    return 0
+
+
+def _avg_reset():
+    sc = _AVG_SCOPE[0]
+    if sc is not None:
+        sc["reset"] = True
+    return 0
+
+
+def _avg_raw_conn():
+    c = get_conn()
+    try:
+        return object.__getattribute__(c, "_real")
+    except Exception:
+        return c
+
+
+_AVG_DROP_PENDING = [False]   # 트리거 지우기가 실패했으면 다음 기회에 다시 지운다(남아 있어도 값은 안 바뀌고 비용만 든다)
+
+
+def _avg_drop_triggers():
+    try:
+        rc = _avg_raw_conn()
+        for name, _body in _AVG_TRIGGERS:
+            rc.execute(f"DROP TRIGGER IF EXISTS temp.{name}")
+        _AVG_DROP_PENDING[0] = False
+    except Exception:
+        _AVG_DROP_PENDING[0] = True
+
+
+def _avg_scope_close():
+    sc = _AVG_SCOPE[0]
+    _AVG_SCOPE[0] = None
+    if (sc and sc.get("on")) or _AVG_DROP_PENDING[0]:
+        _avg_drop_triggers()
+
+
+def _avg_cache(conn):
+    """범위 안이면 재사용 dict({"t": 팀→AVG, "l": 리그→(AVG, 팀 수)}), 아니면 None. 바뀐 팀·리그는 여기서 버린다."""
+    sc = _AVG_SCOPE[0]
+    if sc is None or sc.get("on") is False:
+        return None
+    if sc["on"] is None:
+        try:
+            rc = _avg_raw_conn()
+            rc.create_function("_intl_avg_touch", 2, _avg_touch)
+            rc.create_function("_intl_avg_reset", 0, _avg_reset)
+            for name, body in _AVG_TRIGGERS:
+                rc.execute(f"CREATE TEMP TRIGGER IF NOT EXISTS {name} {body}")
+            sc["on"] = True
+        except Exception:
+            sc["on"] = False
+            _avg_drop_triggers()
+            return None
+    if sc["reset"]:
+        sc["t"].clear()
+        sc["l"].clear()
+        sc["dirty"].clear()
+        sc["team_league"] = None
+        sc["reset"] = False
+    if sc["dirty"]:
+        if sc["team_league"] is None:
+            sc["team_league"] = {r[0]: r[1] for r in conn.execute("SELECT id, league_id FROM teams")}
+        tl = sc["team_league"]
+        for t in sc["dirty"]:
+            if t is None:
+                continue
+            sc["t"].pop(t, None)
+            sc["l"].pop(tl.get(t), None)
+        sc["dirty"].clear()
+    return sc
+
+
+def team_so_far_scope():
+    """with team_so_far_scope(): ... — 위 _TSF_SCOPE 주석. 안에서 클럽 경기를 진행하면 안 된다."""
+    return _TeamSoFarScope()
+
+
+def _v41_team_so_far_all(conn, year):
+    """전 팀 (그 해 경기 수, 무실점, 실점) — _v41_team_so_far와 같은 표·조건·같은 셈(행마다 양 팀 각각 1번)."""
+    tot = {}
+    srcs = [("match_results", "year=?", (year,))]
+    for tb, tt in (("cup_matches", "cup_tournaments"), ("lower_cup_matches", "lower_cup_tournaments"),
+                   ("cl_matches", "cl_tournaments"), ("el_matches", "el_tournaments"),
+                   ("ecl_matches", "ecl_tournaments")):
+        srcs.append((tb, f"tournament_id IN (SELECT id FROM {tt} WHERE year=?)", (year,)))
+    for tb, cond, args in srcs:
+        try:
+            rows = conn.execute(
+                f"""SELECT home_team_id, away_team_id, home_score, away_score FROM {tb}
+                    WHERE {cond} AND home_score >= 0""", args).fetchall()
+        except Exception:
+            return False
+        for r in rows:
+            for side, opp in ((r[0], r[3]), (r[1], r[2])):
+                o = tot.get(side)
+                if o is None:
+                    o = tot[side] = [0, 0, 0]
+                o[0] += 1
+                o[1] += 1 if (opp or 0) == 0 else 0
+                o[2] += opp or 0
+    return tot
+
+
 def _v41_team_so_far(conn, team_ids, year):
     """팀별 (그 해 지금까지 치른 경기 수, 무실점 경기 수, 실점) — 리그 + 국내컵 + 하부컵 + 대륙대회 실측."""
     out = {t: [0, 0, 0] for t in team_ids}
     if not team_ids:
         return out
     tids = list(team_ids)
+    _sc = _TSF_SCOPE[0]
+    if _sc is not None and len(tids) <= 400:
+        # 팀 목록이 400개 이하(아래 조회가 한 덩어리)일 때 — 그때 아래 셈은 "목록 안 팀이 낀 경기마다 그 팀 +1"이라
+        # 전 팀 합계에서 꺼낸 값과 같다(400개를 넘으면 덩어리 경계에서 같은 경기를 두 번 세는 예전 셈 그대로 둔다).
+        _tot = _sc.get(year)
+        if _tot is None:
+            _tot = _sc[year] = _v41_team_so_far_all(conn, year)
+        if _tot is not False:
+            for t in out:
+                v = _tot.get(t)
+                if v is not None:
+                    out[t] = [v[0], v[1], v[2]]
+            return out
     srcs = [("match_results", "year=?", (year,))]
     for tb, tt in (("cup_matches", "cup_tournaments"), ("lower_cup_matches", "lower_cup_tournaments"),
                    ("cl_matches", "cl_tournaments"), ("el_matches", "el_tournaments"),
@@ -9690,14 +9863,34 @@ def _v41_team_so_far(conn, team_ids, year):
         for i in range(0, len(tids), 400):
             ch = tids[i:i + 400]
             ph = ",".join("?" * len(ch))
-            try:
-                rows = conn.execute(
-                    f"""SELECT home_team_id, away_team_id, home_score, away_score FROM {tb}
-                        WHERE {cond} AND home_score >= 0
-                          AND (home_team_id IN ({ph}) OR away_team_id IN ({ph}))""",
-                    (*args, *ch, *ch)).fetchall()
-            except Exception:
-                rows = []
+            rows = None
+            if tb == "match_results":
+                # [2026-12 성능] 예전 문장은 idx_mr_year로 그 해 리그 경기 전체(약 20만 행)를 나라마다 훑었다(네이션스
+                # 예선 명단 날 188개국 × 약 0.03초). 같은 행 집합을 홈/원정 팀 인덱스로 나눠 가져온다 — 홈 팀이 목록에
+                # 있는 행 + (홈 팀은 목록 밖이고) 원정 팀이 목록에 있는 행 = 예전 OR 조건과 정확히 같은 행이고, 아래
+                # 합산은 정수 덧셈이라 행 순서와 무관하다(결과 동일). 인덱스가 없는 예전 세이브 등에서 실패하면 예전 문장.
+                try:
+                    rows = conn.execute(
+                        f"""SELECT home_team_id, away_team_id, home_score, away_score
+                              FROM match_results INDEXED BY idx_mr_home_team
+                             WHERE home_team_id IN ({ph}) AND {cond} AND home_score >= 0
+                            UNION ALL
+                            SELECT home_team_id, away_team_id, home_score, away_score
+                              FROM match_results INDEXED BY idx_mr_away_team
+                             WHERE away_team_id IN ({ph}) AND (home_team_id IS NULL OR home_team_id NOT IN ({ph}))
+                               AND {cond} AND home_score >= 0""",
+                        (*ch, *args, *ch, *ch, *args)).fetchall()
+                except Exception:
+                    rows = None
+            if rows is None:
+                try:
+                    rows = conn.execute(
+                        f"""SELECT home_team_id, away_team_id, home_score, away_score FROM {tb}
+                            WHERE {cond} AND home_score >= 0
+                              AND (home_team_id IN ({ph}) OR away_team_id IN ({ph}))""",
+                        (*args, *ch, *ch)).fetchall()
+                except Exception:
+                    rows = []
             for r in rows:
                 for side, opp in ((r[0], r[3]), (r[1], r[2])):
                     if side in out:
@@ -9747,12 +9940,49 @@ def _v41_ai_half_stats(candidates, year):
             tids = {v[0] for v in info.values()}
             lids = {v[1] for v in info.values()}
             tavg, lavg, lsize = {}, {}, {}
+            # [2026-12 성능] 팀·리그마다 한 문장씩(나라당 수십~백여 번) 묻던 평균을 묶어서 묻는다 — 같은 인덱스로
+            # 팀(리그)별 같은 행을 같은 순서로 읽어 평균을 내므로 값이 같다(OVR은 정수 — 합이 정확). 선수가 없는
+            # 팀·리그는 예전처럼 60(·20팀).
+            _ac = _avg_cache(conn)      # [2026-12 성능] 범위 안이면 재사용(_AVG_SCOPE 주석) — 없는 것만 조회
+            _tl = sorted(tids, key=lambda x: (x is None, x))
+            _got = {}
+            if _ac is not None:
+                _got = {t: _ac["t"][t] for t in _tl if t in _ac["t"]}
+                _tl = [t for t in _tl if t not in _got]
+            _got_new = {}
+            for i in range(0, len(_tl), 500):
+                ch = _tl[i:i + 500]
+                ph = ",".join("?" * len(ch))
+                for r in conn.execute(f"SELECT team_id, AVG(ovr) FROM ai_players WHERE team_id IN ({ph}) "
+                                      f"GROUP BY team_id", ch):
+                    _got_new[r[0]] = r[1]
+            if _ac is not None:
+                for t in _tl:
+                    if t is not None:
+                        _ac["t"][t] = _got_new.get(t)
+            _got.update(_got_new)
             for t in tids:
-                v = conn.execute("SELECT AVG(ovr) FROM ai_players WHERE team_id=?", (t,)).fetchone()[0]
-                tavg[t] = float(v or 60)
+                tavg[t] = float(_got.get(t) or 60)
+            _ll = sorted(lids, key=lambda x: (x is None, x))
+            _gotl = {}
+            if _ac is not None:
+                _gotl = {l: _ac["l"][l] for l in _ll if l in _ac["l"]}
+                _ll = [l for l in _ll if l not in _gotl]
+            _gotl_new = {}
+            for i in range(0, len(_ll), 500):
+                ch = _ll[i:i + 500]
+                ph = ",".join("?" * len(ch))
+                for r in conn.execute(f"""SELECT t.league_id, AVG(ap.ovr), COUNT(DISTINCT t.id) FROM ai_players ap
+                                          JOIN teams t ON t.id = ap.team_id WHERE t.league_id IN ({ph})
+                                          GROUP BY t.league_id""", ch):
+                    _gotl_new[r[0]] = (r[1], r[2])
+            if _ac is not None:
+                for l in _ll:
+                    if l is not None:
+                        _ac["l"][l] = _gotl_new.get(l, (None, None))
+            _gotl.update(_gotl_new)
             for l in lids:
-                v = conn.execute("""SELECT AVG(ap.ovr), COUNT(DISTINCT t.id) FROM ai_players ap
-                                    JOIN teams t ON t.id = ap.team_id WHERE t.league_id=?""", (l,)).fetchone()
+                v = _gotl.get(l, (None, None))
                 lavg[l] = float(v[0] or 60)
                 lsize[l] = int(v[1] or 20)
             so_far = _v41_team_so_far(conn, tids, year)

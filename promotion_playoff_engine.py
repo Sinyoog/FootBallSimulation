@@ -153,7 +153,9 @@ def _sim_one(conn, m, forced=None) -> None:
             # [2026-10 A안] 내가 참가하는 대회의 AI 경기 — 엔진으로 돌려 실측 기록(controlled_matches.sim_cover_match)
             from game_engine import _home_advantage as _ha_cov
             _g2 = _cm.sim_cover_match(m["home_team_id"], m["away_team_id"], home_adv=_ha_cov(), extra_time=True,
-                                      comp="po", tkey=f"po:{m['tournament_id']}", targets=_g2_t, prior=_g2)
+                                      comp="po", tkey=f"po:{m['tournament_id']}", targets=_g2_t, prior=_g2,
+                                      match_ctx=__import__("team_plan").match_ctx(
+                                          "po", None, "po_matches", m["id"], m["tournament_id"], m["day"]))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
             forced = (_g2["hs"], _g2["as"])
     if forced is not None:   # [G1] 내 팀 경기(내가 결장) — 체인 엔진 스코어(연장 포함)
@@ -633,7 +635,9 @@ def sim_my_po_match_as_ai(week, p, reason="injury", day=None):
         return
     # [G1] 내 팀 경기는 내가 결장해도 체인 엔진(나 없이)으로 결과를 낸다.
     from game_engine import _chain_team_score, _home_advantage
-    _cs = _chain_team_score(m["home_team_id"], m["away_team_id"], _home_advantage(), extra_time=True)
+    _cs = _chain_team_score(m["home_team_id"], m["away_team_id"], _home_advantage(), extra_time=True,
+                            match_ctx=__import__("team_plan").match_ctx("po", None, "po_matches", m["id"],
+                                                                        m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
     _sim_one(conn, dict(m), forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     my_tid = p.get("current_team_id", 0)
     is_home = info["is_home"]
@@ -779,7 +783,9 @@ def simulate_my_po_match(week, p, day=None):
             # 보존"을 우선한 선택이다. 완전한 이전 동작 재현을 원하면 0.0으로.)
             home_adv=_home_advantage(),
             extra_time=True,
-            me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")))
+            me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
+            match_ctx=__import__("team_plan").match_ctx("po", None, "po_matches", m["id"],
+                                                        m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
         went_et = bool(sim.get("went_extra_time"))
