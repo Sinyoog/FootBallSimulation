@@ -7065,6 +7065,69 @@ def _intl_tactical_lineup(tournament_id, country, avg_ovr):
     return lineup, formation
 
 
+def _intl_manager_type(t, country):
+    """그 나라 대표팀 감독의 관리 성향(U-23 올림픽·감독 없음은 "" = 일반)."""
+    if _is_oly(t):
+        return ""
+    conn = get_conn()
+    try:
+        r = conn.execute("SELECT m.manager_type FROM national_team_managers n JOIN managers m ON m.id=n.manager_id "
+                         "JOIN countries c ON c.id=n.country_id WHERE c.name=? AND n.end_year IS NULL LIMIT 1",
+                         (country,)).fetchone()
+        return (r[0] if r else "") or ""
+    except Exception:
+        return ""
+    finally:
+        conn.close()
+
+
+def _intl_form_history(t, country):
+    import form_rule as _fr
+    conn = get_conn()
+    try:
+        return _fr.history(conn, _fr.team_key("intl", f"intl:{t['id']}", country))
+    finally:
+        conn.close()
+
+
+def _intl_form_lineup(t, country, lineup, formation, avg_ovr, match_id):
+    """[2026-12-18 신설, 신민용 요청: "국대는 애초에 어지간하면 주전들로 가고 너무 못하면 내리지 않나"] 대회 고정 주전에서
+    이 대회 경기를 아주 못한 선수만(constants.NAT_FORM_BENCH_ADD) 이번 경기 선발에서 뺀다 — 고정 주전 자체는 안 바뀌어
+    다음 경기엔 다시 판정한다. 대신할 선수는 26인 명단에서. 반환 (lineup, [빠진 선수 이름]). 엔진 경기에서만 부른다."""
+    try:
+        import form_rule as _fr
+        from constants import FORMATION_SLOTS
+        if not lineup:
+            return lineup, []
+        hist = _intl_form_history(t, country)
+        if len(hist) < 3:
+            return lineup, []
+        from database import get_or_create_intl_squad
+        pool = get_or_create_intl_squad(t["id"], country, avg_ovr, _INTL_MATCHDAY_FULL_POS)
+        used = {p.get("id") for p in lineup if p}
+        slots = FORMATION_SLOTS.get(formation, _INTL_MATCHDAY_STARTER_POS)
+        outs = _fr.pick_out(lineup, slots, [dict(r) for r in pool if r["id"] not in used], hist,
+                            _intl_manager_type(t, country), f"intl:{t['id']}:{match_id}:{country}", nat=True)
+        if not outs:
+            return lineup, []
+        sw = {q["id"]: b for q, b, _s in outs}
+        return ([sw.get(p["id"], p) if p else None for p in lineup],
+                [_fr.name_of(q) for q, _b, _s in outs])
+    except Exception as e:
+        print("국가대표 부진 기용 오류(건너뜀):", e)
+        return lineup, []
+
+
+def _intl_my_form(t, country):
+    """내 국가대표 벤치 판정에 넘길 폼 — 이 대회에서 아주 못할 때만 {"add", "manager_type"}, 아니면 None."""
+    try:
+        import form_rule as _fr
+        add, _gap = _fr.form_of(_intl_form_history(t, country), _fr.ME, nat=True)
+        return {"add": add, "manager_type": _intl_manager_type(t, country)} if add > 0 else None
+    except Exception:
+        return None
+
+
 def _intl_bench(lineup, tournament_id, country, avg_ovr=50, size=10):
     """[2026-09 신설] 국가대표 교체 후보 — 26인 소집 명단에서 선발 11명을
     뺀 나머지를 OVR 순으로. 클럽의 match_flow.select_bench와 같은 역할이며,
@@ -7153,6 +7216,8 @@ def _sim_ai_match(t, m, my_played=False, conn=None, reason="injury", batch=None)
             _al, _afm = _intl_tactical_lineup(t["id"], m["away"], ae["ovr"])
             if _hl is None or _al is None:
                 raise ValueError("intl squad pool too small")
+            _hl, _ = _intl_form_lineup(t, m["home"], _hl, _hfm, he["ovr"], m["id"])   # [2026-12-18] 아주 부진한 주전만
+            _al, _ = _intl_form_lineup(t, m["away"], _al, _afm, ae["ovr"], m["id"])
             _csim = simulate_tactical_match(
                 _hl, _al, home_boost=0.0, away_boost=0.0,
                 home_boost_position=None, away_boost_position=None, home_adv=0.0,
@@ -7494,7 +7559,7 @@ def simulate_my_match(week, p, day=None):
     # 보정 없이 그대로 넘기면 된다 — 클럽에선 벤치 멤버라도 국가대표에선
     # 주전일 수 있고 그 반대도 가능하다는 원칙이 자연스럽게 반영된다.
     # 출전정지면 벤치 확률은 무의미하므로 건너뛴다.
-    _benched = (not _suspended) and _check_bench(p, team_avg_ovr=_team_ovr)
+    _benched = (not _suspended) and _check_bench(p, team_avg_ovr=_team_ovr, nat_form=_intl_my_form(t, nat))
     _my_started_pre = 0 if (_suspended or _benched) else 1   # [2026-11] 경기 전 선발 여부(교체 출전 구분용)
     if _benched:
         add_log("🪑 벤치 대기로 결장", "event")
@@ -7539,6 +7604,10 @@ def simulate_my_match(week, p, day=None):
             _al, _afm = _intl_tactical_lineup(t["id"], m["away"], ae["ovr"])
             if _hl is None or _al is None:
                 raise ValueError("intl squad pool too small")
+            _hl, _hn = _intl_form_lineup(t, m["home"], _hl, _hfm, he["ovr"], m["id"])   # [2026-12-18] 아주 부진한 주전만
+            _al, _an = _intl_form_lineup(t, m["away"], _al, _afm, ae["ovr"], m["id"])
+            import form_rule as _fr_n
+            _fr_n.note(m["home"], m["away"], {"home": _hn, "away": _an})
             _me_spec = _chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start"))
             if _me_spec.get("player"):
                 # 배치 포지션 = 주포지션(= 이 대회 대표팀 배정 자리). get_field_pos(소속 클럽 포메이션 기준)는

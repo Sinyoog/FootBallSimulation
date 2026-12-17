@@ -13,6 +13,39 @@ from game_engine import get_player, fmt_money, add_log, get_state, _save_career_
 from constants import format_result_with_absence
 
 
+# [2026-12-14 신설, 신민용 확정] 카라바오컵(잉글랜드 리그컵) 표시색 — 세계 기록실·커리어 창과 같은 값.
+_CARABAO_COLOR = "#008F5E"
+
+
+def _carabao_career_lines(kb_matches):
+    """내 카라바오컵 경기 → 해마다 한 줄("  🥤 2005년  카라바오컵  →  우승  | 5경기 2골 1어시, 평점 7.2").
+    성적은 그 해 마지막 경기로 — 결승이면 이겼으면 우승·졌으면 준우승, 그 밖은 진 라운드 탈락(이긴 경기가
+    마지막이면 그 해 대회가 아직 진행 중). 출전 기록은 실제로 뛴 경기(my_played)만."""
+    by_year = {}
+    for m in kb_matches:
+        by_year.setdefault(m.get("year"), []).append(m)
+    out = []
+    for y in sorted(k for k in by_year if k is not None):
+        ms = sorted(by_year[y], key=lambda m: m.get("week") or 0)
+        last = ms[-1]
+        won = str(last.get("result") or "").startswith("승")
+        if last.get("stage") == "결승":
+            res, ic = ("우승", "🏆") if won else ("준우승", "🥈")
+        elif won:
+            res, ic = f"{last.get('stage')} 진행 중", "🥤"
+        else:
+            res, ic = f"{last.get('stage')} 탈락", "🥤"
+        played = [m for m in ms if m.get("my_played") and not m.get("absence_reason")]
+        line = f"  {ic} {y}년  {last.get('comp') or '카라바오컵'}  →  {res}"
+        if played:
+            g = sum(m.get("goals") or 0 for m in played)
+            a = sum(m.get("assists") or 0 for m in played)
+            rt = sum(float(m.get("rating") or 0) for m in played) / len(played)
+            line += f"  | {len(played)}경기 {g}골 {a}어시, 평점 {_r1(rt)}"
+        out.append(line)
+    return out
+
+
 def _r1(v):
     """평점 표시 — 0.1 단위(소수 첫째 자리). 숫자가 아니면 그대로 문자열로."""
     try:
@@ -310,6 +343,13 @@ class RetireWindow(QDialog):
                 "cwc_ms": club_world_cup_engine.get_my_cwc_matches(),
                 "po_ms": promotion_playoff_engine.get_my_po_matches(),
             }
+            # [2026-12-14 신설, 신민용 확정: "은퇴 창에도 — 내용은 컵 대회로"] 카라바오컵(잉글랜드 리그컵) 경기.
+            # 화면·은퇴 기록 글 모두 "컵대회" 안에 국내컵 경기와 같이 넣는다(대회 칸은 #008F5E).
+            try:
+                from competition import carabao_engine
+                self._career_match_cache["kb_ms"] = carabao_engine.get_my_carabao_matches()
+            except Exception:
+                self._career_match_cache["kb_ms"] = []
         return self._career_match_cache
 
     def __init__(self, lang="ko", parent=None):
@@ -565,10 +605,11 @@ class RetireWindow(QDialog):
 
         # ── 컵대회 기록 ──────────────────────────────
         cup_ms = _cm["cup_ms"]
-        t37 = QLabel(f"🎖️ 컵대회 기록  ({len(cup_ms)})")
+        kb_ms = _cm.get("kb_ms") or []      # [2026-12-14] 카라바오컵 — 컵대회 기록 안에 같이
+        t37 = QLabel(f"🎖️ 컵대회 기록  ({len(cup_ms) + len(kb_ms)})")
         t37.setObjectName("secTitle")
         lay.addWidget(t37)
-        lay.addWidget(self._cup_table(cup_ms))
+        lay.addWidget(self._cup_table(cup_ms, kb_matches=kb_ms))
 
         # ── 3부·4부컵 기록 ──────────────────────────────
         lc_ms = _cm["lower_cup_ms"]
@@ -1518,9 +1559,14 @@ class RetireWindow(QDialog):
         tbl.setFixedHeight(30 + min(len(matches), 7) * 28)
         return tbl
 
-    def _cup_table(self, matches):
+    def _cup_table(self, matches, kb_matches=None):
         """[2026-07 신설] 국내 컵대회 경기별 기록 테이블. cup_matches는
-        슈팅/패스% 등 세부 스탯이 없어 골/어시/선방/평점 중심으로 표시한다."""
+        슈팅/패스% 등 세부 스탯이 없어 골/어시/선방/평점 중심으로 표시한다.
+        [2026-12-14] kb_matches(카라바오컵 경기)는 같은 표에 날짜순으로 섞고 대회 칸을 #008F5E로."""
+        kb_matches = list(kb_matches or [])
+        _kb_ids = {id(m) for m in kb_matches}
+        if kb_matches:
+            matches = sorted(list(matches) + kb_matches, key=lambda m: (m.get("year") or 0, m.get("week") or 0))
         if not matches:
             lbl = QLabel("컵대회 기록 없음"); lbl.setStyleSheet("color:#555;")
             return lbl
@@ -1544,6 +1590,8 @@ class RetireWindow(QDialog):
                 vals[7] = _reason_label
             for j, v in enumerate(vals):
                 self._set_item(tbl, i, j, v)
+            if id(m) in _kb_ids and tbl.item(i, 1):
+                tbl.item(i, 1).setForeground(QColor(_CARABAO_COLOR))
         tbl.resizeColumnsToContents()
         tbl.resizeRowsToContents()
         tbl.setFixedHeight(30 + min(len(matches), 7) * 28)
@@ -1948,8 +1996,10 @@ class RetireWindow(QDialog):
 
         # 컵대회 경력 (국내 컵대회 ─ tier=-2, 대회별 결과 + 활약)
         cup_trophies = [t for t in trophies if t.get('tier', 0) == -2]
-        lines.append(f"▶ 컵대회 경력  ({len(cup_trophies)}건)")
-        if cup_trophies:
+        # [2026-12-14] 카라바오컵 — 트로피 기록이 없는 대회라 내 경기에서 해마다 마지막 라운드로 성적을 만든다.
+        _kb_lines = _carabao_career_lines(self._get_career_matches().get("kb_ms") or [])
+        lines.append(f"▶ 컵대회 경력  ({len(cup_trophies) + len(_kb_lines)}건)")
+        if cup_trophies or _kb_lines:
             conn_u = get_conn()
             try:
                 cuphist = {(r["year"], r["team_name"]): dict(r) for r in conn_u.execute(
@@ -1971,6 +2021,7 @@ class RetireWindow(QDialog):
                     line += (f"  | {ch['caps']}경기 {ch.get('goals',0)}골 "
                              f"{ch.get('assists',0)}어시, 평점 {_r1(ch.get('rating', 0))}")
                 lines.append(line)
+            lines.extend(_kb_lines)
         else:
             lines.append("  없음")
         lines.append("")
@@ -2172,6 +2223,9 @@ class RetireWindow(QDialog):
 
         # 컵대회 기록 (경기 단위 ─ A매치 아님, 클럽 출전)
         cup_ms2 = _cm2["cup_ms"]
+        if _cm2.get("kb_ms"):     # [2026-12-14] 카라바오컵 경기도 컵대회 기록에(날짜순)
+            cup_ms2 = sorted(list(cup_ms2) + list(_cm2["kb_ms"]),
+                             key=lambda m: (m.get("year") or 0, m.get("week") or 0))
         lines.append(f"▶ 컵대회 기록  ({len(cup_ms2)}경기)  ※ 국내 컵대회 (A매치 아님)")
         if cup_ms2:
             for um in cup_ms2:
@@ -2339,7 +2393,8 @@ class RetireWindow(QDialog):
         try:
             _cm3 = self._get_career_matches()
             absence_events += [{"year": m.get("year"), "reason": m.get("absence_reason")}
-                                for m in _cm3["cup_ms"] if m.get("absence_reason")]
+                                for m in list(_cm3["cup_ms"]) + list(_cm3.get("kb_ms") or [])
+                                if m.get("absence_reason")]
             absence_events += [{"year": m.get("year"), "reason": m.get("absence_reason")}
                                 for m in _cm3["cl_ms"] if m.get("absence_reason")]
             absence_events += [{"year": m.get("year"), "reason": m.get("absence_reason")}

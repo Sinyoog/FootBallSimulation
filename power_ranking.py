@@ -380,6 +380,9 @@ _CLUB_CONTINENT_WEIGHT_TABLE = {
 # 그대로 유지된다 — 누적값에 상한을 걸어 제로섬을 깨는 방식은 쓰지 않았다.
 TEAM_COMPETITION_A_WEIGHT = {
     "club_world_cup": 0.9,
+    # [2026-12-14 신설, 신민용 확정: "카라바오컵은 승·무·패만 반영, 가중치 0.4"] 잉글랜드 리그컵 — A(경기 결과)만.
+    # B(우승·진출 단계 보너스)에는 넣지 않는다(_CLUB_COMP_TABLES_A_ONLY — B 루프는 _CLUB_COMP_TABLES만 돈다).
+    "carabao": 0.4,
 }
 
 
@@ -1403,6 +1406,10 @@ _CLUB_COMP_TABLES = {
     "domestic_cup": ("cup_tournaments", "cup_matches"),
     "lower_cup": ("lower_cup_tournaments", "lower_cup_matches"),
 }
+# [2026-12-14 신설] A(경기 결과)에만 들어가는 대회 — 가중치는 TEAM_COMPETITION_A_WEIGHT.
+_CLUB_COMP_TABLES_A_ONLY = {
+    "carabao": ("carabao_tournaments", "carabao_matches"),
+}
 
 
 def _team_league_of(conn, team_id: int):
@@ -1665,22 +1672,27 @@ def update_team_ratings_for_year(conn, evaluation_year: int):
     _n_matches = 0
     _sql_total = 0.0
     _loop_total = 0.0
-    for category, (tournaments_table, matches_table) in _CLUB_COMP_TABLES.items():
+    for category, (tournaments_table, matches_table) in {**_CLUB_COMP_TABLES, **_CLUB_COMP_TABLES_A_ONLY}.items():
         # [2026-09 정정] 유로파/컨퍼런스도 챔스처럼 continent별로 가중치가
         # 갈리므로(대륙 서열: 유럽>남미>아프리카>아시아>북미) 이 셋 다
         # continent 컬럼을 읽는다 — domestic_cup/super_cup만 대륙 무관.
         _has_continent = category in _CLUB_CONTINENT_WEIGHT_TABLE
-        tids_rows = conn.execute(
-            f"SELECT id, continent FROM {tournaments_table} WHERE year=?"
-            if _has_continent else
-            f"SELECT id, NULL FROM {tournaments_table} WHERE year=?",
-            (evaluation_year,)).fetchall()
+        try:
+            tids_rows = conn.execute(
+                f"SELECT id, continent FROM {tournaments_table} WHERE year=?"
+                if _has_continent else
+                f"SELECT id, NULL FROM {tournaments_table} WHERE year=?",
+                (evaluation_year,)).fetchall()
+        except Exception:
+            if category in _CLUB_COMP_TABLES_A_ONLY:
+                continue        # 옛 세이브에 카라바오 표가 없으면 건너뜀
+            raise
         for tid, continent in tids_rows:
             _n_tournaments += 1
             weight = _club_comp_weight(category, continent, layer="A")
             _n_m, _sql_t, _loop_t = _update_team_a_from_matches(
                 conn, matches_table, tid, evaluation_year, weight,
-                use_stage_col=(category not in ("domestic_cup", "lower_cup")),
+                use_stage_col=(category not in ("domestic_cup", "lower_cup", "carabao")),
                 discount_same_league=(category in ("champions", "europa", "conference")),
                 source=f"A:{category}")
             _n_matches += _n_m

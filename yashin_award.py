@@ -19,6 +19,8 @@
   ⑤ 국제대회 1.0     월드컵·자기 대륙컵 중 높은 쪽 — [2026-11] 네이션스 예선만 있는 해는 네이션스 예선 통과 0.45 · 탈락 0.25
                     (× 대륙컵 가중치 × 예선 출전 비율, QUAL_STAGE)도 같이 비교한다. U-23 올림픽은 넣지 않는다.
   ⑥ 출전 기여 0.5    (리그 출전 비율 − 70%) ÷ 30%
+[2026-12-14] ① 선방 능력은 축소된 선방률의 '그 시즌 후보 평균 초과분'에만 리그 수준(발롱도르와 같은 값)을 곱한 뒤
+  점수로 바꾼다(level_adjusted) — 같은 선방률이라도 약한 리그에서 한 선방은 덜 친다. 평균 이하는 그대로.
 표본 축소: ① 계산 순서 = 실제 선방률(선방 ÷ (선방+실점)) → 환경 보정 → 그 시즌 후보의 '보정된' 선방률 평균 쪽으로
 슈팅 150개만큼 축소 → 점수 환산. 실제 선방률 평균을 쓰면 리그 환경 차이가 다시 들어오므로 쓰지 않는다."""
 
@@ -91,6 +93,17 @@ def std_save_rate(saves, conceded, gk_ovr, segments, std_att=STD_ATT):
     return (sv / shots) - env_shift(gk_ovr, segments, std_att), shots
 
 
+def level_adjusted(rate, base, level):
+    """[2026-12-14 신설, 신민용 확정: "같은 선방이라도 어디서 했냐에 따라 보정"] 선방률의 기준점(base) 초과분에만 리그
+    수준(0.5~1, 발롱도르와 같은 값 — 그 시즌 league_power ÷ 최고 리그)을 곱한다. 기준점 이하는 그대로(약한 리그라고
+    부진이 덜 깎이지 않게), 리그 수준을 모르면(None) 그대로. 발롱도르 생산성의 '기대 초과분 × 리그 수준'과 같은 원칙이다.
+    표준 환경 보정(env_shift)은 상대 공격진의 질로 선방률 자체를 고르게 하는 것이고, 이건 그 선방을 어느 무대에서 했는지의
+    가치다 — 같은 값을 두 번 곱하는 게 아니다."""
+    if rate is None or base is None or level is None or rate <= base:
+        return rate
+    return base + (rate - base) * max(0.0, min(1.0, level))
+
+
 def shrink_rates(entries, k=SHRINK_SHOTS):
     """entries: [{"std_rate": 표준 환경 선방률 또는 None, "shots": 슈팅}] — 같은 시즌 후보 전원.
     후보 평균 = 보정된 선방률(std_rate)의 슈팅 가중 평균. 각자 shrunk = (std_rate×슈팅 + 평균×k) / (슈팅 + k).
@@ -101,6 +114,7 @@ def shrink_rates(entries, k=SHRINK_SHOTS):
     for e in entries:
         r, s = e.get("std_rate"), e.get("shots") or 0
         e["shrunk"] = mean if (r is None or s <= 0) else (r * s + mean * k) / (s + k)
+        e["save_base"] = mean          # [2026-12-14] 리그 수준 보정 기준점(level_adjusted)
     return mean
 
 
@@ -140,7 +154,9 @@ def score(e):
     m = e.get("matches") or 0
     gcpm = (e.get("goals_conceded") or 0) / m if m else None
     cspm = (e.get("clean_sheets") or 0) / m if m else None
-    s_save = W_SAVE * band(e.get("shrunk"), *SAVE_BAND)
+    # [2026-12-14] 선방률 기준점(그 시즌 후보 평균) 초과분 × 리그 수준(league_level — 없으면 보정 없음)
+    e["shrunk_lv"] = level_adjusted(e.get("shrunk"), e.get("save_base"), e.get("league_level"))
+    s_save = W_SAVE * band(e["shrunk_lv"], *SAVE_BAND)
     s_gc = W_GC * band(gcpm, *GC_BAND) if gcpm is not None else 0.0
     s_cs = W_CS * band(cspm, *CS_BAND) if cspm is not None else 0.0
     s_team = W_TEAM * max(0.0, min(1.0, e.get("team_v") or 0.0))
@@ -155,7 +171,7 @@ def score(e):
 def sort_key(e):
     """최종 정렬 — 총점 → 축소된 표준 환경 선방률 → 경기당 실점(적을수록) → 선수 번호. DB 조회 순서와 무관."""
     gcpm = e.get("gc_per_match")
-    return (-e["total"], -(e.get("shrunk") or 0.0), gcpm if gcpm is not None else 99.0, e["player_id"])
+    return (-e["total"], -(e.get("shrunk_lv", e.get("shrunk")) or 0.0), gcpm if gcpm is not None else 99.0, e["player_id"])
 
 
 # ════════════════════════════════════════════════════════════════════════════════════════════════════════

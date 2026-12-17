@@ -511,21 +511,52 @@ def _rotation_decide(c, team_id, base_xi, slots, roster, ctx, opp_id, get_team_m
             "eligible_ids": elig, "key": key}
 
 
+def _form_outs(team_id, base, slots, roster, info):
+    """[2026-12-18 신설, 신민용 요청 — 부진 기용] 최근 폼이 나쁜 선발(골키퍼 포함)을 감독 성향에 따라 뺀다(form_rule.pick_out).
+    info(휴식 판정)에 "form_out" = [(빠지는 id, 이름)]를 싣고 뺀 id 집합을 돌려준다. 내 선수는 대상이 아니다
+    (내 벤치 판정은 game_engine._check_bench). 경기 성격과 무관 — 결승이라도 부진하면 뺄 수 있다."""
+    info["form_out"] = []
+    try:
+        import form_rule as _fr
+        from database import get_conn
+        c = get_conn()
+        try:
+            hist = _fr.history(c, str(team_id), info.get("year"))
+        finally:
+            c.close()
+        if not hist:
+            return set()
+        import formation_logic as _fl
+        base_ids = {q.get("id") for q in base if q}
+        roles = _fl.compute_squad_roles([(q["id"], q.get("position"), q.get("ovr"), q.get("age")) for q in roster
+                                         if q and isinstance(q.get("id"), int) and q["id"] >= 0],
+                                        {i for i in base_ids if isinstance(i, int) and i >= 0})
+        spare = [q for q in roster if q and q.get("id") not in base_ids and roles.get(q.get("id")) != "전력외"]
+        outs = _fr.pick_out(base, slots, spare, hist, info.get("manager_type"), info["key"],
+                            reserved=set(info["rest_ids"]))
+    except Exception as e:
+        print("부진 기용 판정 오류(건너뜀):", e)
+        return set()
+    info["form_out"] = [(q["id"], _fr.name_of(q)) for q, _b, _s in outs]
+    return {q["id"] for q, _b, _s in outs}
+
+
 def rotation_lineup(team_id, formation, ctx, opp_id):
-    """AI 팀의 이번 경기 선발·벤치(로테이션 반영). 반환 (lineup, bench, rotation_info).
-    휴식 0명이면 ai_lineup·select_bench와 같은 호출 그대로(비트 단위 동일)."""
+    """AI 팀의 이번 경기 선발·벤치(로테이션 + [2026-12-18] 부진 기용 반영). 반환 (lineup, bench, rotation_info).
+    휴식·부진 제외 0명이면 ai_lineup·select_bench와 같은 호출 그대로(비트 단위 동일)."""
     from constants import FORMATION_SLOTS
     from match_sim.match_flow import _fetch_roster, select_bench
     slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
     roster = [q for q in _fetch_roster(team_id) if player_available(q, ctx)]
     base = optimal_lineup(roster, formation)
     info = rotation_decide(team_id, base, slots, roster, ctx, opp_id)
-    if not info["rest_ids"]:
+    out_ids = set(info["rest_ids"]) | _form_outs(team_id, base, slots, roster, info)
+    if not out_ids:
         info["replaced"] = []
         lineup = ai_lineup(team_id, formation)
         return lineup, select_bench(team_id, lineup), info
     fresh = [_rot_clean(q) for q in roster]
-    pool, roles = _rot_pool(fresh, set(info["rest_ids"]), {q.get("id") for q in base if q}, slots)
+    pool, roles = _rot_pool(fresh, out_ids, {q.get("id") for q in base if q}, slots)
     lineup = optimal_lineup(pool, formation)
     base_ids = {q.get("id") for q in base if q}
     info["replaced"] = [(q.get("id"), roles.get(q.get("id"), "")) for q in lineup if q and q.get("id") not in base_ids]
@@ -536,18 +567,19 @@ def rotation_lineup(team_id, formation, ctx, opp_id):
 
 def rotation_my_start_lineup(team_id, slots, me, ctx, opp_id):
     """내가 선발인 내 팀 경기 — club_lineup_with_me 경로에 로테이션을 건다(나는 휴식·보호 후보가 아니고 항상 선발).
-    반환 (lineup, bench, rotation_info). 휴식 0명이면 예전 호출(club_lineup_with_me → select_bench(team_id, lineup))과 같다."""
+    반환 (lineup, bench, rotation_info). 휴식·부진 제외 0명이면 예전 호출(club_lineup_with_me → select_bench(team_id, lineup))과 같다."""
     from match_sim.match_flow import _fetch_roster, select_bench
     roster = [q for q in _fetch_roster(team_id) if player_available(q, ctx)]
     placed, _, _ = club_lineup_with_me(roster, slots, me, "start")
     base = list(placed)
     info = rotation_decide(team_id, base, slots, roster, ctx, opp_id)
-    if not info["rest_ids"]:
+    out_ids = set(info["rest_ids"]) | _form_outs(team_id, base, slots, roster, info)
+    if not out_ids:
         info["replaced"] = []
         return base, select_bench(team_id, base), info
     fresh = [_rot_clean(q) for q in roster]
     me2 = _rot_clean(me)
-    pool, roles = _rot_pool(fresh, set(info["rest_ids"]), {q.get("id") for q in base if q}, slots, keep=(me2,))
+    pool, roles = _rot_pool(fresh, out_ids, {q.get("id") for q in base if q}, slots, keep=(me2,))
     placed2, _, _ = club_lineup_with_me(pool, slots, me2, "start")
     lineup = list(placed2)
     base_ids = {q.get("id") for q in base if q}

@@ -60,7 +60,9 @@ _ROUND_DAY_OFFSET = 3   # 그 주의 4일째(수요일 격) — cup_engine(offse
 
 # [2026-10 신설, 신민용 확정: "L1e"] 상·하반기 분할(constants.LOWER_CUP_SPLIT_ENABLED 주석 참고).
 # 설정은 호출 시점의 constants에서 읽는다(테스트에서 바꿔 끼울 수 있게).
-_SPLIT_STAGE = {16: 0, 8: 1, 4: 2, 2: 3}   # 라운드 참가 팀 수 → 하반기 칸
+_SPLIT_STAGE = {16: 0, 8: 1, 4: 2, 2: 3}   # (예전 하반기 칸 — 2026-12부터 안 씀)
+# [2026-12] 라운드 참가 팀 수 → LOWER_CUP_FIRST_HALF_WEEKS에서 뒤로부터의 칸 번호
+_KO_SLOT_FROM_END = {2: 1, 4: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7}
 
 
 def lower_cup_split_enabled() -> bool:
@@ -73,6 +75,15 @@ def _split_week(n_teams, prev_week=None, is_po=False):
     예선 PO와 16강보다 큰 라운드는 상반기 주를 차례로, 16강 이하는 하반기 정해진 칸."""
     import constants as _C
     first, second = _C.LOWER_CUP_FIRST_HALF_WEEKS, _C.LOWER_CUP_SECOND_HALF_WEEKS
+    if not second:
+        # [2026-12 개편] 전부 상반기 — 본선은 라운드 크기로 고정 칸(결승이 항상 맨 끝 칸),
+        # 예선 PO는 첫 본선 라운드(n_teams 이하 가장 큰 2의 거듭제곱) 바로 앞 칸.
+        if is_po:
+            T = _cup_target_bracket_size(n_teams, cap=LOWER_CUP_BRACKET_CAP)
+            i = len(first) - _KO_SLOT_FROM_END.get(T, len(first)) - 1
+            return first[max(0, i)]
+        i = len(first) - _KO_SLOT_FROM_END.get(n_teams, len(first))
+        return first[max(0, i)]
     if not is_po and n_teams <= 16:
         return second[_SPLIT_STAGE[n_teams]]
     if prev_week in first:

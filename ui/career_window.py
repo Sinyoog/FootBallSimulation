@@ -166,6 +166,10 @@ def _is_personal_award(trophy):
 # [2026-09 신설, 신민용 요청: "커리어 기록 위에 연도 필터 — 기본은 전체,
 # 특정 연도 선택하면 그 해 기록만"] 탭마다 원본 데이터 모양이 달라서
 # (단발성 이벤트 vs 팀 재직 기간) 필터 함수를 용도별로 3개 나눈다.
+# [2026-12-14 신설, 신민용 확정] 카라바오컵(잉글랜드 리그컵) 표시색 — 세계 기록실·일정과 같은 값.
+_CARABAO_COLOR = "#008F5E"
+
+
 def _filter_by_year(rows, year, key="year"):
     """year=None(전체)이면 그대로, 아니면 row[key]==year인 것만. 트로피/
     개인수상/승강/A매치/컵·챔스류 매치(키는 종류마다 'year' 또는 't_year')
@@ -318,6 +322,13 @@ class CareerWindow(QDialog):
         self._cup_ms = cup_engine.get_my_cup_matches()
         from competition import lower_cup_engine
         self._lc_ms = lower_cup_engine.get_my_lower_cup_matches()
+        # [2026-12-14 신설, 신민용 확정: "선수 커리어에도 카라바오컵은 국내컵에 같이"] 카라바오컵 경기 —
+        # 컵대회 탭 안에 국내컵 경기와 함께(대회 칸은 #008F5E).
+        try:
+            from competition import carabao_engine
+            self._kb_ms = carabao_engine.get_my_carabao_matches()
+        except Exception:
+            self._kb_ms = []
 
         from competition import club_world_cup_engine
         self._cwc_ms = club_world_cup_engine.get_my_cwc_matches()
@@ -484,7 +495,7 @@ class CareerWindow(QDialog):
 
         ecl_ms = _filter_by_year(self._ecl_ms, year, key="t_year")
         self._tabs.addTab(self._champions_tab(ecl_ms, p, history_table="ecl_history",
-                                               label="컨퍼런스리그", icon="🥉", color="#20A464",
+                                               label="컨퍼런스리그", icon="🥉", color="#A3C940",
                                                year=year),
                            f"컨퍼런스 ({len(ecl_ms)})")
 
@@ -502,7 +513,9 @@ class CareerWindow(QDialog):
                            f"국내슈퍼컵 ({len(dsc_ms)})")
 
         cup_ms = _filter_by_year(self._cup_ms, year, key="t_year")
-        self._tabs.addTab(self._cup_tab(cup_ms, year=year), f"컵대회 ({len(cup_ms)})")
+        kb_ms = _filter_by_year(self._kb_ms, year)      # [2026-12-14] 카라바오컵(경기 dict의 연도 키는 "year")
+        self._tabs.addTab(self._cup_tab(cup_ms, year=year, kb_matches=kb_ms),
+                          f"컵대회 ({len(cup_ms) + len(kb_ms)})")
 
         lc_ms = _filter_by_year(self._lc_ms, year, key="t_year")
         self._tabs.addTab(self._lower_cup_tab(lc_ms, year=year), f"3부·4부컵 ({len(lc_ms)})")
@@ -1570,7 +1583,7 @@ class CareerWindow(QDialog):
         lay.addWidget(tbl)
         return w
 
-    def _cup_tab(self, matches, year=None):
+    def _cup_tab(self, matches, year=None, kb_matches=None):
         """[2026-07 신설] 국내 컵대회 경기별 기록: 기간/라운드/상대/스탯/평점/스코어/결과.
         cup_matches는 챔스처럼 슈팅·패스% 같은 세부 스탯이 없어(모듈 스코프가
         더 작다), 골/어시/선방/평점 중심으로 국제전·챔스와 같은 톤으로 보여준다."""
@@ -1595,6 +1608,29 @@ class CareerWindow(QDialog):
             hl.setWordWrap(True)
             lay.addWidget(hl)
 
+        # [2026-12-14 신설] 카라바오컵 — 해마다 마지막 경기 라운드로 성적 한 줄(#008F5E), 경기는 아래 표에 국내컵과 같이.
+        kb_matches = list(kb_matches or [])
+        if kb_matches:
+            _kb_last = {}
+            for _m in kb_matches:
+                _kb_last[_m["year"]] = _m
+            _kb_parts = []
+            for _y, _m in sorted(_kb_last.items()):
+                _won = str(_m.get("result") or "").startswith("승")
+                if _m.get("stage") == "결승":
+                    _txt = "우승" if _won else "준우승"
+                elif _won:
+                    _txt = f"{_m.get('stage')} 진행 중"
+                else:
+                    _txt = f"{_m.get('stage')} 탈락"
+                _kb_parts.append(f"{_y}년 {_m.get('comp') or '카라바오컵'} {_txt}")
+            kl = QLabel("🥤 " + "   ·   ".join(_kb_parts))
+            kl.setStyleSheet(f"color:{_CARABAO_COLOR};font-size:12px;font-weight:bold;padding:4px;")
+            kl.setWordWrap(True)
+            lay.addWidget(kl)
+        _kb_ids = {id(m) for m in kb_matches}
+        matches = sorted(list(matches) + kb_matches, key=lambda m: (m.get("year") or 0, m.get("week") or 0))
+
         if not matches:
             lay.addWidget(QLabel("컵대회 출전 기록 없음"))
             return w
@@ -1615,8 +1651,9 @@ class CareerWindow(QDialog):
             if _reason_label:
                 vals[3] = "—"; vals[4] = "—"; vals[5] = "—"; vals[6] = "—"
                 vals[7] = _reason_label
+            _is_kb = id(m) in _kb_ids      # [2026-12-14] 카라바오컵 경기 — 대회 칸을 #008F5E로
             for j, v in enumerate(vals):
-                self._set(tbl, i, j, v, color if j == len(vals) - 1 else None)
+                self._set(tbl, i, j, v, color if j == len(vals) - 1 else (_CARABAO_COLOR if (_is_kb and j == 1) else None))
         lay.addWidget(tbl)
         return w
     def _po_tab(self, matches, p):

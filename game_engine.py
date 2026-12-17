@@ -11,6 +11,7 @@ from competition import conference_engine
 from competition import continental_qualification
 from competition import cup_engine
 from competition import lower_cup_engine
+from competition import carabao_engine   # [2026-12-12 신설] 잉글랜드 리그컵(카라바오컵)
 from competition import club_world_cup_engine
 from competition import super_cup_engine
 from competition import domestic_super_cup_engine
@@ -124,6 +125,7 @@ def _invalidate_team_ovr_cache():
     _team_ovr_legacy_cache.clear()   # [⑦] 내 선수 판정용 예전 기준(스위치 켬일 때만 씀)
     _mgr_match_bonus_cache.clear()   # [2026-10 6번 ③] 감독 경기 보정도 같은 타이밍
     _league_prestige_cut_cache.clear()   # [2026-10 A-2 D] 리그 명문 보너스 감산 캐시(1부 여부가 승강으로 바뀜)
+    _GOAL_LEAGUE_REF_CACHE.clear()       # [2026-12-14] 올해의 골 OVR 기준(리그 평균) 캐시
     _league_ovr_cache.clear()
     _league_tier_cache.clear()
     _team_formation_cache.clear()
@@ -138,6 +140,7 @@ def _invalidate_team_ovr_cache():
     # import하고 있어 순환 임포트 걱정 없이 바로 호출 가능(cup_engine 쪽은
     # 반대 방향이라 함수 내부에서 game_engine을 지연 임포트하는 것과 대칭).
     cup_engine._invalidate_cup_engine_caches()
+    carabao_engine.invalidate_caches()   # [2026-12-12] 유럽 출전팀 예측·참가팀 캐시
 
     # [2026-09 신설] 국가대표 실제 스쿼드 평균 OVR 캐시(intl_engine.
     # _real_squad_ovr_cache)도 같은 타이밍(시즌전환·리맵)에 비운다 —
@@ -648,6 +651,7 @@ def _week_intl_cl_day(week: int, p: dict, st: dict = None) -> int:
         if cur_year:
             _d_lo, _d_hi = week_start - DAYS_PER_WEEK, week_start + 2 * DAYS_PER_WEEK - 1
             for _mt, _tt in (("lower_cup_matches", "lower_cup_tournaments"),
+                             ("carabao_matches", "carabao_tournaments"),   # [2026-12-12]
                              ("sc_matches", "sc_tournaments"),
                              ("domestic_sc_matches", "domestic_sc_tournaments"),
                              ("cwc_matches", "cwc_tournaments"),
@@ -2566,6 +2570,8 @@ def _advance_days_impl(schedule: list, progress_cb=None):
                 domestic_super_cup_engine.sim_my_domestic_sc_match_as_ai(week, p, reason="injury", day=day)
             elif isinstance(detail, dict) and detail.get("lower_cup"):
                 lower_cup_engine.sim_my_lower_cup_match_as_ai(week, p, reason="injury", day=day)
+            elif isinstance(detail, dict) and detail.get("carabao"):
+                carabao_engine.sim_my_carabao_match_as_ai(week, p, reason="injury", day=day)
             elif isinstance(detail, dict) and detail.get("cwc"):
                 club_world_cup_engine.sim_my_cwc_match_as_ai(week, p, reason="injury", day=day)
             elif isinstance(detail, dict) and detail.get("po"):
@@ -2595,6 +2601,8 @@ def _advance_days_impl(schedule: list, progress_cb=None):
                     cup_engine.sim_my_cup_match_as_ai(week, p, reason="injury", day=day)
                 elif lower_cup_engine.get_my_lower_cup_match(week, day=day, p=p):
                     lower_cup_engine.sim_my_lower_cup_match_as_ai(week, p, reason="injury", day=day)
+                elif carabao_engine.get_my_carabao_match(week, day=day, p=p):
+                    carabao_engine.sim_my_carabao_match_as_ai(week, p, reason="injury", day=day)
                 elif club_world_cup_engine.get_my_cwc_match(week, day=day, p=p):
                     club_world_cup_engine.sim_my_cwc_match_as_ai(week, p, reason="injury", day=day)
                 elif promotion_playoff_engine.get_my_po_match(week, day=day, p=p):
@@ -2621,6 +2629,8 @@ def _advance_days_impl(schedule: list, progress_cb=None):
                 domestic_super_cup_engine.simulate_my_domestic_sc_match(week, p, day=day)
             elif isinstance(detail, dict) and detail.get("lower_cup"):
                 lower_cup_engine.simulate_my_lower_cup_match(week, p, day=day)
+            elif isinstance(detail, dict) and detail.get("carabao"):
+                carabao_engine.simulate_my_carabao_match(week, p, day=day)
             elif isinstance(detail, dict) and detail.get("cwc"):
                 club_world_cup_engine.simulate_my_cwc_match(week, p, day=day)
             elif isinstance(detail, dict) and detail.get("po"):
@@ -2644,6 +2654,7 @@ def _advance_days_impl(schedule: list, progress_cb=None):
             dscm = domestic_super_cup_engine.get_my_domestic_sc_match(week, day=day, p=p)
             cu = cup_engine.get_my_cup_match(week, day=day, p=p) if day == _intl_cl_day else None
             lc = lower_cup_engine.get_my_lower_cup_match(week, day=day, p=p)
+            kb = carabao_engine.get_my_carabao_match(week, day=day, p=p)   # [2026-12-12] 카라바오컵
             cw = club_world_cup_engine.get_my_cwc_match(week, day=day, p=p)
             po = promotion_playoff_engine.get_my_po_match(week, day=day, p=p)
             if im:
@@ -2670,6 +2681,9 @@ def _advance_days_impl(schedule: list, progress_cb=None):
             elif lc:
                 _had_match = True
                 lower_cup_engine.simulate_my_lower_cup_match(week, p, day=day)
+            elif kb:
+                _had_match = True
+                carabao_engine.simulate_my_carabao_match(week, p, day=day)
             elif cw:
                 _had_match = True
                 club_world_cup_engine.simulate_my_cwc_match(week, p, day=day)
@@ -2832,6 +2846,7 @@ def _advance_days_impl(schedule: list, progress_cb=None):
             _pw_t3 = _time_mod.perf_counter()
             cup_engine.process_cup_week(week)
             lower_cup_engine.process_lower_cup_week(week)
+            carabao_engine.process_carabao_week(week)   # [2026-12-12] 카라바오컵
             # [2026-09 신설] 국내 슈퍼컵 — cup_engine/lower_cup_engine과 동일한
             # 이유로 그 주 마지막 날에만 부른다(day 자체는 스케줄 표시용,
             # 실제 시뮬레이션은 "그 주까지 온 미완료 경기"를 주 단위로
@@ -3253,6 +3268,19 @@ _LEAGUE_OVR_CURVE = None
 # 검증: S2(3시드×10시즌, 경기 약 600만) + S3(실제 엔진 2시즌 40만 경기가 S2 후보와 경기별 일치).
 # ==============================================================
 _LEAGUE_PRESTIGE_WEIGHT = 0.5
+# [2026-12-14 신민용 확정 — 리그 명문 가산 국가별 ×0.5] 3등급 명문이 여럿인 리그(잉글랜드 4팀·이탈리아 3팀)는
+# 명문끼리 가산을 같이 받아 3등급 우승이 거의 100%(2등급·그 밖 0%)였다. 두 나라 1부 리그만 위 p를 절반(0.25)으로
+# 낮춘다(3등급 +2.5 → +1.25). 라리가·분데스리가·리그앙과 영입 단계 명문 보정, 컵·대륙 대회는 그대로.
+# 검증: 같은 시드 11시즌 headless(현행/×0.5/×0.25) — ×0.5에서 세리에 A 실제 우승 3등급 91%·2등급 9%(현실 88/12),
+# 프리미어리그 3등급 91%·2등급 9%(현행 100/0), 등급별 선수단 OVR·OVR 88+ 영입은 변화 없음. ×0.25는 1등급 우승이
+# 나와(피오렌티나) 이변 과다로 기각.
+_LEAGUE_PRESTIGE_WEIGHT_BY_COUNTRY = {"잉글랜드": 0.25, "이탈리아": 0.25}
+
+
+def _league_prestige_weight(country_name):
+    """1부 리그 경기에 반영하는 명문 보너스 비율 p — 팀 국적 기준, 국가별 예외가 없으면 _LEAGUE_PRESTIGE_WEIGHT.
+    AI 리그 경기(_league_prestige_cut)와 내 팀 리그 경기(tactical_engine.club_match_strength_extra)가 같이 쓴다."""
+    return _LEAGUE_PRESTIGE_WEIGHT_BY_COUNTRY.get(country_name, _LEAGUE_PRESTIGE_WEIGHT)
 _LEAGUE_LOW_SLOPE = 1.25
 _LEAGUE_DIFF_COEF = 0.030
 _LEAGUE_DRAW_COEF = 0.011 * _LEAGUE_DIFF_COEF / 0.025
@@ -3289,7 +3317,7 @@ def _league_prestige_cut(c, team_id):
             from constants import PRESTIGE_LEVEL_MATCH_BONUS
             lvl = prestige_level(r["cname"], r["tname"])
             if lvl:
-                v = (1.0 - _LEAGUE_PRESTIGE_WEIGHT) * PRESTIGE_LEVEL_MATCH_BONUS.get(lvl, 0.0)
+                v = (1.0 - _league_prestige_weight(r["cname"])) * PRESTIGE_LEVEL_MATCH_BONUS.get(lvl, 0.0)
         _league_prestige_cut_cache[team_id] = v
     return v
 
@@ -6004,12 +6032,12 @@ def _pending_transfer_bench_mult(p) -> float:
     return min(2.2, mult)
 
 
-def _check_bench(p, team_avg_ovr=None, club_match=False):
+def _check_bench(p, team_avg_ovr=None, club_match=False, nat_form=None):
     """벤치 판정 — 확률은 my_bench_prob_parts(아래), 난수는 예전과 같이 1개."""
-    return random.random() < my_bench_prob_parts(p, team_avg_ovr, club_match)["prob"]
+    return random.random() < my_bench_prob_parts(p, team_avg_ovr, club_match, nat_form)["prob"]
 
 
-def my_bench_prob_parts(p, team_avg_ovr=None, club_match=False):
+def my_bench_prob_parts(p, team_avg_ovr=None, club_match=False, nat_form=None):
     """[2026-12-11 분리 — 확률 계산만, 난수 없음] 예전 _check_bench 본문. 반환 dict:
     pre = 폼 가산 전 확률(격차·관계·역할·성향·예약·임대 보정까지), form_add = A 기본 폼 가산, form_mult = 감독 성향 배율,
     form_eff = form_add × form_mult, prob = min(0.95, max(0, pre + form_eff)). 검증에서 관계 변화(pre)와 폼 효과(form_eff)를
@@ -6077,6 +6105,11 @@ def my_bench_prob_parts(p, team_avg_ovr=None, club_match=False):
         form_add = my_form_bench_add(p)[0]
         form_mult = my_form_manager_mult(p)
         base += form_add * form_mult
+    elif nat_form:
+        # [2026-12-18 신민용 요청] 국가대표 — 그 대회에서 아주 못할 때만(constants.NAT_FORM_BENCH_ADD). 성향은 대표팀 감독.
+        form_add = float(nat_form.get("add") or 0.0)
+        form_mult = my_form_manager_mult({"manager_type": nat_form.get("manager_type"), "age": p.get("age")})
+        base += form_add * form_mult
 
     return {"pre": pre, "form_add": form_add, "form_mult": form_mult, "form_eff": form_add * form_mult,
             "prob": min(0.95, max(0.0, base))}
@@ -6104,8 +6137,11 @@ def my_form_bench_add(p):
     지금 클럽의 최근 기록 경기(match_details — 리그·컵·대륙 대회 등, 국가대표 제외) MY_FORM_TEAM_WINDOW개 안에서
     내가 출전한(평점 있음 — 선발·교체 모두) 경기가 MY_FORM_MIN_APPS 미만이면 (0.0, None, n). 아니면 그중 최근
     MY_FORM_MAX_APPS경기의 (내 평점 − 같은 경기 우리 팀 선발(나 제외) 평균 평점) 평균으로 MY_FORM_BENCH_ADD 가산.
+    [2026-12-18 신민용 요청 — 골키퍼 문제] 골키퍼 평점 보정(MY_FORM_GK_BASE)을 더하고, MY_FORM_MIN_MINUTES분 미만 교체 출전은
+    폼 판정에서 뺀다(출전 시간 기록이 없는 예전 경기는 그대로 센다).
     읽기 전용, 난수 없음."""
-    from constants import MY_FORM_BENCH_ADD, MY_FORM_MAX_APPS, MY_FORM_MIN_APPS, MY_FORM_TEAM_WINDOW
+    from constants import (MY_FORM_BENCH_ADD, MY_FORM_MAX_APPS, MY_FORM_MIN_APPS, MY_FORM_TEAM_WINDOW,
+                           MY_FORM_GK_BASE, MY_FORM_MIN_MINUTES)
     tid = (p or {}).get("current_team_id") or 0
     if not tid:
         return 0.0, None, 0
@@ -6138,11 +6174,13 @@ def my_form_bench_add(p):
         me = next((x for x in side if x.get("id") == -1), None)
         if not me or me.get("rating") is None:
             continue
+        if me.get("started") is False and me.get("minutes") is not None and me["minutes"] < MY_FORM_MIN_MINUTES:
+            continue
         mates = [x.get("rating") for x in side
                  if x.get("id") != -1 and x.get("started") and x.get("rating") is not None]
         if not mates:
             continue
-        diffs.append(float(me["rating"]) - sum(mates) / len(mates))
+        diffs.append(float(me["rating"]) - sum(mates) / len(mates) + (MY_FORM_GK_BASE if me.get("is_gk") else 0.0))
     if len(diffs) < MY_FORM_MIN_APPS:
         return 0.0, None, len(diffs)
     use = diffs[:MY_FORM_MAX_APPS]
@@ -8618,6 +8656,16 @@ def _save_match_detail(p, week, comp_name, is_home, home_name, away_name,
         # [2026-12 신설] 이 경기 중 부상(리그 경기만 발생) — {"name","tier","days"} 또는 None
         "my_injury": (match_extra or {}).get("my_injury"),
     }
+    # [2026-12-18 신민용 요청 — 부진 기용] 이 경기에서 부진으로 선발에서 뺀 AI 선수(경기 상세·기록 복사의 한 줄)
+    if real_ctx:
+        try:
+            import form_rule as _fr
+            _fn = _fr.pop_note(real_ctx.get("home"), real_ctx.get("away"))
+            if _fn:
+                payload["lineup_notes"] = [f"{_nm} 부진으로 선발 제외: " + ", ".join(_fn[_sd])
+                                           for _sd, _nm in (("home", home_name), ("away", away_name)) if _fn.get(_sd)]
+        except Exception as _fne:
+            print("부진 기용 문구 오류(건너뜀):", _fne)
     # [2026-10 신설, 신민용 확정] 내 경기의 AI 선수 실측 기록 — 시즌·대회 기록과 개인상이 추정치 대신 쓴다
     # (real_stats 모듈 docstring 참고). 경기 상세에 저장되는 player_ratings와 같은 값이다.
     if real_ctx and player_ratings:
@@ -9482,20 +9530,55 @@ def _cup_plan_for(season, year):
     plan = _CUP_PLAN_CACHE.get(key)
     if plan is None:
         from competition.cup_plan import predict_cup_plan
-        plan = _CUP_PLAN_CACHE[key] = predict_cup_plan()
+        plan = _CUP_PLAN_CACHE[key] = predict_cup_plan(season, year)   # [2026-12-12] 챔스 참가팀 예측에 필요
     return plan
 
 
-def _league_schedule_day_check(n, legs, off, week_weights, year=None):
+def _league_start_day_for(league_id):
+    """[2026-12-13 신설 — 카라바오컵 최종 설계 1번] 그 리그의 시작일(constants.league_start_day — 나라·부수 표).
+    리그 일정 생성·컵 주 완화 계산·일정 검사가 모두 이 값을 쓴다. 조회 실패면 기본 22일."""
+    from constants import league_start_day as _lsd
+    try:
+        conn = get_conn()
+        try:
+            r = conn.execute("SELECT c.name, l.tier FROM leagues l LEFT JOIN countries c ON c.id=l.country_id "
+                             "WHERE l.id=?", (league_id,)).fetchone()
+        finally:
+            conn.close()
+    except Exception:
+        r = None
+    return _lsd(r[0], r[1]) if r else CLUB_SEASON_START_DAY
+
+
+def league_first_week(league_id):
+    """[2026-12-13 6번] 그 리그의 개막 주(잉글랜드 1부 3, 나머지 4) — 기록 조회 범위·화면 시즌 표시용."""
+    return day_to_week(_league_start_day_for(league_id)) if league_id else FIRST_HALF_START
+
+
+def earliest_league_start_week():
+    """[2026-12-13 6번] 가장 이른 리그 개막 주(나라·부수 시작일 표 기준, 표가 비면 4주)."""
+    from constants import LEAGUE_START_DAY_BY_COUNTRY_TIER as _T
+    return min([FIRST_HALF_START] + [day_to_week(d) for d in _T.values()])
+
+
+def my_league_first_week(p=None):
+    """[2026-12-13 6번] 내 선수 소속 리그의 개막 주 — 소속이 없으면 4주."""
+    p = p if p is not None else get_player()
+    return league_first_week((p or {}).get("current_league_id") or 0)
+
+
+def _league_schedule_day_check(n, legs, off, week_weights, year=None, start_day=None):
     """_build_league_schedule_rows와 같은 공식으로 이 리그의 실제 경기일을 계산해
     (팀별 최소 날짜 차이, 마지막 경기일, 한 팀 한 주 최대 리그 경기 수)를 돌려준다.
-    홈/원정 추첨과 무관한 날짜만 쓰므로 난수를 소비하지 않는다."""
+    홈/원정 추첨과 무관한 날짜만 쓰므로 난수를 소비하지 않는다.
+    start_day: 그 리그의 시작일([2026-12-13] _league_start_day_for — None이면 기본 22일)."""
     import collections
     rounds = generate_round_robin(n)
     n_rounds = len(rounds)
     single = (legs == 1)
     n_cycles = max(1, legs // 2) if not single else 1
-    windows = season_cycle_windows(n_cycles, week_weights=week_weights, year=year)   # [2026-10] 그 해 A매치 금지 구간
+    windows = season_cycle_windows(n_cycles, week_weights=week_weights, year=year,
+                                   start_day=start_day)   # [2026-10] 그 해 A매치 금지 구간 · [2026-12-13] 리그 시작일
     days = collections.defaultdict(list)
     for cyc, (h1s, h1e, h2s, h2e) in enumerate(windows):
         is_last_cycle = (cyc == n_cycles - 1)
@@ -9540,9 +9623,17 @@ def _league_cup_week_weights(league_id, n, legs, off, season, year):
     row = conn.execute("SELECT tier, country_id FROM leagues WHERE id=?", (league_id,)).fetchone()
     conn.close()
     tier, cid = (row[0], row[1]) if row else (None, None)
+    _start = _league_start_day_for(league_id)   # [2026-12-13] 리그 시작일 — 일정 생성과 같은 값으로 검사
     plan = _cup_plan_for(season, year).get(str(cid), {})
     dom = tier in plan.get("dom_tiers", [])
     low = tier in plan.get("low_tiers", [])
+    _cbw = [int(w) for w, ts in (plan.get("carabao_week_tiers") or {}).items() if tier in ts]
+    cb = bool(_cbw)
+    # [2026-12-13 실험 B안(나), 신민용 승인 — 테스트 사본] 부수·주별 가중치 표(없으면 예전처럼 공통 wd)
+    _cbwt = {int(w): float(tw[str(tier)]) for w, tw in (plan.get("carabao_week_weights") or {}).items()
+             if str(tier) in tw}
+    # [2026-12-13 최종 설계 3번] 나라·부수·주별 추가 가중치(카라바오 주가 아닌 주 — constants.LEAGUE_EXTRA_WEEK_WEIGHTS)
+    _xwt = {int(w): float(v) for w, v in ((plan.get("extra_week_weights") or {}).get(str(tier)) or {}).items()}
     step, chosen, ok, res = 0, None, False, None
     while True:
         wd = min(1.0, round(_C.LEAGUE_CUP_RELIEF_W_DOM + _C.LEAGUE_CUP_RELIEF_STEP * step, 2))
@@ -9560,18 +9651,33 @@ def _league_cup_week_weights(league_id, n, legs, off, season, year):
         if low:
             for w in plan.get("low_weeks", []):
                 m[w] = min(m.get(w, 1.0), wl)
-        res = _league_schedule_day_check(n, legs, off, m, year)
+        # [2026-12-13 최종 설계 3번, 신민용 확정] 표 값(카라바오컵·추가 가중치)은 그 값에서 시작해 단계마다 공통 단계값과
+        # 같은 폭(STEP)만큼 올린다 — 예전 max(표 값, wd)는 0단계부터 0.1을 wd(0.5)로 덮어 써서 1부 0.1이 적용되지 않았다.
+        # 표 값이 wd 이상인 (나)의 값(0.5·0.65·0.8)은 0단계에서 예전과 같다(잉글랜드 1~6부는 0단계에서 리그 조건 성립).
+        _up = round(_C.LEAGUE_CUP_RELIEF_STEP * step, 2)
+        _tab = []   # 이번 단계 표 값(끝 조건 판정용)
+        if cb:
+            # [2026-12-12 신설, 신민용 확정] 카라바오컵 라운드 주 — 그 주에 뛰는 잉글랜드 부수 전체(탈락 여부 무관)
+            for w in _cbw:
+                v = min(1.0, round(_cbwt[w] + _up, 2)) if w in _cbwt else wd
+                _tab.append(v)
+                m[w] = min(m.get(w, 1.0), v)
+        for w, xv in _xwt.items():
+            v = min(1.0, round(xv + _up, 2))
+            _tab.append(v)
+            m[w] = min(m.get(w, 1.0), v)
+        res = _league_schedule_day_check(n, legs, off, m, year, start_day=_start)
         if (res[0] >= MIN_MATCH_DAY_GAP and res[1] <= CLUB_SEASON_END_DAY
                 and res[2] <= _C.LEAGUE_MAX_MATCHES_PER_WEEK):
             chosen, ok = m, True
             break
-        if wd >= 1.0 and wl >= 1.0:
+        if wd >= 1.0 and wl >= 1.0 and all(v >= 1.0 for v in _tab):
             chosen = m
             break
         step += 1
     LEAGUE_CUP_RELIEF_LOG.append(dict(league=league_id, year=year, n=n, legs=legs, off=off, w=(wd, wl),
                                       gap=res[0], last=res[1], max_wk=res[2], ok=ok,
-                                      tier=tier, cid=cid, dom=dom, low=low))
+                                      tier=tier, cid=cid, dom=dom, low=low, cb=cb, start=_start))
     if not ok:
         print(f"[LEAGUE-RELIEF] 리그 {league_id}({n}팀) {year}: 완화 조건을 못 맞춰 완화 없이 생성 "
               f"(최소 간격 {res[0]}, 마지막 {res[1]}일, 한 주 최대 {res[2]})", flush=True)
@@ -9623,7 +9729,9 @@ def _build_league_schedule_rows(league_id, tids, season, year, existing_matches,
     # [2026-10 신설] 리그별 컵 주 완화 — 꺼져 있거나 미리보기(first_half_only)면 None.
     _week_weights = (None if first_half_only
                      else _league_cup_week_weights(league_id, n, legs, _lg_off, season, year))
-    windows = season_cycle_windows(n_cycles, week_weights=_week_weights, year=year)   # [2026-10] 그 해 A매치 금지 구간
+    # [2026-12-13 카라바오컵 최종 설계 1번] 나라·부수별 리그 시작일(잉글랜드 1부 15일) — 완화 계산과 같은 값
+    windows = season_cycle_windows(n_cycles, week_weights=_week_weights, year=year,
+                                   start_day=_league_start_day_for(league_id))   # [2026-10] 그 해 A매치 금지 구간
 
     new_rows = []
     leg_home = {}   # (cyc,rd,hi,ai) -> 그 사이클 1다리에서 실제 홈이었던 team_id
@@ -11331,7 +11439,10 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
     # 들어갔는지)을 이미 반영한 뒤이므로, 그래도 여전히 안 채워진 자리만
     # AI 유망주로 강제 보충해 26명을 맞춘다. ai_lifecycle._roll_offer_
     # vacancy_teams/_fill_offer_vacancies 참고.
-    if new_week == FIRST_HALF_START:
+    # [2026-12-13 카라바오컵 최종 설계 6번] 마감 시점을 4주차 → 가장 이른 리그 개막 주(잉글랜드 1부 3주차)로 당긴다 —
+    # 3주차에 리그를 시작하는 팀이 빈자리(25명)인 채로 경기하지 않게. 오퍼(1주차)·내 선수 이동(2주차)은 그 전에 끝나므로
+    # 마감 대상·내용은 예전과 같다(시점만 한 주 빠름, 전 리그 공통). 3·4부컵 개막은 아래 4주차 그대로.
+    if new_week == earliest_league_start_week():
         try:   # [2026-12-06 MYV_CALLUP_RESERVE] 쓰지 않은 콜업 예약 정리 — 비워 둔 자리는 바로 아래 마감 보충이 채운다
             import my_youth as _MYV_cr
             _MYV_cr.clear_callup_reserve()
@@ -11342,6 +11453,7 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
             _fill_offer_vacancies(new_year)
         except Exception as _e:
             add_log(f"⚠ 강팀 오퍼 빈자리 마감 보충 오류: {_e}", "event", new_year, new_week)
+    if new_week == FIRST_HALF_START:
         # [2026-10 신설, 신민용 확정: "L1e"] 3·4부컵 상·하반기 분할이면 승강 직후인 이 시점에
         # 개막한다(참가 부수·팀 명단은 하반기 개막 때와 같다 — 승강은 시즌 끝에만 일어남).
         if lower_cup_engine.lower_cup_split_enabled():
@@ -11670,6 +11782,11 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
             cup_engine.start_domestic_cup(new_year, new_season)
         except Exception as e:
             add_log(f"⚠ 컵대회 생성 오류: {e}", "event")
+        # [2026-12-12 신설] 카라바오컵(잉글랜드 1~4부) — 국내컵과 같은 주에 개막, 첫 경기는 6주(예비 라운드)
+        try:
+            carabao_engine.start_carabao_cup(new_year, new_season)
+        except Exception as e:
+            add_log(f"⚠ 카라바오컵 생성 오류: {e}", "event")
 
     # 새 시즌 시작(1주차 진입 시 1회) 내 리그 + 인접 리그 일정 생성
     # generate_season_schedule는 멱등하지만, 1주차에만 호출해 불필요한 중복 조회 방지
@@ -16791,11 +16908,12 @@ def _get_golden_boy_candidates(c, year, continent="유럽", league_grades=_GOLDE
 # ══════════════════════════════════════════════════════════════
 _GERD_MULLER_AWARD = "게르트 뮐러상"
 _GERD_MULLER_TOP_N = 10
-_GM_CUP_COMPS = ("cup", "lower_cup", "dsc")
+_GM_CUP_COMPS = ("cup", "lower_cup", "dsc", "carabao")   # [2026-12-14 신민용 확정] 카라바오컵 골도 "컵" 칸
 _GM_CONT_COMPS = ("cl", "sc", "cwc")
 _GM_MY_CLUB_TABLES = (
     ("cup_matches", "cup_tournaments", "cup"), ("lower_cup_matches", "lower_cup_tournaments", "cup"),
     ("domestic_sc_matches", "domestic_sc_tournaments", "cup"),
+    ("carabao_matches", "carabao_tournaments", "cup"),     # [2026-12-14] 카라바오컵(잉글랜드 리그컵)
     ("cl_matches", "cl_tournaments", "cont"), ("el_matches", "el_tournaments", "cont"),
     ("ecl_matches", "ecl_tournaments", "cont"), ("sc_matches", "sc_tournaments", "cont"),
     ("cwc_matches", "cwc_tournaments", "cont"),
@@ -17851,6 +17969,7 @@ _COMP_MATCH_TABLES = {
     "cwc": (("cwc_matches", "cwc_tournaments"),),
     "lower_cup": (("lower_cup_matches", "lower_cup_tournaments"),),
     "dsc": (("domestic_sc_matches", "domestic_sc_tournaments"),),
+    "carabao": (("carabao_matches", "carabao_tournaments"),),   # [2026-12-14] 카라바오컵(잉글랜드 리그컵)
 }
 
 
@@ -18942,6 +19061,14 @@ def _yashin_inputs(c, year, gk_cands):
         lid = team_lg.get(tid)
         return [att[t] for t in lg_teams.get(lid, ()) if t != tid and att.get(t) is not None]
 
+    # [2026-12-14 신설, 신민용 확정] 선방률 리그 수준 보정(yashin_award.level_adjusted) — 발롱도르와 같은 리그 수준
+    # (_ballon_league_ctx: 그 시즌 발표된 league_power ÷ 최고 리그, 하한 0.5). 시즌 중 이적 GK는 구간별 받은 슈팅 가중.
+    _lctx = _ballon_league_ctx(c, year)
+
+    def _lvl(tid):
+        k = _lctx.get(tid)
+        return k.get("level") if k else None
+
     for cd in gk_cands:
         pid, tid = cd["player_id"], cd["team_id"]
         me = pid == _SIA_MY_PLAYER_ID
@@ -18952,6 +19079,12 @@ def _yashin_inputs(c, year, gk_cands):
         else:
             segs = [(1, opp_atts(tid))]
         cd["yashin_ovr"] = ovr
+        if ps and len(ps) > 1:
+            _lw = [((sh if sh > 0 else m), _lvl(t)) for _h, t, m, sh in ps if _lvl(t) is not None]
+            _tw = sum(w for w, _l in _lw)
+            cd["league_level"] = (sum(w * l for w, l in _lw) / _tw) if _tw > 0 else _lvl(tid)
+        else:
+            cd["league_level"] = _lvl(tid)
         cd["std_rate"], cd["shots"] = _Y.std_save_rate(cd.get("saves"), cd.get("goals_conceded"), ovr, segs)
         cd["env_shift"] = _Y.env_shift(ovr, segs)
         cd["share"] = (cd.get("matches") or 0) / float(tlm.get(tid) or 38)
@@ -18985,7 +19118,11 @@ def _yashin_inputs(c, year, gk_cands):
         cd["cont_stage"] = _YASHIN_CONT_STAGE_MAP.get(st_lab) if st_lab else None
         cd["cont_wp"] = (max(0.0, _CLUB_COMP_WEIGHT.get((cont, tier), 0.0))
                          * max(0.0, min(1.0, (cl_m or 0) / float(cl_n.get(cl_tid) or 1))))
-        cd["team_v"] = _Y.team_value(lv, cv, ov)
+        # [2026-12-14 신설, 신민용 확정] 야신상 팀 성적의 리그 몫에만 리그 수준(발롱도르와 같은 값, 시즌을 마친 팀 기준)을
+        # 곱한다 — 약한 리그 우승 = 5대 리그 우승이 되지 않게. 국내컵·대륙대회 몫, 실점·클린시트는 그대로. 리그 수준을
+        # 모르면 1.0(예전과 같음). team_parts(발롱 입력이 국내컵·대륙대회 몫을 가져다 쓴다)는 예전 값 그대로 남긴다.
+        _tl = _lvl(tid)
+        cd["team_v"] = _Y.team_value(lv * (_tl if _tl is not None else 1.0), cv, ov)
         cd["team_parts"] = (round(lv, 4), round(cv, 4), round(ov, 4))
         # ⑤ 국제대회 — 월드컵·자기 대륙컵 중 높은 쪽
         best = 0.0
@@ -19239,6 +19376,23 @@ def _ballon_my_comps(c, year):
     return comps
 
 
+def _ballon_solo_prestige(c, country, team_id):
+    """[2026-12-14 신설, 신민용 확정] 발롱도르 원톱 명문 리그 보정 대상인가 — 5대 리그 중 명문 3등급 구단이 하나뿐인
+    나라(data.prestige_clubs.PRESTIGE_TEAMS — 지금은 독일 바이에른 · 프랑스 PSG)의 그 구단. teams.name(원본 이름 —
+    사용자 이름 변경은 별도 표)으로 등급표를 찾는다. 리그 성적에만 쓴다(ballon_award.bd_club_value)."""
+    if not country or not team_id:
+        return False
+    import ballon_award as _B
+    if country not in _B.TOP1_BIG5:
+        return False
+    from data.prestige_clubs import PRESTIGE_TEAMS
+    lv3 = PRESTIGE_TEAMS.get(country, {}).get(3) or set()
+    if len(lv3) != 1:
+        return False
+    r = c.execute("SELECT name FROM teams WHERE id=?", (team_id,)).fetchone()
+    return bool(r) and r[0] in lv3
+
+
 def _ballon_inputs(c, year, candidates, initial_first_season=True, youth=False):
     """_get_ballon_candidates 후보(감쇠 전) → ballon_award 입력 리스트(후보 순서 그대로). candidates는 바꾸지 않는다.
     출전 비율·소속팀 컵/대륙 단계·국제대회 성적·GK 표준 환경 선방률·시즌 시작 OVR은 _yashin_inputs(야신상과 같은
@@ -19330,7 +19484,10 @@ def _ballon_inputs(c, year, candidates, initial_first_season=True, youth=False):
              "team_attack": k.get("attack", 1.0), "nationality": x.get("nationality"),
              "saves": x.get("saves"), "goals_conceded": x.get("goals_conceded"),
              # [2026-11-16] 발롱도르 상위 3명 경쟁(ballon_award.contest_top3) 입력 — 채점에는 안 쓴다.
-             "cont_stage": x.get("cont_stage"), "cont_wp": x.get("cont_wp")}
+             # [2026-12-14] 발롱도르 클럽 성과(ballon_award.bd_club_value)도 이 둘을 쓴다.
+             "cont_stage": x.get("cont_stage"), "cont_wp": x.get("cont_wp"),
+             # [2026-12-14] 원톱 명문 리그 보정 입력(ballon_award.BD_SOLO_PRESTIGE_MULT)
+             "solo_prestige": _ballon_solo_prestige(c, lg_country.get(lid), tid)}
         grp = _ballon_pos_group(e["position"])
         if x["player_id"] == _SIA_MY_PLAYER_ID:
             if my_comps is None:
@@ -19488,6 +19645,8 @@ def _ballon_top1_gate_info(c, year, top):
     # [2026-11-15 신설] D 경로 — 시즌 리그 최종 순위(_yashin_league_ranks: 승점 → 득실 → 팀 id)와 리그 나라.
     lranks = _yashin_league_ranks(c, year)
     lcountry = dict(c.execute("SELECT l.id, cn.name FROM leagues l JOIN countries cn ON cn.id = l.country_id").fetchall())
+    # [2026-12-14] 유럽 밖 리그 소속 1위 자격(ballon_award._top1_paths_non_europe)용 — 리그 나라의 대륙
+    lcont = dict(c.execute("SELECT l.id, cn.continent FROM leagues l JOIN countries cn ON cn.id = l.country_id").fetchall())
     tour_aw = {}
     for t in tours:
         nm = t[2]
@@ -19543,10 +19702,14 @@ def _ballon_top1_gate_info(c, year, top):
             got = {a for (a,) in c.execute(
                 "SELECT award_type FROM season_individual_awards WHERE year=? AND player_id=? AND rank=1 "
                 "AND award_type IN (?, ?)", (year, pid, mvp_k, sc_k)).fetchall()}
+            # [2026-12-14] 핵심 활약 — 발롱 국대 개인 활약 입력(bd_intl, 같은 대회 줄)이 4강 이상 팀 주전 중앙값을 넘는가
+            _row = next((r for r in (x.get("bd_intl") or ()) if r.get("name") == _nm), None)
             ii.append({"name": _nm, "stage": stage.get(country), "apps": apps, "n": max(n.values()) if n else 0,
-                       "mvp": mvp_k in got, "scorer": sc_k in got})
+                       "mvp": mvp_k in got, "scorer": sc_k in got, "core": _B.intl_core(_row)})
         g["intl"] = ii
         lid = lmap.get(tid)
+        # [2026-12-14] 유럽 밖 리그 소속이면 1위 자격은 국가대표 경로(핵심 활약)만 — 리그를 모르면 예전 규칙 그대로(None)
+        g["europe_league"] = (lcont.get(lid) == "유럽") if lid is not None and lcont.get(lid) else None
         g["tier1"] = tiers.get(lid) == 1
         g["big5_champ"] = (g["tier1"] and lcountry.get(lid) in _B.TOP1_BIG5
                            and (lranks.get(tid) or (0,))[0] == 1)
@@ -19859,7 +20022,8 @@ def _get_puskas_candidates(c, year):
                 f"""SELECT t.league_id AS lid, s.player_id AS player_id,
                            s.team_id AS team_id, s.goals AS goals, s.matches AS matches,
                            s.assists AS assists, s.rating AS rating,
-                           ap.position AS position, ap.ovr AS ovr
+                           ap.position AS position, ap.ovr AS ovr,
+                           ap.dribbling AS dribbling, ap.speed AS speed
                     FROM hist.ai_player_season_stats s
                     JOIN ai_players ap ON ap.id = s.player_id
                     JOIN teams t ON t.id = s.team_id
@@ -19874,7 +20038,8 @@ def _get_puskas_candidates(c, year):
                 {"player_id": r["player_id"], "team_id": r["team_id"],
                  "goals": r["goals"], "matches": r["matches"],
                  "assists": r["assists"], "rating": r["rating"],
-                 "position": r["position"], "ovr": r["ovr"]})
+                 "position": r["position"], "ovr": r["ovr"],
+                 "dribbling": r["dribbling"], "speed": r["speed"]})   # [2026-12-14 OVR 반영] 내 골과 같은 능력치 입력
         _pos_rows_g = _award_season_pos_rows(c, year, [e["player_id"] for _b in _pool_by_league.values() for e in _b])
         for _b in _pool_by_league.values():
             _apply_award_season_positions(c, year, _b, pos_rows=_pos_rows_g)
@@ -19905,7 +20070,11 @@ def _get_puskas_candidates(c, year):
         for i, r in enumerate(scorer_rows):
             cand = {"team_id": r["team_id"], "player_id": r["player_id"],
                     "goals": r["goals"], "matches": r["matches"],
-                    "ovr": r["ovr"], "opponent_ovr": r["ovr"], "position": r["position"]}
+                    "ovr": r["ovr"], "opponent_ovr": r["ovr"], "position": r["position"],
+                    "draws": r["goals"] if GOAL_AWARD_FAIR else 1}   # [2026-12-14 ②] 리그 골 수만큼
+            if GOAL_AWARD_FAIR:   # [2026-12-14 OVR 반영 (나)] 리그 평균 기준 + 드리블·스피드(내 골과 같은 입력)
+                cand.update(league_ref_ovr=_goal_league_ref_ovr(c, year, league_id),
+                            dribbling=r.get("dribbling"), speed=r.get("speed"))
             gid = _generate_ai_representative_goal(
                 c, year, league_id, lname, grade, [cand],
                 competition_type="league", competition_id=league_id,
@@ -21068,7 +21237,16 @@ def _compute_cup_individual_awards(year):
         for comp_key, t_table, e_table, m_table, category in (
                 ("cup", "cup_tournaments", "cup_entries", "cup_matches", "cup"),
                 ("lower_cup", "lower_cup_tournaments", "lower_cup_entries",
-                 "lower_cup_matches", "lower_cup")):
+                 "lower_cup_matches", "lower_cup"),
+                # [2026-12-14 신설, 신민용 확정] 카라바오컵(잉글랜드 리그컵) — 같은 파이프라인·같은 7개 부문.
+                # 선수 기록은 hist.ai_player_season_stats_by_comp competition='carabao'(ai_lifecycle 43주 스냅샷).
+                # 베스트11 채점 기준은 국내컵(comp_xi_award "cup") 값, 골든글러브 단계표도 국내컵과 같다.
+                # 세계 기록실은 category='carabao'로 걸러 "카라바오컵" 구분(잉글랜드만)으로 보여준다.
+                ("carabao", "carabao_tournaments", "carabao_entries", "carabao_matches", "carabao")):
+            try:
+                c.execute(f"SELECT 1 FROM {t_table} LIMIT 1")
+            except Exception:
+                continue        # 옛 세이브에 표가 없으면 건너뜀
             tournaments = c.execute(
                 f"SELECT id, name, country_id, my_team_id, winner_team_id FROM {t_table} "
                 "WHERE year=? AND status='done'",
@@ -21109,7 +21287,8 @@ def _compute_cup_individual_awards(year):
                 mvp, scorer = _pick_club_comp_mvp_and_scorer(pool, _stage_f, _denom)
                 extra = _pick_comp_extra_winners(pool, stage_factor=_stage_f, part_denom=_denom)
                 # [2026-11] 베스트11 = 새 채점(그 대회 기록만).
-                _comp_xi_tournament(c, extra, pool, category, _cx_ovr, _denom, "team_id", _stage_f, m_table,
+                _comp_xi_tournament(c, extra, pool, "cup" if category == "carabao" else category,
+                                    _cx_ovr, _denom, "team_id", _stage_f, m_table,
                                     t["id"], f"{year} {t['name']}")
                 # [2026-11] MVP·영플레이어·올해의 수비수 = V11.
                 _sv_sf, _sv_dn = _stage_f, _denom
@@ -22023,7 +22202,7 @@ def _compute_season_individual_awards(year, my_ctx=None):
         # 별도 플래그를 둔다 — 두 카테고리 다 award_type이 "...MVP"로
         # 끝나서 LIKE 패턴 하나로는 구분이 안 됨).
         need_cup = not c.execute(
-            "SELECT 1 FROM season_individual_awards WHERE year=? AND category IN ('cup','lower_cup') LIMIT 1",
+            "SELECT 1 FROM season_individual_awards WHERE year=? AND category IN ('cup','lower_cup','carabao') LIMIT 1",
             (year,)).fetchone()
         if (not need_ballon and not need_yashin and not need_puskas and not need_club_comp
                 and not need_league and not need_cup):
@@ -22411,6 +22590,27 @@ def _make_goal_seed(year, player_id, competition_id, scope: str) -> "random.Rand
     return random.Random(seed)
 
 
+_GOAL_LEAGUE_REF_CACHE: dict = {}
+
+
+def _goal_league_ref_ovr(c, year, league_id):
+    """[2026-12-14 OVR 반영 (나)] 올해의 골 후보 생성의 OVR 기준 = 그 리그 소속 선수 평균 OVR(get_league_avg_ovr).
+    (연도, 리그)마다 한 번만 조회한다. 없으면 None(→ OVR 가산 없음)."""
+    if not league_id:
+        return None
+    key = (year, league_id)
+    if key not in _GOAL_LEAGUE_REF_CACHE:
+        if len(_GOAL_LEAGUE_REF_CACHE) > 4000:
+            _GOAL_LEAGUE_REF_CACHE.clear()
+        try:   # database.get_league_avg_ovr와 같은 쿼리(열린 커서 재사용)
+            _r = c.execute("SELECT AVG(ap.ovr) FROM ai_players ap JOIN teams t ON ap.team_id=t.id WHERE t.league_id=?",
+                           (league_id,)).fetchone()
+            _GOAL_LEAGUE_REF_CACHE[key] = float(_r[0]) if _r and _r[0] is not None else None
+        except Exception:
+            _GOAL_LEAGUE_REF_CACHE[key] = None
+    return _GOAL_LEAGUE_REF_CACHE[key]
+
+
 def _record_goal_event(c, p, year, week, team_id, opponent_team_id,
                         competition_type, competition_id, league_id, league_name,
                         grade, opp_ovr, team_ovr=None):
@@ -22423,6 +22623,18 @@ def _record_goal_event(c, p, year, week, team_id, opponent_team_id,
     import goal_gen
     my_ovr = p.get("ovr", 60)
     grade_weight = goal_gen.LEAGUE_GRADE_WEIGHT.get(grade, 0.30)
+    if GOAL_AWARD_FAIR:
+        # [2026-12-14 신민용 확정 — 올해의 골 공정성 ③] AI 대표골과 같은 입력으로 만든다: 기회 = 시즌 골 비율(이 골 포함,
+        # 지금까지), 상대·우리 팀 OVR은 중립(AI는 상대를 자기와 같은 수준으로 둔다), 드리블·스피드 능력치 미반영.
+        # 예전 입력(OVR/100·실제 상대·능력치)은 같은 골 수의 AI보다 약 1.5배 유리했다. 골 자체(경기·상대·주차)는 실제 그대로.
+        # [2026-12-14 OVR 반영 (나)] AI 대표골과 같은 공식: 기회값 OVR 가산(리그 평균 기준), 드리블 계열은 리그 평균과 비교 +
+        # 드리블·스피드 능력치.
+        _ratio = (int(p.get("award_goals", 0) or 0) + 1) / max(1, int(p.get("award_matches", 0) or 0) + 1)
+        _ref = _goal_league_ref_ovr(c, year, league_id)
+        g = goal_gen.gen_goal(goal_gen.opportunity_ovr_adj(goal_gen.opportunity_for_grade(grade_weight, _ratio), my_ovr, _ref),
+                              _calc_context_score(grade_weight, my_ovr, my_ovr), position=get_field_pos(p),
+                              my_ovr=my_ovr, opp_ovr=(_ref if _ref is not None else my_ovr),
+                              dribbling=p.get("dribbling"), speed=p.get("speed"))   # 실시간 골 — 시드 고정 불필요
     # 실시간 개별 골이라 시즌 골비율(goal_ratio) 대신 내 현재 OVR을 대리 지표로
     # 쓴다(설계상 goal_ratio는 "시즌 대표골" 산정에 더 맞는 개념 — AI 대표골
     # 쪽에서 실제 goal_ratio를 그대로 씀).
@@ -22433,9 +22645,10 @@ def _record_goal_event(c, p, year, week, team_id, opponent_team_id,
     # 아니라 내 OVR/우리팀 OVR/상대팀 OVR도 봐야 하지 않나"] 득점자
     # 포지션 + OVR 격차(나 vs 상대, 소폭으로 우리팀 vs 상대)를 넘겨
     # 드리블 계열 feature(SOLO_RUN/MULTIPLE_DEFENDERS) 확률에 반영한다.
-    g = goal_gen.gen_goal(opportunity, context_score, position=get_field_pos(p),
-                           my_ovr=my_ovr, opp_ovr=opp_ovr, team_ovr=team_ovr,
-                           dribbling=p.get("dribbling"), speed=p.get("speed"))  # 실시간 골 — 시드 고정 불필요
+    if not GOAL_AWARD_FAIR:
+        g = goal_gen.gen_goal(opportunity, context_score, position=get_field_pos(p),
+                               my_ovr=my_ovr, opp_ovr=opp_ovr, team_ovr=team_ovr,
+                               dribbling=p.get("dribbling"), speed=p.get("speed"))  # 실시간 골 — 시드 고정 불필요
     c.execute("""INSERT INTO goal_events(
         year, week, player_id, team_id, opponent_team_id,
         competition_type, competition_id, league_id, league_name,
@@ -22518,20 +22731,30 @@ def _generate_ai_representative_goal(c, year, league_id, league_name, grade,
         # "같은 시즌 재계산 시 같은 결과"가 목적이므로 이 정도로 충분.
         seed_pid = cand.get("player_id", cand.get("team_id", 0))
         rng = _make_goal_seed(year, seed_pid, comp_id, scope)
-        # [2026-08 신설] AI 후보도 포지션 + OVR 격차 반영 — team_ovr은
-        # AI 후보 dict에 값이 있을 때만(호출부가 넘겨주면) 쓰고, 없으면
-        # (하위호환) None → 중립.
-        g = goal_gen.gen_goal(opportunity, context_score, rng=rng, position=cand.get("position"),
-                               my_ovr=cand.get("ovr"), opp_ovr=cand.get("opponent_ovr"),
-                               team_ovr=cand.get("team_ovr"),
-                               dribbling=cand.get("dribbling"), speed=cand.get("speed"))
-        row = {
-            "team_id": cand.get("team_id"), "shot_type": g["shot_type"],
-            "goal_features": json.dumps(g["features"]), "shot_score": g["shot_score"],
-            "context_score": g["context_score"], "final_score": g["final_score"],
-        }
-        if best is None or row["final_score"] > best["final_score"]:
-            best = row
+        # [2026-12-14 OVR 반영 (나)] cand["league_ref_ovr"](그 리그 평균 OVR)가 있으면: 기회값에 OVR 가산(goal_gen.
+        # opportunity_ovr_adj, k=0.05), 드리블 계열 OVR 비교 상대 = 리그 평균(예전: 자기 자신 → 효과 0). 문맥 점수는 그대로
+        # (opponent_ovr = 자기 OVR이라 중립). 없으면(다른 호출부) 예전과 같다.
+        _ref = cand.get("league_ref_ovr")
+        if _ref is not None:
+            opportunity = goal_gen.opportunity_ovr_adj(opportunity, cand.get("ovr"), _ref)
+        # [2026-12-14 신민용 확정 — 올해의 골 공정성 ②] cand["draws"](= 그 선수 리그 골 수)만큼 뽑아 최고 1개를 쓴다.
+        # 내 선수는 리그 골마다 후보가 하나씩 생겨 최고 골로 경쟁하는데 AI는 대표골 1개뿐이라, 같은 골 수여도 내가
+        # 3~6배 자주 받았다. draws가 없으면(다른 호출부) 예전처럼 1번 — 결과 동일. 저장은 최고 1개만(아래 그대로).
+        for _d in range(max(1, int(cand.get("draws") or 1))):
+            # [2026-08 신설] AI 후보도 포지션 + OVR 격차 반영 — team_ovr은
+            # AI 후보 dict에 값이 있을 때만(호출부가 넘겨주면) 쓰고, 없으면
+            # (하위호환) None → 중립.
+            g = goal_gen.gen_goal(opportunity, context_score, rng=rng, position=cand.get("position"),
+                                   my_ovr=cand.get("ovr"), opp_ovr=(_ref if _ref is not None else cand.get("opponent_ovr")),
+                                   team_ovr=cand.get("team_ovr"),
+                                   dribbling=cand.get("dribbling"), speed=cand.get("speed"))
+            row = {
+                "team_id": cand.get("team_id"), "shot_type": g["shot_type"],
+                "goal_features": json.dumps(g["features"]), "shot_score": g["shot_score"],
+                "context_score": g["context_score"], "final_score": g["final_score"],
+            }
+            if best is None or row["final_score"] > best["final_score"]:
+                best = row
     if best is None:
         return None
     # [2026-10 신설, 신민용 요청: "푸스카스상·올해의 골이 어떤 팀이랑 했을 때인지 안 뜬다"] AI 대표골은
@@ -22563,6 +22786,10 @@ def _generate_ai_representative_goal(c, year, league_id, league_name, grade,
 #   _PUSKAS_RIVAL_COUNT / _PUSKAS_TOP_CANDIDATES / _PUSKAS_WIN_PROB_BY_RANK:
 #     푸스카스는 리그상보다 훨씬 좁은 문이라 별도로 더 엄격하게 잡는다.
 _GOAL_POOL_SIZE = 10
+# [2026-12-14 신민용 확정 — 올해의 골·푸스카스 공정성] True: ① 내 수상은 세계 판정(_get_puskas_candidates →
+# season_individual_awards) 결과를 그대로 따른다(따로 추첨하지 않음) ② AI 대표골은 리그 골 수만큼 뽑아 최고 1개
+# ③ 내 실제 골은 AI 대표골과 같은 입력으로 만든다. 점수 산식·확률표·후보 수·수상 자격은 그대로. False면 예전과 같다.
+GOAL_AWARD_FAIR = True
 # [2026-09 신설] 푸스카스 세계 후보가 아닌 리그(SS/S 외)의 "리그 올해의 골"
 # 후보 풀 크기 — 1부 리그 211개를 전부 도는 비용을 억제한다.
 _LEAGUE_GOTY_POOL_SIZE = 5
@@ -22628,6 +22855,23 @@ def _process_goal_awards(c, p, year, tid, league_id, lname, grade, tier, cands, 
     """
     if not tid or not league_id:
         return
+
+    # [2026-12-14 ①] 그 해 세계 판정(리그별 올해의 골·푸스카스)이 이미 저장돼 있으면 그 결과만 읽는다 — 내 수상 목록과
+    # 세계 기록실이 따로 추첨돼 절반 가까이 서로 달랐다. 세계 판정이 없을 때(시즌 중 은퇴 등)만 아래 예전 판정.
+    if GOAL_AWARD_FAIR:
+        # 리그 올해의 골은 award_type = "{리그명} 올해의 골"(_save_individual_award_rows가 리그명을 붙여 저장).
+        _done = c.execute("SELECT 1 FROM hist.season_individual_awards WHERE year=? AND award_type=? LIMIT 1",
+                          (year, "FIFA 푸스카스상")).fetchone()
+        if _done:
+            for _atype, _label in ((f"{lname} {_LEAGUE_GOTY_AWARD}", f"{lname} 올해의 골"),
+                                   ("FIFA 푸스카스상", "FIFA 푸스카스상" if year >= 2009 else "올해의 최고의 골")):
+                _w = c.execute("SELECT goal_event_id FROM hist.season_individual_awards WHERE year=? AND award_type=? "
+                               "AND rank=1 AND player_id=? LIMIT 1", (year, _atype, _SIA_MY_PLAYER_ID)).fetchone()
+                if _w and _w["goal_event_id"]:
+                    _g = c.execute("SELECT * FROM goal_events WHERE id=?", (_w["goal_event_id"],)).fetchone()
+                    if _g:
+                        my_awards.append((_label, _goal_detail_text(c, _g), _g["id"]))
+            return
 
     # 1) 내 실제 시즌 골 중 이 리그 골 중 최고 1개(방어: NULL 필터 — 검토
     #    피드백 3번). player_id는 실시간 기록 시 굳이 안 채워서(내 선수는
@@ -27501,7 +27745,7 @@ def _process_promotion_relegation(year, season_avg_rating=6.0):
         _team_goals_for_w43 = {
             r[0]: r[1] for r in c.execute("SELECT id, goals_for FROM teams").fetchall()}
         _snapshot_season_ratings(c, year, team_goals_for=_team_goals_for_w43,
-                                  competitions=("cup", "cl", "sc", "lower_cup", "dsc"),
+                                  competitions=("cup", "cl", "sc", "lower_cup", "dsc", "carabao"),
                                   pos_role_by_pid=_pos_role_by_pid_w43)
     except Exception as _e:
         add_log(f"[하반기 평점 스냅샷 오류] {_e}", "normal", year, 52)
@@ -30998,6 +31242,9 @@ def _get_team_rank_info(c, team_id, ss=None) -> str:
         return ""
     league_id = t["league_id"]
     team_name = t["name"]
+    # [2026-12-13 6번] 집계 시작 주 = 그 리그 개막 주(잉글랜드 1부 3주차) — 4주차 고정이면 3주차 경기가 빠진다.
+    # 개막이 4주차인 리그는 예전과 같다(min).
+    _wk0 = min(FIRST_HALF_START, league_first_week(league_id))
 
     # [최적화] ss가 외부에서 주입되면 DB 재조회 생략
     if ss is None:
@@ -31034,7 +31281,7 @@ def _get_team_rank_info(c, team_id, ss=None) -> str:
         # 이미 team_name 기준으로 정확하게 동작하므로, 이 사전 검사는
         # 제거하고 season/week 범위만 정해서 그대로 진행한다.
         season   = prev_season
-        week_min = FIRST_HALF_START
+        week_min = _wk0
         week_max = league_end_week
         label    = "작년 성적"
         # [2026-10 버그수정, 신민용 리포트: "맨유가 전 시즌 3위였는데 오퍼엔 11위로 뜬다"] 끝난 시즌은
@@ -31080,15 +31327,15 @@ def _get_team_rank_info(c, team_id, ss=None) -> str:
         # 전체(4~24주)가 뜨도록 한다 — 아래 "하반기 이후" 분기와 동일한
         # 클램프 패턴.
         season   = cur_season
-        week_min = FIRST_HALF_START
+        week_min = _wk0
         _first_half_end = SEASON_PHASES["first_half"][1]
-        week_max = min(max(cur_week - 1, FIRST_HALF_START), _first_half_end)
+        week_max = min(max(cur_week - 1, _wk0), _first_half_end)
         label    = "상반기 성적"
     else:
         # 하반기 이후: 이번 시즌 지금까지(진행 중이면 부분, 다 끝났으면 전체)
         season   = cur_season
-        week_min = FIRST_HALF_START
-        week_max = min(max(cur_week - 1, FIRST_HALF_START), league_end_week)
+        week_min = _wk0
+        week_max = min(max(cur_week - 1, _wk0), league_end_week)
         label    = "시즌 성적"
 
     # 해당 시즌 해당 리그에서 집계 대상 팀 목록 (라이브 + 아카이브 통합)
@@ -31925,7 +32172,12 @@ def _join_release_ids(c, team_id, team_country, tier):
     import constants as _gk_cc
     if sum(1 for r in rows if r["position"] == "GK") <= _gk_cc.SQUAD_TARGET_MIN_AVAILABLE_GK:
         rows = [r for r in rows if r["position"] != "GK"] + [r for r in rows if r["position"] == "GK"]
-    return [r["id"] for r in rows[:excess]]
+    try:
+        import squad_depth as _sd     # [2026-12-18 신민용 확정] 자리마다 후보 1명이 남게 방출(나도 내 포지션 1명)
+        return _sd.release_ids(c, team_id, rows, excess)
+    except Exception as _sde:
+        print("정원 정리 선수단 깊이 판정 오류(예전 순서로):", _sde)
+        return [r["id"] for r in rows[:excess]]
 
 
 def _make_room_on_join(team_id, team_country, tier, year, reason="내 합류로 자리를 마련했습니다.", log_week=None):

@@ -228,6 +228,20 @@ def gen_goal(opportunity: float, context_score: float = 1.0, rng=None, position=
     return result
 
 
+# [2026-12-14 신민용 확정 — 올해의 골 OVR 반영 (나), k=0.05] 그 리그 평균 OVR보다 높은 선수일수록 고난도 슈팅
+# (발리·오버헤드 등, RARE_W 쪽 비율)이 더 자주 나오게 기회값을 올린다 — OVR 레벨(_ovr_level) 차이 × K만큼 곱.
+# 내 실제 골과 AI 대표골에 같은 공식으로 쓴다(올해의 골·푸스카스 후보). 점수 산식은 그대로.
+GOAL_OVR_OPP_K = 0.05
+
+
+def opportunity_ovr_adj(opportunity: float, ovr, ref_ovr, k: float = None) -> float:
+    """기회값 × (1 + K × (레벨(OVR) − 레벨(리그 평균 OVR))), 0.05~1.50. ovr·ref_ovr 중 하나라도 없으면 그대로."""
+    if ovr is None or ref_ovr is None:
+        return opportunity
+    k = GOAL_OVR_OPP_K if k is None else k
+    return max(0.05, min(1.50, opportunity * (1.0 + k * (_ovr_level(ovr) - _ovr_level(ref_ovr)))))
+
+
 def opportunity_for_grade(grade_weight: float, goal_ratio: float) -> float:
     import math
     return max(0.05, min(1.50, grade_weight * math.sqrt(goal_ratio)))

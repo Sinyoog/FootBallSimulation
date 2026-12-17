@@ -2184,7 +2184,8 @@ def _insert_me(lineup, bench, slots, me_pl, field_pos, status):
 # 같은 기준으로 맞춘다. 예전엔 체인 엔진이 선발 11명 평균만 봐서, AI 아스널(선발 94.8 + 클럽 강도 + 명문
 # 절반 = 리그 전력 97.7)이 내 경기에서는 94.8로 싸웠다 — 아스널 vs 노팅엄 AI 66.5% / 내 경기 50.3%.
 # 규칙(대회별 AI 경기 전력 그대로, 선발 11명 위에 얹는 몫만):
-#   "league"    : 클럽 강도 × CLUB_STRENGTH_MATCH_WEIGHT + 명문 보너스 × (1부 0.5 / 그 밖 1.0) + 감독 보정
+#   "league"    : 클럽 강도 × CLUB_STRENGTH_MATCH_WEIGHT + 명문 보너스 × (1부 0.5 — 잉글랜드·이탈리아 0.25 / 그 밖 1.0) + 감독 보정
+#                 (1부 비율은 game_engine._league_prestige_weight — 2026-12-14 국가별 ×0.5)
 #                 (game_engine._league_formula_score · _league_prestige_cut과 같은 값)
 #   "cup"/"lower_cup": 클럽 강도 × W + 명문 보너스 전부 + 감독 보정 (참가팀 ovr = _team_avg_ovr)
 #   "dom_super" : 클럽 강도 × W + 명문 보너스 전부 (감독 보정 없음 — AI 경기도 없음)
@@ -2218,8 +2219,8 @@ def club_match_strength_extra(team_id, rule):
         return pb * float(rule[1])
     kind = _STRENGTH_RULES.get(rule, (None, False))[0]
     if kind == "league":
-        from game_engine import _LEAGUE_PRESTIGE_WEIGHT
-        return cs + pb * (_LEAGUE_PRESTIGE_WEIGHT if r["tier"] == 1 else 1.0)
+        from game_engine import _league_prestige_weight
+        return cs + pb * (_league_prestige_weight(r["cname"]) if r["tier"] == 1 else 1.0)
     if kind == "full":
         return cs + pb
     return 0.0
@@ -2310,6 +2311,15 @@ def _strength_rule_uses_mgr(rule):
     if isinstance(rule, tuple) and rule and rule[0] == "cont":
         return bool(rule[2]) if len(rule) > 2 else True
     return _STRENGTH_RULES.get(rule, (None, False))[1]
+
+
+# [2026-12-14 신민용 확정 — 클럽 개인 득점 독점 완화] 국대에만 켜던 chain_engine.SCORER_CONC_*(2골 이상 앞설 때만 이미 넣은
+# 선수의 마무리를 동료에게 나눔)를 내 소속 클럽 경기(체인)에도 켠다. 약한 리그에서 리그 평균보다 25~35 높은 선수(105가 평균
+# 67~81 리그, 90이 평균 55~58 리그)가 팀 골의 70~78%를 혼자 넣어 리그 90~115골·시즌 150~200골이 나왔다. 측정(38경기 환산
+# × 10회, 끔 → 켬): 약한 리그 105 리그 84~112 → 62~76골·비중 73~78 → 63~67%, 90(평균 58 리그) 60~70 → 51~54골,
+# EPL 99 거의 그대로, 팀 승점 전 구간 ±3.3 이내. 시즌 실측(커리어 봇 1시즌): 이란 105 146 → 99골, 중국 105 110 → 77골,
+# 리그·컵 우승 유지. AI끼리 경기(체인 아님)·국가대표(이미 켬)는 그대로. False면 예전과 완전히 같다.
+CLUB_SCORER_CONC = True
 
 
 def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation,
@@ -2426,10 +2436,16 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
                                home_mgr_add=_hma, away_mgr_add=_ama,
                                home_prem_scale=star_prem_base_scale(home_team_id),
                                away_prem_scale=star_prem_base_scale(away_team_id),
-                               goal_mult=chain_goal_mult(home_team_id, strength_rule, goal_mult))
+                               goal_mult=chain_goal_mult(home_team_id, strength_rule, goal_mult),
+                               scorer_conc=CLUB_SCORER_CONC)   # [2026-12-14] 클럽 개인 득점 독점 완화
     sim["me"] = _me_summary(sim, me, my_side)
     if match_ctx is not None:
         sim["rotation"] = _rot
+        if me is not None:
+            # [2026-12-18 부진 기용] 내 경기 상세에 "부진으로 선발 제외"를 적기 위해 이름을 넘겨 둔다(_save_match_detail).
+            import form_rule as _fr
+            _fr.note(home_team_id, away_team_id, {sd: [nm for _i, nm in (r or {}).get("form_out") or []]
+                                                  for sd, r in _rot.items()})
     return sim
 
 

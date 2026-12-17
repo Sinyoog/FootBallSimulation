@@ -22,6 +22,9 @@ from constants import TRAINING_CONFIG, FOCUS_TRAIN_STATS, ALL_STATS, MATCH_STRES
 # [2026-11-15 신설, 신민용 리포트: "슈퍼컵이 메인 화면에서 리그 색이랑 같다"] 국내(리그) 슈퍼컵은 카드 분기가
 # 없어 마지막 else(리그 초록)로 떨어졌다. 대륙 슈퍼컵(골드 #ffd700)과 구분되는 브론즈로 분리한다.
 _DSC_TXT_COLOR = "#d9955b"
+# [2026-12-13 신설] 카라바오컵(잉글랜드 리그컵) — 일정 카드·다음 주 미리보기 색. 일정 창(schedule_window)·로그(log_panel)와 같은 값.
+_CARABAO_TXT_COLOR = "#008F5E"
+_CARABAO_BG_COLOR = "#0f2a20"
 _DSC_BG_COLOR = "#33241a"
 
 
@@ -57,6 +60,8 @@ def _match_card_color(mi):
         return "#c48aff"
     if mi.get("lower_cup"):
         return "#00A6A6"
+    if mi.get("carabao"):
+        return _CARABAO_TXT_COLOR
     if mi.get("cwc"):
         return "#00bfff"
     if mi.get("po"):
@@ -777,9 +782,13 @@ class CenterPanel(QWidget):
         self.btn_nat_retire = QPushButton("🏳 국가대표 은퇴 OFF"); self.btn_nat_retire.setObjectName("actBtn")
         self.btn_retire = QPushButton("🚪 은퇴");     self.btn_retire.setObjectName("actBtn")
         self.btn_world  = QPushButton("🌍 세계 기록실"); self.btn_world.setObjectName("actBtn")
+        # [2026-12-12 신민용 요청: "게임 모드 버튼은 세계 기록실 안이 아니라 메인 화면 세계 기록실 우측에"]
+        # (세계 기록실 탭 줄에 있던 버튼은 뺐다 — 그 창 검색칸에서 엔터를 누르면 이 버튼이 눌리던 버그도 같이 사라짐)
+        self.btn_game_mode = QPushButton("🎮 게임 모드"); self.btn_game_mode.setObjectName("actBtn")
         for b in [self.btn_agent, self.btn_offer_toggle, self.btn_sale_push_toggle,
                   self.btn_loan_push_toggle,
-                  self.btn_nat_auto_decline, self.btn_nat_retire, self.btn_retire, self.btn_world]:
+                  self.btn_nat_auto_decline, self.btn_nat_retire, self.btn_retire, self.btn_world,
+                  self.btn_game_mode]:
             row2.addWidget(b)
         row2.addStretch()
         self.lay.addLayout(row2)
@@ -813,6 +822,7 @@ class CenterPanel(QWidget):
         self.btn_nat_retire.clicked.connect(self._do_toggle_nat_retire)
         self.btn_retire.clicked.connect(self._do_retire)
         self.btn_world.clicked.connect(self._do_world_browser)
+        self.btn_game_mode.clicked.connect(self._do_game_mode)
 
     # ── 갱신 ─────────────────────────────────────
 
@@ -1009,7 +1019,12 @@ class CenterPanel(QWidget):
         # 표시 기준 묶음 시작 일자 = 현재일 - 진행한 일수
         bundle_start = day - self._step_idx if self._step_mode else day
 
-        phase = _half(day_to_week(bundle_start), lang)
+        try:
+            from game_engine import my_league_first_week as _mlfw
+            _fw = _mlfw()
+        except Exception:
+            _fw = None
+        phase = _half(day_to_week(bundle_start), lang, _fw)
 
         if self._step_mode:
             done = self._step_idx
@@ -1191,7 +1206,7 @@ class CenterPanel(QWidget):
         for i, (f, cb) in enumerate(zip(self.week_frames, self.week_combos)):
             d  = bundle_start + i
             w_of_d = day_to_week(d)
-            ph = _phase_short(w_of_d, lang)
+            ph = _phase_short(w_of_d, lang, _fw)
             dow = day_labels_kr[(d - 1) % DAYS_PER_WEEK]
             date_str = day_to_date_str(d)
             labels = f.findChildren(QLabel)
@@ -1367,6 +1382,20 @@ class CenterPanel(QWidget):
                         ml.setText(_card_text("🎖️", match_info['league_name'], f"{rname} ({loc})", f"vs {opp_disp}"))
                         ml.setStyleSheet("color:#00A6A6;font-weight:bold;font-size:12px;"
                                          "background:#123333;border-radius:4px;padding:4px;")
+                        ml.show()
+                elif match_info.get("carabao"):
+                    # [2026-12-13 신설] 카라바오컵 — 3·4부컵과 같은 필드 셰이프(league_name/round_name/opp/opp_tier),
+                    # 색만 카라바오 전용. 이 분기가 없으면 마지막 else(일반 리그)로 떨어져 리그 경기처럼 보인다.
+                    rname = match_info.get("round_name", "")
+                    opp   = match_info.get("opp", "")
+                    _otier = match_info.get("opp_tier")
+                    opp_disp = f"{opp} ({_otier}부)" if _otier else opp
+                    loc   = "중립" if match_info.get("neutral") else ("홈" if match_info.get("is_home") else "원정")
+                    hl.setText(f"스트레스 +{self._match_stress_preview(p, match_info.get('is_home', False))}")
+                    if ml:
+                        ml.setText(_card_text("🥤", match_info['league_name'], f"{rname} ({loc})", f"vs {opp_disp}"))
+                        ml.setStyleSheet(f"color:{_CARABAO_TXT_COLOR};font-weight:bold;font-size:12px;"
+                                         f"background:{_CARABAO_BG_COLOR};border-radius:4px;padding:4px;")
                         ml.show()
                 elif match_info.get("cwc"):
                     # [2026-07 신설, 신민용 리포트: "클럽월드컵이 안 뜬다/색이
@@ -3405,6 +3434,16 @@ class CenterPanel(QWidget):
         if lcm:
             return lcm
 
+        # [2026-12-13 신설, 신민용 확정 — 카라바오컵 화면 연결] 카라바오컵(잉글랜드 리그컵)도 3·4부컵과 같은 부류 —
+        # carabao_matches.day가 날짜 배정(competition_common.assign_pending_club_cup_days)으로 실제 값이 채워지므로
+        # _week_intl_cl_day 게이트 앞에서 day로 바로 조회한다. 예전엔 이 조회가 없어 경기는 엔진(advance_days의
+        # 훈련일 폴백 분기)에서 진행되는데 화면엔 그날이 "훈련"으로 보였다. 반환 dict의 "carabao": True로
+        # advance_days가 simulate_my_carabao_match를 부른다(진행 경로는 그대로, 미진행 경기만 조회 — 중복 진행 없음).
+        from competition import carabao_engine
+        kbm = carabao_engine.get_my_carabao_match(week, day=day, p=p, st=st)
+        if kbm:
+            return kbm
+
         # [2026-08 버그수정 2차, 신민용 리포트: "슈퍼컵이 경기가 진행됐다고는
         # 뜨는데 일정엔 안 보인다 — 리그랑 겹치면서 그러는 것 같다"]
         # 직전 수정(아래 챔스/유로파/컨퍼런스와 같은 줄에 슈퍼컵을 추가한
@@ -4929,6 +4968,24 @@ class CenterPanel(QWidget):
         self._world_win.finished.connect(_clear_world)
         self._world_win.show()
 
+    def _do_game_mode(self):
+        """[2026-12-12] 게임 모드 창 — 같은 종류 창은 하나만(이미 떠 있으면 앞으로)."""
+        win = getattr(self, "_game_mode_win", None)
+        if win is not None:
+            try:
+                win.isVisible()
+            except RuntimeError:
+                win = None
+        if win is None:
+            from ui.game_mode_window import GameModeWindow
+            win = GameModeWindow(self)
+            win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            win.destroyed.connect(lambda *_a: setattr(self, "_game_mode_win", None))
+            self._game_mode_win = win
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
     def _do_my_team(self):
         """[2026-12 신설, 신민용 요청] 우리팀 창 — 같은 종류 창은 하나만(순위표와 같은 방식)."""
         if getattr(self, "_myteam_win", None) is not None:
@@ -5165,16 +5222,22 @@ class CenterPanel(QWidget):
 
 # ── 헬퍼 ──────────────────────────────────────────────────────
 
-def _half(week, lang):
+def _half(week, lang, first_week=None):
     from constants import SEASON_PHASES
     fs, fe = SEASON_PHASES["first_half"]; ss, se = SEASON_PHASES["second_half"]
+    # [2026-12-13 카라바오컵 6번] 내 리그가 3주차에 개막하면(잉글랜드 1부) 그 주부터 상반기 — 다른 리그는 예전 그대로
+    if first_week and first_week < fs:
+        fs = first_week
     if fs<=week<=fe: return "🏆 상반기"  if lang=="ko" else "🏆 First Half"
     if ss<=week<=se: return "🏆 하반기"  if lang=="ko" else "🏆 Second Half"
     return "☀ 비시즌" if lang=="ko" else "☀ Off-Season"
 
-def _phase_short(week, lang):
+def _phase_short(week, lang, first_week=None):
     from constants import SEASON_PHASES
     fs, fe = SEASON_PHASES["first_half"]; ss, se = SEASON_PHASES["second_half"]
+    # [2026-12-13 카라바오컵 6번] 내 리그가 3주차에 개막하면(잉글랜드 1부) 그 주부터 상반기 — 다른 리그는 예전 그대로(1~4주 비시즌)
+    if first_week and first_week < fs and first_week <= week <= fe:
+        return "상반기" if lang=="ko" else "1st"
     if 1<=week<=4:   return "비시즌" if lang=="ko" else "Pre"
     if fs<=week<=fe: return "상반기" if lang=="ko" else "1st"
     if ss<=week<=se: return "하반기" if lang=="ko" else "2nd"

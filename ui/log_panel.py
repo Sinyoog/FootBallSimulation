@@ -58,7 +58,7 @@ _COMP_COLORS = {
     "league":     "#2ecc71",  # 리그 (초록)
     "cl":         "#1E4DB7",  # UEFA 챔피언스리그 (기존 관례)
     "europa":     "#F28C28",  # UEFA 유로파리그 (기존 관례)
-    "conference": "#20A464",  # UEFA 컨퍼런스리그 (기존 관례)
+    "conference": "#A3C940",  # UEFA 컨퍼런스리그 — [2026-12-14] #20A464 → #A3C940(카라바오컵 #008F5E와 구분, 신민용 확정)
     "supercup":   "#800020",  # 슈퍼컵 (버건디, 기존 관례)
     "cwc":        "#4dd0e1",  # FIFA 클럽 월드컵 (기존 관례)
     "cup":        "#c48aff",  # 국내컵 (보라, 기존 관례)
@@ -73,6 +73,8 @@ _COMP_COLORS = {
     "domestic_sc": "#8B5A2B",
     # [2026-10 4단계, 신민용 확정] U-23 올림픽 — 테두리·글자 은색, 배경은 로그 원래 배경 그대로.
     "olympic":     "#C0C0C0",
+    # [2026-12-13 신설] 카라바오컵(잉글랜드 리그컵) — 경기 마커 ":carabao"(carabao_engine). 일정 카드·일정 창과 같은 색.
+    "carabao":     "#008F5E",
 }
 _DEFAULT_BOX_COLOR = "#3d7a99"  # kind 정보 없는 구버전 로그용 폴백(예전 고정색)
 
@@ -83,7 +85,7 @@ _DEFAULT_BOX_COLOR = "#3d7a99"  # kind 정보 없는 구버전 로그용 폴백(
 # kind가 없는 구버전 로그 상자는 "전체"에서만 보인다.
 _MATCH_SUB_OF_KIND = {
     "league": "league", "po": "league",
-    "cup": "cup", "lower_cup": "cup", "domestic_sc": "cup",
+    "cup": "cup", "lower_cup": "cup", "domestic_sc": "cup", "carabao": "cup",
     "cl": "cont", "europa": "cont", "conference": "cont", "supercup": "cont", "cwc": "cont",
     "intl": "intl", "olympic": "intl",
 }

@@ -546,6 +546,8 @@ def cleanup(c, year):
     자유 이적 등록·대체 신인 없음. 반환 (삭제, 아카이브).
     [2026-11-28] 진로 시장 보류가 켜져 있으면(career_hold_on) 잠재 85+ 필드 유스는 지우지 않고 보류 목록에 넣는다."""
     cur = _cur(c)
+    if getattr(_C, "VY_CAREER_MARKET_B", False):
+        career_market_b(cur, year)   # [2026-12-15 진로 시장 B] 정리 전에 성인 팀 빈자리로 먼저 보낸다
     v = vids(cur)
     if not v:
         return 0, 0
@@ -561,6 +563,124 @@ def cleanup(c, year):
     else:
         ids = [r[0] for r in rows]
     return _purge(cur, ids, year)
+
+
+# [2026-12-15 신민용 확정] 24세 유스 진로 시장 B — constants.VY_CAREER_MARKET_B 주석 참고. 난수를 쓰지 않는다.
+_CMB_NEIGH = {"유럽": ("아시아", "아프리카"), "아프리카": ("아시아",), "아시아": ("유럽", "오세아니아"),
+              "오세아니아": ("아시아",), "북미": ("남미",), "남미": ("북미",)}
+CMB_STATS = collections.Counter()
+
+
+def career_market_b(cur, year):
+    """24세 이상 미승격 필드 유스(정리 대상)를 성인 리그 팀 빈자리로 배치. 반환: 배치 인원."""
+    from collections import Counter, defaultdict
+    import club_ledger as CL
+    from constants import get_country_league_grade, get_ovr_range
+    from database import get_foreign_quota_range, is_roster_foreign
+    from military_service import drop_military_teams
+    from data.countries import COUNTRY_DATA
+    from ai_lifecycle import _calc_ai_salary
+    v = vids(cur)
+    if not v:
+        return 0
+    ph = ",".join("?" * len(v))
+    par = {r[0]: r[1] for r in cur.execute("SELECT id, parent_team_id FROM teams WHERE id IN (%s)" % ph,
+                                           tuple(sorted(v))).fetchall()}
+    ys = cur.execute(f"SELECT id, team_id, ovr, position, sub_role, nationality FROM ai_players WHERE team_id IN ({ph}) "
+                     "AND age > ? AND position != 'GK' ORDER BY ovr DESC, id", (*sorted(v), MAX_AGE)).fetchall()
+    if not ys:
+        return 0
+    cont_of = {n: c for n, _f, c, _l, _r in COUNTRY_DATA}
+    rows = cur.execute("SELECT t.id, t.name, t.formation, l.tier, cn.name, cn.continent, COALESCE(t.classification_status,'') "
+                       "FROM teams t JOIN leagues l ON l.id=t.league_id JOIN countries cn ON cn.id=l.country_id").fetchall()
+    rows = drop_military_teams(cur, rows, 0)
+    # 사용자 감독 구단·내 선수 소속 구단은 목적지에서 뺀다(다른 유스 경로와 같은 원칙)
+    skip = set()
+    try:
+        import team_plan as _tp
+        skip |= set(_tp.user_team_ids(getattr(cur, "connection", None)))
+    except Exception:
+        pass
+    try:
+        r = cur.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
+        if r and r[0]:
+            skip.add(r[0])
+    except Exception:
+        pass
+    T = {}
+    for tid, tname, f, tier, cn, cont, cls in rows:
+        if cls == "AFFILIATE" or tid in skip:
+            continue
+        g = get_country_league_grade(cn)
+        rg = get_ovr_range(g, tier, cn)
+        if not rg:
+            continue
+        lo, hi = rg
+        _q_lo, q_hi = get_foreign_quota_range(cn, cont, tier=tier)
+        T[tid] = dict(name=tname, cn=cn, tier=tier, g=g, floor=lo, lo=lo - 3, hi=min(hi + 3, lo + 5),
+                      tgt=CL.table(f or "4-4-2", 26), n=0, cell=Counter(), got=0, fq=0, quota=q_hi)
+    for tid, pos, sub, nat in cur.execute("SELECT team_id, position, sub_role, nationality FROM ai_players"):
+        t = T.get(tid)
+        if t is None:
+            continue
+        t["n"] += 1
+        t["cell"][CL.cells_of(pos, sub)[0]] += 1
+        if nat and is_roster_foreign(nat, t["cn"]):
+            t["fq"] += 1
+    order = lambda lst: sorted(lst, key=lambda tid: (-T[tid]["hi"], tid))
+    by_cn = defaultdict(list)
+    for tid, t in T.items():
+        by_cn[t["cn"]].append(tid)
+    by_cn = {k: order(x) for k, x in by_cn.items()}
+    allt = order(list(T))
+    upd = []
+    for pid, vt, ovr, pos, sub, nat in ys:
+        cell = CL.cells_of(pos, sub)[0]
+        ptid = par.get(vt)
+
+        def ok(tid):
+            t = T[tid]
+            return (tid != ptid and t["lo"] <= ovr <= t["hi"] and t["n"] < 26 and t["got"] < 2
+                    and t["cell"][cell] < t["tgt"].get(cell, 0))
+
+        def qok(tid):
+            t = T[tid]
+            if ovr < t["floor"]:   # 해외는 목적지 리그 하한 이상
+                return False
+            return not (t["quota"] is not None and is_roster_foreign(nat, t["cn"]) and t["fq"] + 1 > t["quota"])
+
+        dst = next((tid for tid in by_cn.get(nat, []) if ok(tid)), None)
+        dom = dst is not None
+        if dst is None:
+            hc = cont_of.get(nat, "")
+            nb = _CMB_NEIGH.get(hc, ())
+            stages = [[x for x in allt if cont_of.get(T[x]["cn"]) == hc],
+                      [x for x in allt if cont_of.get(T[x]["cn"]) in nb],
+                      [x for x in allt if cont_of.get(T[x]["cn"]) != hc and cont_of.get(T[x]["cn"]) not in nb]]
+            for st in stages:
+                for tid in st:
+                    if T[tid]["cn"] == nat or not ok(tid) or not qok(tid):
+                        continue
+                    dst = tid
+                    break
+                if dst is not None:
+                    break
+        if dst is None:
+            CMB_STATS["unplaced"] += 1
+            continue
+        t = T[dst]
+        t["n"] += 1
+        t["cell"][cell] += 1
+        t["got"] += 1
+        if not dom and is_roster_foreign(nat, t["cn"]):
+            t["fq"] += 1
+        sal = _calc_ai_salary(t["g"], t["tier"], ovr, t["cn"], t["name"], dst, year)
+        upd.append((dst, year + 2, year, sal, pid))
+        CMB_STATS["placed_dom" if dom else "placed_abroad"] += 1
+    if upd:
+        cur.executemany("UPDATE ai_players SET team_id=?, contract_end_year=?, last_transfer_year=?, salary=?, "
+                        "on_loan_from_team_id=0 WHERE id=?", upd)
+    return len(upd)
 
 
 def _purge(cur, ids, year):

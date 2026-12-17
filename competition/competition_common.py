@@ -355,6 +355,84 @@ def pick_free_day(week_start, day_map, team_ids, default_day,
 # 날짜 결정에 난수를 쓰지 않으므로 대진·경기 결과(난수 소비 순서)는 바뀌지 않는다.
 # 끄면(constants.CLUB_CUP_DAY_ASSIGN_ENABLED=False) 예전과 100% 동일하다.
 CLUB_DAY_ASSIGN_LOG = []
+# [2026-12-12 실험 ②-나 보완, 신민용 승인 — 테스트 사본] 유럽대항전 날짜 여유를 '이번 주 + 다음 주'로 함께 평가.
+# 유럽대항전 다음 라운드(2경기면 1·2차전 둘 다)는 직전 주 끝에야 만들어져 한 배치 늦게 날짜를 받는다. 그 전에
+# 배정되는 다른 대회 경기가 아무 날이나 먼저 잡으면 그 주나 다음 주(2차전)의 공통 가능일이 사라진다(실측: 18주
+# 카라바오컵을 주 마지막 날로 옮겼더니 19주 2차전이 막힘). 그래서 날짜를 고를 수 있는(가능일 2개 이상) 경기는,
+# 그 팀에 이번 주·다음 주 유럽대항전 일이 남아 있으면 아래 '필요 경기'들이 쓸 수 있는 날이 가장 많이 남는 날을 고른다:
+#   · 상대가 정해진 필요 경기 — 같은 배치에서 아직 날짜 없는 이 팀들의 경기(이번 주), 다음 주에 이미 만들어졌는데
+#     날짜가 없는 이 팀들의 경기(유럽대항전 2차전·국내컵 등, 대회 무관). 두 팀 공통 가능일로 센다.
+#   · 상대가 아직 없는 필요 경기 — 이 팀이 살아 있는 유럽대항전에서 이번 주·다음 주 경기가 아직 안 만들어진 경우
+#     (플레이오프·다음 라운드 추첨 전). 상대 일정을 모르므로 이 팀 혼자의 가능일로만 세고, 상대가 정해진 쪽보다 뒤에 본다.
+#   비교 순서: 날이 하나라도 남는 '상대 정해진' 필요 경기 수 → 같은 '상대 없는' 수 → 남는 날 합(정해진 → 없는)
+#   → 원래 요일 순서. 이 경기 자체는 언제나 가능일 안에서만 고르므로 이 경기가 새로 실패하지는 않는다.
+#   특정 팀·대회를 보호하지 않는다 — 해당 팀들의 필요 경기 전체를 함께 센다.
+CLUB_DAY_CONT_LOOKAHEAD = True
+# [2026-12-13 실험 ② — 수정 통합본] 카라바오컵 경기의 날짜 배정 시점·우선순위.
+#   (가) 카라바오컵 경기가 있는 주 W가 그 해 잉글랜드 국내컵 라운드 주이면, 그 카라바오컵 경기는 'W−1주 끝' 배치(주 전환
+#        뒤 현재 주 = W)에서만 날짜를 받는다. 다른 경기는 'W−2주 끝'에 미리 받을 수 있는데(다음 주까지 배정), 그러면
+#        국내컵 라운드(직전 라운드가 W−1주에 끝나야 만들어짐)보다 한 배치 먼저 날짜를 잡아 국내컵을 막는다(10시즌 실측:
+#        36주 카라바오컵 4강이 FA컵 8강의 유일한 날을 선점). W−1주 끝에는 국내컵이 있든 없든 반드시 배정된다.
+#   (나) 같은 배치에서 같은 팀이 국내컵과 카라바오컵을 둘 다 치르면 그 팀의 국내컵 경기를 먼저 배정한다(그 밖의 순서는 그대로).
+#        먼저 배정하는 국내컵 경기는 자기 가능일 안에서, 뒤에 남은 같은 팀 카라바오컵 경기가 쓸 수 있는 날이 가장 많이 남는
+#        날을 고른다(같으면 원래 요일 순서). [2026-12-13 사전 점검] 첫 가능일만 고르면 FA컵 8강이 4강의 유일한 날을 가져가
+#        4강이 실패했다(두 경기를 함께 놓으면 해가 있었음) — 국내컵 우선은 그대로 두고 피할 수 있는 실패만 막는다.
+CARABAO_DEFER_TO_DOMESTIC_BATCH = True
+CLUB_DAY_BATCH_LOG = []         # 카라바오컵 배치 기록(실험 집계용): 연·주·배정한 시점의 현재 주·같은 배치 국내컵 경기 수
+#   (다) [2026-12-13 실험 ②(다)] 같은 배치에서 팀을 공유해 이어진 경기 묶음에 국내컵과 카라바오컵이 함께 있으면, 그 묶음만
+#        한꺼번에 탐색해 날짜를 정한다 — 카라바오컵이 아닌 경기는 전부 자기 가능일 안에서 배정(국내컵 우선 유지), 그 안에서
+#        카라바오컵 경기를 가장 많이 배정하는 조합, 같으면 원래 요일 순서에 가까운 조합. 해가 없거나 묶음이 커서 탐색 한도를
+#        넘으면 예전처럼 순차 배정. [재현] 2004년 36주: FA컵 8강 3경기 + 카라바오컵 4강 2경기가 한 묶음 — 순차 배정은 4강 하나를
+#        잃었지만 함께 놓으면 다섯 경기 모두 배정되는 조합이 5개 있었다.
+CARABAO_COMPONENT_SEARCH = True
+CARABAO_COMPONENT_NODE_LIMIT = 50000
+CLUB_DAY_COMPONENT_LOG = []     # 묶음 탐색 기록(실험 집계용)
+#   (라) [2026-12-13 카라바오컵 최종 설계 4번, 신민용 확정] 16·18주(카라바오컵 32강·16강 = 유럽대항전 플레이오프·16강 1차전 주)
+#        카라바오컵 경기는 그 주 유럽대항전 경기가 만들어지는 배치(15주 끝·17주 끝 — 주 전환 뒤 현재 주 = W)까지 날짜를 미룬다.
+#        예전엔 W−2주 끝 배치에서 먼저 날짜를 받아, 한 배치 뒤에 생긴 유럽대항전 경기의 날을 막았다(B안 실측 16·18주 충돌).
+#        그 배치에서는 위 (다) 묶음 탐색에 유럽대항전을 넣는다 — 우선순위 국내컵 > 유럽대항전 > 카라바오컵: 카라바오컵이 아닌
+#        경기는 전부 자기 가능일 안에서 배정하고, 그 안에서 카라바오컵 경기를 가장 많이 배정하는 조합. 해가 없거나 한도를 넘으면
+#        예전처럼 순차 배정. 카라바오컵 참가팀·대진·라운드 주는 바꾸지 않는다(날짜를 정하는 시점·방법만).
+CARABAO_EURO_JOINT = True
+_EURO_COMPS = ("챔피언스", "유로파", "컨퍼런스")
+
+
+def _carabao_euro_weeks():
+    """카라바오컵 라운드 중 유럽대항전 토너먼트 주와 겹치는 주(32강·16강) — 라운드 주는 carabao_engine 한 곳에서 읽는다."""
+    try:
+        from competition import carabao_engine as _KE
+        return {_KE.CARABAO_WEEK["32강"], _KE.CARABAO_WEEK["16강"]}
+    except Exception:
+        return set()
+_ENG_DOM_WEEKS_CACHE = {}
+
+
+def _eng_domestic_round_weeks(conn, year):
+    """[실험 ②] 그 해 잉글랜드 국내컵 라운드 주 — DB 대진 계획(bracket_plan)이 있으면 그 라운드 주, 없으면 칸 정의
+    (cup_bracket_plan.H1_WEEKS_6 + h2_weeks_for_year)."""
+    if year in _ENG_DOM_WEEKS_CACHE:
+        return _ENG_DOM_WEEKS_CACHE[year]
+    wks = set()
+    try:
+        row = conn.execute("""SELECT t.bracket_plan FROM cup_tournaments t JOIN countries c ON c.id=t.country_id
+                              WHERE t.year=? AND c.name='잉글랜드'""", (year,)).fetchone()
+        if row and row[0]:
+            import json as _json
+            wks = {st["week"] for st in _json.loads(row[0])["plan"]["steps"] if st.get("week")}
+    except Exception:
+        wks = set()
+    if not wks:
+        try:
+            from competition import cup_bracket_plan as _cbp
+            wks = set(_cbp.H1_WEEKS_6) | set(_cbp.h2_weeks_for_year(year))
+        except Exception:
+            wks = set()
+        return wks          # 계획이 아직 없을 때의 칸 정의는 캐시하지 않는다(5주 생성 뒤 실제 계획으로 바뀜)
+    _ENG_DOM_WEEKS_CACHE[year] = wks
+    return wks
+CLUB_DAY_LOOKAHEAD_LOG = []     # 규칙 때문에 날짜가 바뀐 경기(실험 집계용)
+_LOOKAHEAD_TABLES = (("cl_matches", "cl_entries", "cl_tournaments"), ("el_matches", "el_entries", "el_tournaments"),
+                     ("ecl_matches", "ecl_entries", "ecl_tournaments"))
 
 _BUSY_TABLES = (
     ("cup_matches", "cup_tournaments"),
@@ -368,6 +446,8 @@ _BUSY_TABLES = (
     # [2026-10 추가, 3단계 점검] 대륙 슈퍼컵(29주) — 빠져 있어서 그 주변 컵 경기 배정이
     # 슈퍼컵 경기일을 못 봤다. 날짜는 super_cup_engine이 정하므로 '고정' 일정으로 본다.
     ("sc_matches", "sc_tournaments"),
+    # [2026-12-12 신설] 카라바오컵(잉글랜드 리그컵) — 날짜 확정 대상 컵(아래 only_fixed에서 뺀다).
+    ("carabao_matches", "carabao_tournaments"),
 )
 
 
@@ -390,7 +470,8 @@ def club_busy_days(conn, year, week, team_ids, span=1, only_fixed=False, exclude
     for mt, tt in _BUSY_TABLES:
         # only_fixed: 날짜 확정 대상 컵(국내컵·3·4부컵·대륙대항전)은 빼고 '고정' 일정만 —
         # 실패 사유 '하한'(리그 등 고정 일정만으로도 불가능) 판정용.
-        if only_fixed and mt in ("cup_matches", "lower_cup_matches", "cl_matches", "el_matches", "ecl_matches"):
+        if only_fixed and mt in ("cup_matches", "lower_cup_matches", "cl_matches", "el_matches", "ecl_matches",
+                                 "carabao_matches"):
             continue
         if mt in exclude:
             continue
@@ -414,6 +495,244 @@ def club_busy_days(conn, year, week, team_ids, span=1, only_fixed=False, exclude
                 if a in idset:
                     out.setdefault(a, set()).add(d)
     return out
+
+
+def _cont_week_set():
+    try:
+        from competition import champions_engine as _cl
+        wks = set(range(_cl.CL_LEAGUE_WEEKS[0], _cl.CL_LEAGUE_WEEKS[1] + 1))
+        for _v in _cl.CL_ROUND_LEG_WEEKS.values():
+            wks.update(_v)
+        return wks
+    except Exception:
+        return set()
+
+
+def _lookahead_ctx(conn, year, week, teams):
+    """[실험 ②-나 보완] 이 배치 팀들의 '이번 주·다음 주 필요 경기' 재료.
+    반환: (pend {team: {주}} — 살아 있는데 그 주 유럽대항전 경기가 아직 없는 팀,
+           nxt [(home, away, 주, 유럽대항전 여부)] — 다음 주에 만들어졌는데 날짜 없는 이 팀들의 경기,
+           extra {team: set(day)} — 다음 주 평가용으로 W~W+2주 경기일)"""
+    cw = _cont_week_set()
+    weeks = [w for w in (week, week + 1) if w in cw]
+    pend, nxt = {}, []
+    if not teams or not year:
+        return pend, nxt, {}
+    if weeks:
+        alive, has = set(), {w: set() for w in weeks}
+        for mt, et, tt in _LOOKAHEAD_TABLES:
+            try:
+                alive.update(r[0] for r in conn.execute(
+                    f"""SELECT e.team_id FROM {et} e JOIN {tt} t ON t.id=e.tournament_id
+                        WHERE t.year=? AND t.status!='done' AND e.alive=1""", (year,)))
+                for h, a, w in conn.execute(
+                        f"""SELECT m.home_team_id, m.away_team_id, m.week FROM {mt} m JOIN {tt} t ON t.id=m.tournament_id
+                            WHERE t.year=? AND m.week IN ({",".join("?" * len(weeks))})""", (year, *weeks)):
+                    has[w].update((h, a))
+            except Exception:
+                continue
+        for t in teams & alive:
+            ws_ = {w for w in weeks if t not in has[w]}
+            if ws_:
+                pend[t] = ws_
+    cont_tabs = {mt for mt, _e, _t in _LOOKAHEAD_TABLES}
+    for _comp, mt, tt, active in _PENDING_TABLES:
+        try:
+            for h, a in conn.execute(
+                    f"""SELECT m.home_team_id, m.away_team_id FROM {mt} m JOIN {tt} t ON t.id=m.tournament_id
+                        WHERE {active} AND t.year=? AND m.week=? AND (m.day IS NULL OR m.day=0) AND m.home_score<0""",
+                    (year, week + 1)):
+                if h in teams or a in teams:
+                    nxt.append((h, a, week + 1, mt in cont_tabs))
+        except Exception:
+            continue
+    ids = set(teams) | {x for h, a, _w, _c in nxt for x in (h, a)}
+    extra = club_busy_days(conn, year, week + 1, ids) if (pend or nxt) else {}
+    return pend, nxt, extra
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# [2026-12-13 신설 — 카라바오컵 최종 설계 5번, 신민용 확정] 리그 경기 날짜 조정(전 나라·전 부수 같은 규칙).
+#   컵·3·4부컵·유럽대항전·카라바오컵 경기를 그 주 어느 날에 놓아도 양 팀 기존 경기와 2일(MIN_MATCH_DAY_GAP) 간격이 안 될 때만,
+#   실패로 처리하기 전에 '그 후보일을 막는 리그 경기 하나'(두 팀 중 한 팀의 경기)를 원래 날짜 ±1·±2·±3일 순서로 옮겨 본다.
+#   조건(하나라도 어기면 그 이동은 하지 않는다 — 옮기기 전에 전부 검사하므로 "옮겼다가 되돌리는" 경우가 생기지 않는다):
+#     · 대진·홈원정은 그대로(날짜·주 칸만 바꾼다). 원래 날짜 기준 ±3일 이내, 이미 지난 날·오늘 경기는 옮기지 않는다.
+#     · 옮긴 날: A매치 금지일 아님, 같은 반기(상반기 리그 시작일~168일 / 197~300일) 안, 리그 시작일 이후.
+#     · 그 리그 경기의 두 팀 모두: 옮긴 날이 다른 모든 경기(리그·모든 컵·유럽대항전·슈퍼컵·승강PO, 이 배치에서 방금 정한 날짜
+#       포함)와 2일 이상 간격, 그 주 리그 경기 3경기 이하(LEAGUE_MAX_MATCHES_PER_WEEK).
+#     · 군 리그(토요일 고정)·시즌 마지막 라운드(그 리그 마지막 날 — 전 구단 동시)는 옮기지 않는다.
+#     · 이미 날짜가 정해진 컵·유럽대항전 경기는 건드리지 않는다. 후보일을 막는 경기가 리그 경기 하나가 아니면(컵 경기이거나
+#       두 경기 이상) 옮기지 않는다.
+#   옮길 수 없으면 억지로 옮기지 않고 예전처럼 실패로 남긴다(CLUB_DAY_ASSIGN_LOG에 shift="불가"). 옮기면 LEAGUE_SHIFT_LOG에
+#   (경기, 원래 날짜, 새 날짜, 이유)를 남긴다. 기존에 문제가 없던 경기(가능일이 있는 경기)에서는 절대 동작하지 않는다.
+LEAGUE_DAY_SHIFT_ENABLED = True
+LEAGUE_SHIFT_MAX = 3
+LEAGUE_SHIFT_LOG = []
+
+
+def init_league_shift_table(c):
+    """옮긴 리그 경기의 원래 날짜·현재 날짜·이유(세이브에 남는다). 한 경기를 두 번 옮기더라도 ±3일은 '원래 날짜' 기준이다."""
+    c.execute("""CREATE TABLE IF NOT EXISTS league_day_shifts(
+        year INTEGER, match_id INTEGER, league_id INTEGER, orig_day INTEGER, cur_day INTEGER,
+        n_moves INTEGER DEFAULT 1, reason TEXT DEFAULT '', PRIMARY KEY(year, match_id))""")
+
+
+def _shift_orig_day(conn, year, mid, d0):
+    try:
+        r = conn.execute("SELECT orig_day FROM league_day_shifts WHERE year=? AND match_id=?", (year, mid)).fetchone()
+    except Exception:
+        return d0
+    return r[0] if r else d0
+
+
+def _league_shift_for(conn, year, week, h, a, busy, cand_days, cur_day, pending=None):
+    """위 블록 주석. 성공하면 (후보일, 이동 기록 dict)를 돌려주고 DB의 리그 경기 날짜·주를 바꾼다. 실패면 None.
+
+    [2026-12-13 보완, 10시즌 재검증 2001년 바레인 실측] pending = 같은 배치에서 아직 날짜가 없는 다른 경기들
+    [(home, away), ...]. 리그 경기를 옮기면 그 리그 경기의 상대 팀(이번 컵 경기와 무관한 팀)이 같은 배치에서
+    치러야 할 컵 경기의 유일한 가능일을 빼앗을 수 있다 — 실측: 6535 컵 경기를 위해 6527의 리그 경기를 251→250일로
+    옮기자, 6527의 같은 주 국내컵(6534전)이 쓸 수 있던 유일한 날 249일이 막혀 247·248일 이틀 연속이 생겼다.
+    그래서 이동 뒤 pending 경기 중 이동한 팀이 낀 경기가 (이동 전엔 가능일이 있었는데) 가능일 0이 되면 그 이동은 하지 않는다."""
+    from constants import (MIN_MATCH_DAY_GAP, is_club_blackout_day, CLUB_SEASON_END_DAY, WINTER_OFFER_START_DAY,
+                           LEAGUE_SECOND_HALF_START_DAY, LEAGUE_MAX_MATCHES_PER_WEEK, day_to_week)
+    ts = [t for t in (h, a) if t]
+    plans = []
+    for c in cand_days:
+        conf = [(t, x) for t in ts for x in busy.get(t, ()) if abs(c - x) < MIN_MATCH_DAY_GAP]
+        days_ = {x for _t, x in conf}
+        if len(days_) != 1:
+            continue
+        x = next(iter(days_))
+        rows = conn.execute(
+            """SELECT id, league_id, home_team_id, away_team_id, day FROM match_results
+               WHERE year=? AND day=? AND home_score<0 AND (home_team_id IN (%s) OR away_team_id IN (%s))"""
+            % (",".join("?" * len(ts)), ",".join("?" * len(ts))), (year, x, *ts, *ts)).fetchall()
+        if len(rows) != 1:
+            continue                       # 그 날을 막는 게 리그 경기 하나가 아님 — 옮기지 않는다
+        # 그 날 막힌 팀이 전부 그 리그 경기의 팀이어야 한다(다른 팀이 같은 날 컵 경기로 막혀 있으면 리그를 옮겨도 안 풀린다)
+        if not {t for t, _x in conf} <= {rows[0][2], rows[0][3]}:
+            continue
+        plans.append((c, rows[0]))
+    if not plans:
+        return None
+    try:
+        from military_service import military_legs_for_league as _mil
+    except Exception:
+        _mil = lambda _l: None
+    # 내 팀 경기는 화면에 이미 고정해 둔 일정(하루씩 진행 모드의 7일 묶음 — season_state.locked_sched) 안의 날로/날에서
+    # 옮기지 않는다 — 고정된 "경기" 칸과 실제 경기일이 어긋나지 않게. 고정 일정 밖의 날이면 다른 팀과 같은 규칙.
+    my_tid, lock_max = 0, 0
+    try:
+        import json as _json
+        st_ = conn.execute("SELECT step_mode, locked_sched FROM season_state WHERE id=1").fetchone()
+        if st_ and st_[0] and st_[1]:
+            lock_max = max((int(x[0]) for x in _json.loads(st_[1]) if x), default=0)
+        r_ = conn.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
+        my_tid = (r_[0] or 0) if r_ else 0
+    except Exception:
+        pass
+    for k in range(1, LEAGUE_SHIFT_MAX + 1):
+        for c, (mid, lid, p, q, d0) in plans:
+            if d0 <= cur_day or _mil(lid):
+                continue
+            od = _shift_orig_day(conn, year, mid, d0)   # 이미 한 번 옮긴 경기면 처음 날짜 기준으로 ±3일
+            _mine = bool(my_tid) and my_tid in (p, q)
+            last = conn.execute("SELECT MAX(day) FROM match_results WHERE league_id=? AND year=?", (lid, year)).fetchone()[0]
+            if d0 == last:
+                continue                   # 시즌 마지막 라운드(전 구단 동시)
+            first = conn.execute("SELECT MIN(day) FROM match_results WHERE league_id=? AND year=?", (lid, year)).fetchone()[0]
+            first_half = d0 < WINTER_OFFER_START_DAY
+            lo, hi = (first, WINTER_OFFER_START_DAY - 1) if first_half else (LEAGUE_SECOND_HALF_START_DAY, CLUB_SEASON_END_DAY)
+            for nd in (d0 + k, d0 - k):
+                if nd <= cur_day or nd < lo or nd > hi or nd >= last or is_club_blackout_day(nd, year):
+                    continue
+                if abs(nd - od) > LEAGUE_SHIFT_MAX:
+                    continue
+                if _mine and lock_max and (d0 <= lock_max or nd <= lock_max):
+                    continue
+                nw = day_to_week(nd)
+                pq = (p, q)
+                bd = club_busy_days(conn, year, nw, pq, span=1)
+                ok = True
+                for t in pq:
+                    s_ = set(bd.get(t, ())) | set(busy.get(t, ()))
+                    s_.discard(d0)
+                    if t in ts:
+                        s_.add(c)          # 이 배치에서 놓을 컵 경기
+                    if any(abs(nd - y) < MIN_MATCH_DAY_GAP for y in s_):
+                        ok = False
+                        break
+                    n_wk = conn.execute(
+                        """SELECT COUNT(*) FROM match_results WHERE year=? AND id<>? AND day BETWEEN ? AND ?
+                           AND (home_team_id=? OR away_team_id=?)""",
+                        (year, mid, (nw - 1) * DAYS_PER_WEEK + 1, nw * DAYS_PER_WEEK, t, t)).fetchone()[0]
+                    if n_wk + 1 > LEAGUE_MAX_MATCHES_PER_WEEK:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                # 컵 경기 후보일 c가 이제 양 팀 모두와 2일 이상 떨어지는가(옮긴 날 포함)
+                for t in ts:
+                    s_ = set(busy.get(t, ()))
+                    s_.discard(d0)
+                    if t in pq:
+                        s_.add(nd)
+                    if any(abs(c - y) < MIN_MATCH_DAY_GAP for y in s_):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                # [2026-12-13 보완] 같은 배치의 아직 날짜 없는 경기 중 이동한 팀(또는 이번 컵 팀)이 낀 경기가 가능일을 잃지 않는가
+                if pending:
+                    def _room(t2s, moved):
+                        n_ = 0
+                        for c2 in cand_days:
+                            good = True
+                            for t2 in t2s:
+                                b2 = set(busy.get(t2, ()))
+                                if moved:
+                                    if t2 in pq:
+                                        b2.discard(d0)
+                                        b2.add(nd)
+                                    if t2 in ts:
+                                        b2.add(c)
+                                if any(abs(c2 - y) < MIN_MATCH_DAY_GAP for y in b2):
+                                    good = False
+                                    break
+                            if good:
+                                n_ += 1
+                        return n_
+
+                    for h2, a2 in pending:
+                        t2s = [t2 for t2 in (h2, a2) if t2]
+                        if not (set(t2s) & set(pq)):
+                            continue           # 리그 이동과 무관한 경기(이번 컵 팀만 낀 경기는 이동 없이도 c를 잃는다)
+                        if _room(t2s, False) > 0 and _room(t2s, True) == 0:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                conn.execute("UPDATE match_results SET day=?, week=? WHERE id=?", (nd, nw, mid))
+                try:
+                    init_league_shift_table(conn)
+                    conn.execute("""INSERT INTO league_day_shifts(year, match_id, league_id, orig_day, cur_day, n_moves, reason)
+                                    VALUES(?,?,?,?,?,1,?) ON CONFLICT(year, match_id)
+                                    DO UPDATE SET cur_day=excluded.cur_day, n_moves=n_moves+1,
+                                                  reason=reason || ' / ' || excluded.reason""",
+                                 (year, mid, lid, od, nd, f"{week}주 {h}-{a} 컵 경기 {c}일"))
+                except Exception as _e:
+                    print("[LEAGUE-SHIFT] 기록 실패(이동은 유지):", _e, flush=True)
+                invalidate_league_day_map_cache()
+                bump_match_day_generation()
+                for t in pq:
+                    if t in busy:
+                        busy[t].discard(d0)
+                        busy[t].add(nd)
+                rec = dict(year=year, week=week, match_id=mid, league_id=lid, home=p, away=q, from_day=d0, to_day=nd, orig_day=od,
+                           cup_home=h, cup_away=a, cup_day=c)
+                LEAGUE_SHIFT_LOG.append(rec)
+                return c, rec
+    return None
 
 
 def assign_club_match_days(conn, year, week, pairs, comp, offsets=(2, 5, 3, 4, 1, 6, 0),
@@ -450,6 +769,62 @@ def assign_club_match_days(conn, year, week, pairs, comp, offsets=(2, 5, 3, 4, 1
         return res
 
     order = sorted(range(len(pairs)), key=lambda i: (len(_feasible(*pairs[i], busy)), i))
+    _blk = {}
+    if CARABAO_DEFER_TO_DOMESTIC_BATCH and comps and "카라바오컵" in comps and "국내컵" in comps:
+        # [실험 ②(나)] 같은 팀의 국내컵 경기가 같은 배치에 있으면 그 카라바오컵 경기는 그 국내컵 경기들 뒤로(나머지 순서 유지)
+        _blk = {i: {j for j in range(len(pairs)) if comps[j] == "국내컵" and ({pairs[j][0], pairs[j][1]} & {pairs[i][0], pairs[i][1]} - {None, 0})}
+                for i in range(len(pairs)) if comps[i] == "카라바오컵"}
+        _placed, _res, _wait = set(), [], []
+        for i in order:
+            if _blk.get(i) and not _blk[i] <= _placed:
+                _wait.append(i)
+            else:
+                _res.append(i); _placed.add(i)
+            moved = True
+            while moved:
+                moved = False
+                for w_ in list(_wait):
+                    if _blk[w_] <= _placed:
+                        _wait.remove(w_); _res.append(w_); _placed.add(w_); moved = True
+        order = _res + _wait
+    _pend, _nxt, _extra = (_lookahead_ctx(conn, year, week, teams) if CLUB_DAY_CONT_LOOKAHEAD else ({}, [], {}))
+
+    def _cand_days(w):
+        s0 = (w - 1) * DAYS_PER_WEEK + 1
+        return [s0 + off for off in offsets
+                if not is_club_blackout_day(s0 + off, year) and s0 + off <= CLUB_SEASON_END_DAY]
+
+    def _days_of(t, tent):
+        b = set(busy.get(t, ())) | set(_extra.get(t, ()))
+        if t in tent:
+            b.add(tent[t])
+        return b
+
+    def _avail(ts, w, tent):
+        bs = [_days_of(t, tent) for t in ts if t]
+        return sum(1 for c in _cand_days(w) if all(abs(c - x) >= MIN_MATCH_DAY_GAP for b in bs for x in b))
+
+    def _lookahead_score(i, h, a, cand):
+        """후보일 cand에 이 경기를 놓았을 때 필요 경기들의 남는 날(위 블록 주석의 비교 순서)."""
+        tent = {t: cand for t in (h, a) if t}
+        known = []
+        for j, (h2, a2) in enumerate(pairs):            # 같은 배치에서 아직 날짜 없는 이 팀들의 경기(이번 주)
+            if j != i and days[j] is None and ({h2, a2} & {h, a}):
+                known.append(_avail((h2, a2), week, tent))
+        for h2, a2, w2, _c in _nxt:                       # 다음 주에 만들어졌는데 날짜 없는 이 팀들의 경기
+            if {h2, a2} & {h, a}:
+                known.append(_avail((h2, a2), w2, tent))
+        unknown = [_avail((t,), w2, tent) for t in (h, a) if t in _pend for w2 in sorted(_pend[t])]
+        return (sum(1 for x in known if x > 0), sum(1 for x in unknown if x > 0), sum(known), sum(unknown))
+
+    def _has_cont_need(i, h, a):
+        if any(t in _pend for t in (h, a)):
+            return True
+        if any(c and ({h2, a2} & {h, a}) for h2, a2, _w, c in _nxt):
+            return True
+        _cont = {"챔피언스", "유로파", "컨퍼런스"}
+        return bool(comps) and any(j != i and days[j] is None and comps[j] in _cont and ({pairs[j][0], pairs[j][1]} & {h, a})
+                                   for j in range(len(pairs)))
     days = [None] * len(pairs)
     # [2026-10 신민용 확정] 군팀끼리의 경기(국군컵)는 무조건 수요일 — 군 리그가 토요일(+국군컵 없는 주
     # 수요일)에만 열리도록 짜여 있어 겹치지 않는다. 군인은 A매치 소집이 없어 금지 기간도 보지 않는다.
@@ -467,12 +842,135 @@ def assign_club_match_days(conn, year, week, pairs, comp, offsets=(2, 5, 3, 4, 1
                 for t in (h, a):
                     busy.setdefault(t, set()).add(days[i])
         order = [i for i in order if days[i] is None]
+    _joint_dom = CARABAO_DEFER_TO_DOMESTIC_BATCH and bool(comps) and "국내컵" in comps
+    _joint_euro = (CARABAO_EURO_JOINT and bool(comps) and week in _carabao_euro_weeks()
+                   and any(c in _EURO_COMPS for c in comps))   # [4번 (라)] 16·18주 배치만
+    if CARABAO_COMPONENT_SEARCH and comps and "카라바오컵" in comps and (_joint_dom or _joint_euro):
+        # [실험 ②(다)] 팀을 공유해 이어진 묶음(union-find) 중 국내컵·카라바오컵이 함께 있는 묶음만 동시 탐색
+        _par = {}
+
+        def _fd(x):
+            _par.setdefault(x, x)
+            r = x
+            while _par[r] != r:
+                r = _par[r]
+            return r
+        for i in order:
+            _par.setdefault(("m", i), ("m", i))
+            for t in pairs[i]:
+                if t:
+                    ra, rb = _fd(("m", i)), _fd(("t", t))
+                    if ra != rb:
+                        _par[ra] = rb
+        _grp = collections.defaultdict(list)
+        for i in order:
+            _grp[_fd(("m", i))].append(i)
+        for _g in _grp.values():
+            _has_dom = _joint_dom and any(comps[i] == "국내컵" for i in _g)
+            _has_euro = _joint_euro and any(comps[i] in _EURO_COMPS for i in _g)
+            if not (any(comps[i] == "카라바오컵" for i in _g) and (_has_dom or _has_euro)):
+                continue
+            if _has_euro:
+                # [4번 (라)] 우선순위 국내컵 > (그 밖의 컵) > 유럽대항전 > 카라바오컵 — 앞 경기부터 자기 가능일의 원래 요일 순서로
+                _prio = {"국내컵": 0, "카라바오컵": 3}
+                _vars = sorted(_g, key=lambda i: (_prio.get(comps[i], 2 if comps[i] in _EURO_COMPS else 1), order.index(i)))
+            else:   # 국내컵 묶음 — 예전 (다)와 같은 순서
+                _vars = [i for i in _g if comps[i] != "카라바오컵"] + [i for i in _g if comps[i] == "카라바오컵"]
+            _dom = {i: _feasible(*pairs[i], busy) for i in _vars}
+            if any(not _dom[i] for i in _vars if comps[i] != "카라바오컵"):
+                CLUB_DAY_COMPONENT_LOG.append(dict(year=year, week=week, size=len(_vars), result="국내컵 가능일 없음 — 순차 배정"))
+                continue
+            _ncb = sum(1 for i in _vars if comps[i] == "카라바오컵")
+            _best = [-1, None]; _nodes = [0]; _cur = {}
+
+            def _ok(i, d):
+                ti = {pairs[i][0], pairs[i][1]} - {None, 0}
+                return all(abs(d - dj) >= MIN_MATCH_DAY_GAP for j, dj in _cur.items()
+                           if dj is not None and ({pairs[j][0], pairs[j][1]} & ti))
+
+            def _dfs(k, got):
+                _nodes[0] += 1
+                if _nodes[0] > CARABAO_COMPONENT_NODE_LIMIT:
+                    return
+                rem = sum(1 for i in _vars[k:] if comps[i] == "카라바오컵")
+                if got + rem <= _best[0]:
+                    return
+                if k == len(_vars):
+                    _best[0], _best[1] = got, dict(_cur)
+                    return
+                i = _vars[k]
+                for d in _dom[i]:
+                    if _ok(i, d):
+                        _cur[i] = d
+                        _dfs(k + 1, got + (comps[i] == "카라바오컵"))
+                        del _cur[i]
+                        if _best[0] == _ncb:
+                            return
+                if comps[i] == "카라바오컵":
+                    _cur[i] = None
+                    _dfs(k + 1, got)
+                    del _cur[i]
+            _dfs(0, 0)
+            if _best[1] is None:
+                CLUB_DAY_COMPONENT_LOG.append(dict(year=year, week=week, size=len(_vars), nodes=_nodes[0],
+                                                   result="해 없음/탐색 한도 — 순차 배정"))
+                continue
+            for i, d in _best[1].items():
+                if d is not None:
+                    days[i] = d
+                    for t in pairs[i]:
+                        if t:
+                            busy.setdefault(t, set()).add(d)
+            CLUB_DAY_COMPONENT_LOG.append(dict(year=year, week=week, size=len(_vars), nodes=_nodes[0], carabao=_ncb,
+                                               carabao_ok=_best[0], result="동시 탐색",
+                                               euro=sum(1 for i in _vars if comps[i] in _EURO_COMPS)))
+        order = [i for i in order if days[i] is None]
     for i in order:
         h, a = pairs[i]
         f = _feasible(h, a, busy)
-        if f:
+        _deps = ([k for k, bl in _blk.items() if i in bl and days[k] is None]
+                 if (CARABAO_DEFER_TO_DOMESTIC_BATCH and comps and comps[i] == "국내컵" and _blk) else [])
+        if f and _deps and len(f) > 1:
+            # [실험 ②(나)] 같은 팀 카라바오컵 경기가 남아 있으면 그 경기들의 가능일이 가장 많이 남는 날(같으면 원래 순서)
+            def _dep_room(c):
+                saved = {t: set(busy.get(t, ())) for t in (h, a) if t}
+                for t in saved:
+                    busy.setdefault(t, set()).add(c)
+                r = [len(_feasible(*pairs[k], busy)) for k in _deps]
+                for t, b in saved.items():
+                    busy[t] = b
+                return (sum(1 for x in r if x > 0), sum(r))
+            d = max(f, key=lambda c: (_dep_room(c), -f.index(c)))
+            if d != f[0]:
+                CLUB_DAY_LOOKAHEAD_LOG.append(dict(comp=(comps[i] if comps else comp), year=year, week=week,
+                                                   home=h, away=a, day=d, default=f[0], why="국내컵→같은팀카라바오"))
+        elif f:
             d = f[0]
+            if len(f) > 1 and (_pend or _nxt) and _has_cont_need(i, h, a):
+                # [실험 ②-나 보완] 이번 주·다음 주 필요 경기들의 남는 날이 가장 많은 날(같으면 원래 요일 순서)
+                d = max(f, key=lambda c: (_lookahead_score(i, h, a, c), -f.index(c)))
+                if d != f[0]:
+                    CLUB_DAY_LOOKAHEAD_LOG.append(dict(comp=(comps[i] if comps else comp), year=year, week=week,
+                                                       home=h, away=a, day=d, default=f[0]))
         else:
+            # [5번] 가능일이 없을 때만 — 그 날을 막는 리그 경기 하나를 ±1~3일 옮겨 본다(위 _league_shift_for 주석)
+            _sh = None
+            if LEAGUE_DAY_SHIFT_ENABLED:
+                try:
+                    from game_engine import get_state as _gs
+                    _cur = (_gs() or {}).get("current_day") or 0
+                except Exception:
+                    _cur = 0
+                _sh = _league_shift_for(conn, year, week, h, a, busy,
+                                        [ws + off for off in offsets if not _unavailable(ws + off)], _cur,
+                                        pending=[pairs[j] for j in range(len(pairs)) if j != i and days[j] is None])
+            if _sh is not None:
+                d = _sh[0]
+                days[i] = d
+                for t in (h, a):
+                    if t:
+                        busy.setdefault(t, set()).add(d)
+                continue
             best_dist, d = -1, None
             for off in offsets:
                 cand = ws + off
@@ -487,7 +985,7 @@ def assign_club_match_days(conn, year, week, pairs, comp, offsets=(2, 5, 3, 4, 1
                 d = first_open_club_day(ws + default_offset, year)
             CLUB_DAY_ASSIGN_LOG.append(dict(
                 comp=(comps[i] if comps else comp), year=year, week=week, day=d, home=h, away=a,
-                dist=best_dist,
+                dist=best_dist, shift=("불가" if LEAGUE_DAY_SHIFT_ENABLED else "꺼짐"),
                 reason=("하한" if not _feasible(h, a, base)
                         else ("먼저정한컵" if not _feasible(h, a, before) else "동시배정"))))
         days[i] = d
@@ -504,10 +1002,27 @@ _PENDING_TABLES = (
     ("챔피언스", "cl_matches", "cl_tournaments", "t.status!='done'"),
     ("유로파", "el_matches", "el_tournaments", "t.status!='done'"),
     ("컨퍼런스", "ecl_matches", "ecl_tournaments", "t.status!='done'"),
+    # [2026-12-12 신설] 카라바오컵 — 맨 뒤에 둔다(같은 배치 안 기존 대회 경기들의 순서는 그대로).
+    ("카라바오컵", "carabao_matches", "carabao_tournaments", "t.status='active'"),
 )
 
 
 def assign_pending_club_cup_days():
+    """[2026-12-13 감쌈, 신민용 확정 — 대륙 슈퍼컵 단판] 컵·대륙대항전 배치(_assign_pending_club_cup_days_core)를 끝낸
+    뒤, 같은 배치 범위(현재 주 + 1)에 들어온 단판 대륙 슈퍼컵 경기 날짜를 정한다(super_cup_engine.assign_pending_sc_days —
+    같은 주 다른 대회 날짜가 다 정해진 뒤라 리그 이동이 다른 경기 여지를 줄이지 않는다). 반환: 컵·대륙대항전 배정 수(예전과 같음)."""
+    n = _assign_pending_club_cup_days_core()
+    if club_cup_day_assign_enabled():
+        try:
+            from competition import super_cup_engine as _SCE
+            if _SCE.SC_ONE_MATCH:
+                _SCE.assign_pending_sc_days()
+        except Exception as e:
+            print(f"[SC-DAY] 단판 슈퍼컵 날짜 배정 실패(건너뜀): {e}")
+    return n
+
+
+def _assign_pending_club_cup_days_core():
     """[2026-10 신설, 3단계] 진행 중인 국내컵·3·4부컵·챔스·유로파·컨퍼런스에서
     '날짜가 아직 없는(0/NULL) 미진행 경기'를 모아, 연도·주차별로 대회를 가리지 않고
     한꺼번에 assign_club_match_days로 날짜를 확정·저장한다(측정 C와 같은 방식 —
@@ -548,12 +1063,22 @@ def assign_pending_club_cup_days():
     for y, wk, comp, mt, mid, h, a in sorted(pending, key=lambda x: (x[0], x[1])):
         if horizon and horizon[0] and (y, wk) > horizon:
             continue                       # 아직 먼 주 — 다음 호출에서 같은 주 경기와 함께
+        if (CARABAO_DEFER_TO_DOMESTIC_BATCH and comp == "카라바오컵" and horizon and horizon[0]
+                and (y, wk) == horizon and wk in _eng_domestic_round_weeks(conn, y)):
+            continue                       # [실험 ②(가)] 국내컵 라운드 주 — 국내컵 라운드가 생기는 W−1주 끝 배치까지 미룬다
+        if (CARABAO_EURO_JOINT and comp == "카라바오컵" and horizon and horizon[0]
+                and (y, wk) == horizon and wk in _carabao_euro_weeks()):
+            continue                       # [4번 (라)] 16·18주 — 유럽대항전 경기가 생기는 W−1주 끝 배치까지 미룬다
         groups.setdefault((y, wk), []).append((comp, mt, mid, h, a))
     if not groups:
         conn.close()
         return 0
     n = 0
     for (y, wk), ms in groups.items():
+        if any(cp == "카라바오컵" for cp, *_r in ms):
+            CLUB_DAY_BATCH_LOG.append(dict(year=y, week=wk, at_week=(horizon[1] - 1) if horizon else None,
+                                           carabao=sum(1 for cp, *_r in ms if cp == "카라바오컵"),
+                                           domestic=sum(1 for cp, *_r in ms if cp == "국내컵")))
         days = assign_club_match_days(conn, y, wk, [(h, a) for _, _, _, h, a in ms], None,
                                       comps=[comp for comp, _, _, _, _ in ms])
         by_table = collections.defaultdict(list)

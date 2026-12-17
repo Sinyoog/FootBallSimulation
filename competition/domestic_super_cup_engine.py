@@ -52,7 +52,7 @@ tactical_engine 시도/실패 시 폴백 중 "폴백"(_player_perf 기반) 쪽�
 import random
 
 from database import get_conn
-from constants import week_to_day, FIRST_HALF_START
+from constants import week_to_day, day_to_week, FIRST_HALF_START, MIN_MATCH_DAY_GAP
 from competition.competition_common import (
     CompetitionConfig, entry, clear_entry_cache, winner_of,
     league_day_map, pick_free_day, bump_match_day_generation,
@@ -477,8 +477,32 @@ def _pick_dsc_day(team_ids, year, conn=None):
     week_start = week_to_day(DOMESTIC_SC_WEEK)
     _c = conn or get_conn()
     day_map = league_day_map(_c, year, DOMESTIC_SC_WEEK, team_ids)
-    return pick_free_day(week_start, day_map, team_ids, week_start,
-                         offsets=tuple(range(7)))
+    day = pick_free_day(week_start, day_map, team_ids, week_start,
+                        offsets=tuple(range(7)))
+    # [2026-12-13 신설 — 카라바오컵 최종 설계 2번, 신민용 확정: "대회를 2일 연속으로 하지 않는 게 가장 중요한 규칙"]
+    # 4주차(22~28일)에 양 팀 리그 경기와 MIN_MATCH_DAY_GAP(2일) 이상 떨어진 날이 하나도 없으면, 예전엔 그중 가장
+    # 먼 날(=리그와 이틀 연속)로 넣었다. 이제 그 경우에만 3주차(15~21일)에서 늦은 날부터 찾아 2일 간격이 되는 날로
+    # 옮긴다 — 리그 개막(22일) 전 주라 잉글랜드 1부(15일 개막)가 아니면 15~20일은 항상 비어 있다(전 나라·전 쌍 달력
+    # 계산으로 확인). 4주차에 2일 간격 날이 있으면 예전과 완전히 같은 날이다. 3주차에도 없으면 예전 결과 그대로.
+    if _dsc_min_gap(day, day_map, team_ids) < MIN_MATCH_DAY_GAP:
+        early_start = week_to_day(DOMESTIC_SC_WEEK - 1)
+        early_map = league_day_map(_c, year, DOMESTIC_SC_WEEK - 1, team_ids)
+        early = pick_free_day(early_start, early_map, team_ids, early_start,
+                              offsets=tuple(range(6, -1, -1)))
+        if _dsc_min_gap(early, early_map, team_ids) >= MIN_MATCH_DAY_GAP:
+            DSC_EARLY_DAY_LOG.append((year, tuple(team_ids), day, early))
+            day = early
+    return day
+
+
+# [2026-12-13] 4주차에 2일 간격 날이 없어 3주차로 옮긴 기록 [(연도, 팀, 원래 고른 날, 옮긴 날)] — 검증용
+DSC_EARLY_DAY_LOG = []
+
+
+def _dsc_min_gap(day, day_map, team_ids):
+    """그 날과 양 팀 리그 경기일(day_map — 앞뒤 한 주 포함) 사이의 최소 간격(경기 없으면 99)."""
+    busy = [d for t in team_ids if t for d in day_map.get(t, ())]
+    return min((abs(day - d) for d in busy), default=99)
 
 
 # ─────────────────────────────────────────────
@@ -531,7 +555,7 @@ def _build_domestic_sc(year, country_id):
                     (tournament_id, stage, week, day, home_team_id, away_team_id,
                      is_my, my_team_id)
                  VALUES(?,'F',?,?,?,?,?,?)""",
-              (tid, DOMESTIC_SC_WEEK, day, home_id, away_id,
+              (tid, day_to_week(day), day, home_id, away_id,
                my_in, my_tid if my_in else 0))
     # [2026-09 신설] 경기일이 새로 생겼으니 _week_intl_cl_day 캐시 무효화
     # (competition_common.match_day_generation 주석 참고).
@@ -547,7 +571,7 @@ def _build_domestic_sc(year, country_id):
         add_log(f"🏆 {year}년 {name} 대진 확정: "
                 f"{he.get('flag','')}{he.get('team_name','?')} vs "
                 f"{ae.get('flag','')}{ae.get('team_name','?')} "
-                f"({DOMESTIC_SC_WEEK}주차)", "event")
+                f"({day_to_week(day)}주차)", "event")
 
 
 def start_all_domestic_super_cups(year, season):
@@ -674,23 +698,23 @@ def start_all_domestic_super_cups(year, season):
                             (tournament_id, stage, week, day, home_team_id, away_team_id,
                              is_my, my_team_id)
                          VALUES(?,'F',?,?,?,?,?,?)""",
-                      (tid, DOMESTIC_SC_WEEK, day, home_id, away_id,
+                      (tid, day_to_week(day), day, home_id, away_id,
                        my_in, my_tid if my_in else 0))
             if my_in or cid == my_cid:
-                created_logs.append((tid, name, home_id, away_id))
+                created_logs.append((tid, name, home_id, away_id, day))
         except Exception as e:
             print(f"국내 슈퍼컵 생성 오류(country_id={cid}, 건너뜀):", e)
     bump_match_day_generation()   # [2026-09] 위와 동일
     conn.commit()
     conn.close()
     clear_entry_cache()
-    for tid, name, home_id, away_id in created_logs:
+    for tid, name, home_id, away_id, day in created_logs:
         he = entry(DSC_CFG, tid, home_id)
         ae = entry(DSC_CFG, tid, away_id)
         add_log(f"🏆 {year}년 {name} 대진 확정: "
                 f"{he.get('flag','')}{he.get('team_name','?')} vs "
                 f"{ae.get('flag','')}{ae.get('team_name','?')} "
-                f"({DOMESTIC_SC_WEEK}주차)", "event")
+                f"({day_to_week(day)}주차)", "event")
 
 
 # ─────────────────────────────────────────────

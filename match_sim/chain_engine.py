@@ -605,7 +605,8 @@ def _build_tab(ents, role_w, aff_table, gk_lane_c=0.0):
 
 # [2026-12-01 신설, 신민용 확정 — 국가대표 개인 득점 독점 완화] 예선에서 신급 ST가 6경기 22~25골(팀 골의 60~75%,
 # 한 경기 7골)을 혼자 넣었다. 대승 자체(독일 vs 약체 7-0·10-0)는 그대로 두고, 한 선수 독식만 줄인다.
-# 지금은 국가대표 내 경기(tactical_engine.simulate_my_intl_match)에서만 켠다(scorer_conc) — 클럽 경기·AI끼리 경기는
+# [2026-12-14] 내 소속 클럽 경기(tactical_engine.simulate_my_match — CLUB_SCORER_CONC)에도 켠다. 아래 원래 설명: 처음엔
+# 국가대표 내 경기(tactical_engine.simulate_my_intl_match)에서만 켰다(scorer_conc) — 클럽 경기·AI끼리 경기는
 # 동결한 스타 캐리 기준선 그대로(아래는 그 경기들엔 안 걸린다).
 # 기준(신민용 확정): 캐리력 = 팀을 이기게 만드는 능력. 개인 득점 감소는 허용, 팀 승률·승점 감소는 허용 안 함.
 # 그래서 아래 ①~③은 우리 팀이 SCORER_CONC_LEAD(2)골 이상 앞설 때만 건다 — 동점·1골 차 접전에선 스타가 예전과
@@ -2024,7 +2025,8 @@ def simulate_chain_match(home_lineup, away_lineup, home_boost=0.0, away_boost=0.
                          home_str_add=0.0, away_str_add=0.0, mgr_diff=0.0, home_mgr_add=0.0, away_mgr_add=0.0,
                          home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0, scorer_conc=False):
     """tactical_engine.simulate_tactical_match과 같은 인자·같은 반환 키(+ time_info).
-    scorer_conc: [2026-12-01] 개인 득점 독점 완화(SCORER_CONC_*) — 국가대표 내 경기에서만 True. False면 예전과 같다.
+    scorer_conc: [2026-12-01] 개인 득점 독점 완화(SCORER_CONC_*) — 국가대표 내 경기, [2026-12-14] 내 소속 클럽 경기에서 True.
+      False면 예전과 같다.
     goal_mult: [2026-11 득점 환경] 그 대회 AI끼리 경기가 쓰는 득점 배율(리그 = 국가 득점 배율) —
       슈팅 xG에 곱한다(아래 _ChainMatch.shot). 1.0이면 예전과 비트 단위로 같다.
     home_prem_scale/away_prem_scale: [2026-11 스타 프리미엄 v2] 팀 프리미엄 기본 전력 감쇠 배율

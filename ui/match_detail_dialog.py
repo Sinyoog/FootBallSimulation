@@ -1275,6 +1275,300 @@ class LineupRatingsPanel(QWidget):
         return super().eventFilter(obj, ev)
 
 
+def _safe_set_text(w, text):
+    try:
+        w.setText(text)
+    except RuntimeError:      # 그 사이 창을 닫아 버튼이 지워진 경우
+        pass
+
+
+def _staff_names(data):
+    """경기 양 팀의 (감독, 수석코치) 이름 — {"home": (감독, 수석), "away": (...)}. 모르면 "".
+    순서: payload["staff"](게임 모드가 넣어 줌) → 관전 기록의 팀 id → 팀 이름(국가명이면 대표팀)으로 찾기.
+    연도는 경기 연도. 조회 실패는 빈 칸으로 넘어간다(복사 자체는 계속)."""
+    payload = data.get("payload") or {}
+    out = {"home": ("", ""), "away": ("", "")}
+    st = payload.get("staff")
+    if isinstance(st, dict):
+        for side in ("home", "away"):
+            v = st.get(side) or {}
+            out[side] = (v.get("manager") or "", v.get("assistant") or "")
+        return out
+    try:
+        year = int(data.get("year") or 0)
+    except (TypeError, ValueError):
+        year = 0
+    if not year:
+        return out
+    try:
+        import world_browser as wb
+        from database import get_conn
+    except Exception:
+        return out
+    conn = get_conn()
+    try:
+        for side in ("home", "away"):
+            mgr = asst = None
+            try:
+                tid = data.get(f"{side}_team_id")
+                raw = data.get(f"{side}_name", "") or ""
+                plain = _plain_team_name(raw)
+                if not tid:
+                    nat = conn.execute("SELECT id FROM countries WHERE name=?", (plain,)).fetchone()
+                    if nat is not None and plain == raw.strip():
+                        rows = conn.execute(
+                            "SELECT id, manager_id, start_year, end_year, end_reason FROM national_team_managers "
+                            "WHERE country_id=? AND start_year<=?", (nat[0], year)).fetchall()
+                        pick = wb._pick_tenure_for_year(rows, year)
+                        if pick:
+                            mgr = wb.get_manager_brief(pick["manager_id"], plain, year, conn)
+                        asst = wb.get_national_assistant_for_year(plain, year, "nation", conn)
+                    else:
+                        cand = conn.execute(
+                            "SELECT t.id, c.name FROM teams t LEFT JOIN countries c ON c.id=t.country_id "
+                            "WHERE t.name=?", (plain,)).fetchall()
+                        if len(cand) > 1 and raw.rstrip().endswith(")") and "(" in raw:
+                            _cn = raw[raw.rfind("(") + 1:-1].strip()
+                            cand = [r for r in cand if r[1] == _cn] or cand
+                        tid = cand[0][0] if cand else None
+                if tid:
+                    mgr = wb.get_team_manager_for_year(tid, year, conn)
+                    asst = wb.get_team_assistant_for_year(tid, year, conn)
+            except Exception as _e:
+                print(f"[MATCH-COPY] 감독 조회 실패({side}): {_e}", flush=True)
+            out[side] = ((mgr or {}).get("display_name") or "", (asst or {}).get("display_name") or "")
+    finally:
+        conn.close()
+    return out
+
+
+def _club_where(info):
+    """소속 dict(world_browser._players_club_at 모양) → "(웨스트햄 유나이티드) (잉글랜드 2부)". 모르면 "(소속 -)"."""
+    if not info or not info.get("club"):
+        return "(소속 -)"
+    cn, tier = info.get("club_country") or "", info.get("club_tier")
+    where = " ".join(x for x in (cn, f"{tier}부" if tier is not None else "") if x)
+    return f"({info['club']})" + (f" ({where})" if where else "")
+
+
+def _nat_side_clubs(data):
+    """[2026-12-13 신설, 신민용 요청: "경기 기록 복사 — 팀이 국대면 그 선수가 어디 팀인지, 그 팀이 어느 나라 몇 부인지"]
+    {"home": {선수 id: 소속 dict} 또는 None, "away": ...} — None이면 클럽 팀(소속 표시 안 함).
+    순서: payload["nat_clubs"](게임 모드가 넣어 줌 — 그 대회 소집 당시 소속) → 국가명 팀(대표팀 경기)이면 경기 연도·주차
+    시점 소속(world_browser._players_club_at — 세계 기록실 국가대표 명단의 "소집 당시 소속"과 같은 규칙).
+    리그(몇 부)는 그 해 그 팀이 뛴 리그(그 해 순위표, 없으면 지금 리그). 조회 실패는 빈 값(복사 자체는 계속)."""
+    payload = data.get("payload") or {}
+    out = {"home": None, "away": None}
+    nc = payload.get("nat_clubs")
+    if isinstance(nc, dict):
+        for side in ("home", "away"):
+            v = nc.get(side)
+            if isinstance(v, dict):
+                out[side] = {int(k): d for k, d in v.items() if str(k).lstrip("-").isdigit()}
+        return out
+    try:
+        year, week = int(data.get("year") or 0), int(data.get("week") or 0)
+    except (TypeError, ValueError):
+        return out
+    if not year:
+        return out
+    pr = payload.get("player_ratings") or {}
+    try:
+        import world_browser as wb
+        from database import get_conn
+    except Exception:
+        return out
+    conn = get_conn()
+    try:
+        for side in ("home", "away"):
+            raw = data.get(f"{side}_name", "") or ""
+            plain = _plain_team_name(raw)
+            if data.get(f"{side}_team_id") or plain != raw.strip():
+                continue
+            try:
+                if conn.execute("SELECT 1 FROM countries WHERE name=?", (plain,)).fetchone() is None:
+                    continue
+                ids = [e.get("id") for e in (pr.get(side) or []) if e and isinstance(e.get("id"), int)]
+                d = wb._players_club_at(conn, ids, year, week or 1)
+                if wb.MY_PLAYER_ID in ids:
+                    me = wb._my_club_at_year(conn, year)
+                    if me:
+                        d[wb.MY_PLAYER_ID] = me
+                out[side] = d
+            except Exception as _e:
+                print(f"[MATCH-COPY] 국가대표 소속 조회 실패({side}): {_e}", flush=True)
+    finally:
+        conn.close()
+    return out
+
+
+def _player_nations(ids):
+    """[2026-12-18 신설] {선수 id: 국적} — 현역·은퇴·내 선수. 경기 기록 복사의 클럽 선수 줄용(복사할 때 지금 값으로 조회)."""
+    out = {}
+    ids = sorted({i for i in ids if isinstance(i, int)})
+    if not ids:
+        return out
+    try:
+        import world_browser as wb
+        from database import get_conn
+        conn = get_conn()
+    except Exception:
+        return out
+    try:
+        real = [i for i in ids if i >= 0]
+        for k in range(0, len(real), 500):
+            part = real[k:k + 500]
+            ph = ",".join("?" * len(part))
+            for tbl in ("ai_players_retired", "ai_players"):
+                out.update({r[0]: r[1] for r in conn.execute(
+                    f"SELECT id, nationality FROM {tbl} WHERE id IN ({ph})", part) if r[1]})
+        if wb.MY_PLAYER_ID in ids:
+            r = conn.execute("SELECT nationality FROM my_player WHERE id=1").fetchone()
+            if r and r[0]:
+                out[wb.MY_PLAYER_ID] = r[0]
+    except Exception as _e:
+        print(f"[MATCH-COPY] 국적 조회 실패: {_e}", flush=True)
+    finally:
+        conn.close()
+    return out
+
+
+def build_match_copy_text(data, timeline=None):
+    """[2026-12-12 신설] 경기 상세 → 복사용 텍스트. 이름은 축약 없는 원래 이름(평점표·교체 기록의 name).
+    맨 위 대회·스코어 → 팀마다 감독·수석코치·포메이션·선발(자리·이름·평점·골/도움/카드)·교체 투입·교체 →
+    경기 내역(전반·후반·연장·승부차기) → 경기 통계."""
+    payload = data.get("payload") or {}
+    hn = _plain_team_name(data.get("home_name", "")) or "홈"
+    an = _plain_team_name(data.get("away_name", "")) or "원정"
+    hs, as_ = data.get("home_score", 0), data.get("away_score", 0)
+    L = []
+    if payload.get("header_text"):
+        L.append(str(payload["header_text"]))
+    else:
+        L.append(f"{data.get('league_name', '')} · {data.get('year', '')}년 {data.get('week', '')}주차")
+    loc = "중립 경기" if payload.get("neutral") else ""
+    L.append(f"{hn} {hs} - {as_} {an}" + (f"  ({loc})" if loc else ""))
+    s90 = payload.get("score_90")
+    if payload.get("went_extra_time") and isinstance(s90, (list, tuple)) and len(s90) == 2:
+        L.append(f"정규시간 {s90[0]}-{s90[1]} · 연장 종료 {hs}-{as_}")
+    pso = payload.get("pso") if isinstance(payload.get("pso"), dict) else None
+    if pso and pso.get("score"):
+        L.append(f"승부차기 {pso.get('score')}")
+    if payload.get("result_text"):
+        L.append(str(payload["result_text"]))
+    L.extend(str(x) for x in payload.get("lineup_notes") or [])      # [2026-12-18 게임 모드] 부진으로 선발 제외
+
+    pr = payload.get("player_ratings") or {}
+    subs = payload.get("subs") or {}
+    staff = _staff_names(data)
+    nat_clubs = _nat_side_clubs(data)
+    # [2026-12-18 신민용 요청: "국대는 이름 (소속팀)인데 클럽이면 이름 (국적)으로"] 소속을 안 쓰는 쪽(클럽·베스트 11) 선수
+    nations = _player_nations([e.get("id") for s in ("home", "away") if nat_clubs.get(s) is None
+                               for e in (pr.get(s) or []) if e])
+
+    def _mark(e):
+        bits = []
+        if e.get("is_gk"):
+            if e.get("saves"):
+                bits.append(f"선방 {e['saves']}")
+        else:
+            if e.get("goals"):
+                bits.append(f"골 {e['goals']}")
+            if e.get("assists"):
+                bits.append(f"도움 {e['assists']}")
+        y, r = int(e.get("yellow_cards") or 0), int(e.get("red_cards") or 0)
+        if y:
+            bits.append("경고" + (f" {y}" if y > 1 else ""))
+        if r:
+            bits.append("퇴장")
+        if e.get("subbed_in") and e.get("on_min"):
+            bits.append(f"{int(e['on_min'])}' 투입")
+        if e.get("subbed_out") and e.get("off_min"):
+            bits.append(f"{int(e['off_min'])}' 교체 아웃")
+        return ("  [" + ", ".join(bits) + "]") if bits else ""
+
+    def _pline(e, clubs=None):
+        rt = e.get("rating")
+        if clubs is not None:
+            # [2026-12-13] 국가대표: "CAM  윤승민 (웨스트햄 유나이티드) (잉글랜드 2부) OVR 87 평점 6.8  [...]"
+            ov = e.get("ovr")
+            otxt = f" OVR {int(round(float(ov)))}" if isinstance(ov, (int, float)) else ""
+            rtxt = f" 평점 {float(rt):.1f}" if isinstance(rt, (int, float)) else ""
+            return (f"  {(e.get('position') or '-'):<4} {e.get('name') or '-'} "
+                    f"{_club_where(clubs.get(e.get('id')))}{otxt}{rtxt}{_mark(e)}")
+        rtxt = f"  {float(rt):.1f}" if isinstance(rt, (int, float)) else ""
+        nat = nations.get(e.get("id"))
+        return (f"  {(e.get('position') or '-'):<4} {e.get('name') or '-'}" + (f" ({nat})" if nat else "")
+                + f"{rtxt}{_mark(e)}")
+
+    for side, nm, tag in (("home", hn, "홈"), ("away", an, "원정")):
+        allp = [e for e in (pr.get(side) or []) if e]
+        starters = [e for e in allp if e.get("started") is not False]
+        bench_in = [e for e in allp if e.get("started") is False]
+        L.append("")
+        fm = _match_formation_of([e for e in (pr.get(side) or []) if not (e and e.get("started") is False)])
+        L.append(f"■ {nm} ({'중립' if payload.get('neutral') else tag})" + (f" — {fm}" if fm else ""))
+        mg, asst = staff.get(side, ("", ""))
+        L.append(f"감독: {mg or '-'} / 수석코치: {asst or '-'}")
+        clubs = nat_clubs.get(side)
+        if starters:
+            L.append("[선발]")
+            L.extend(_pline(e, clubs) for e in starters)
+        if bench_in:
+            L.append("[교체 투입]")
+            L.extend(_pline(e, clubs) for e in bench_in)
+        sd = subs.get(side) or []
+        if sd:
+            L.append("[교체]")
+            for s_ in sd:
+                mn = int(s_.get("disp") or s_.get("min") or 0)
+                L.append(f"  {mn}'  OUT {s_.get('out_name') or '?'} → IN {s_.get('in_name') or '?'}")
+        if not starters and not sd:
+            L.append("(선수 기록 없음)")
+
+    if timeline:
+        L.append("")
+        L.append("[경기 내역]")
+        for title, ph in (("전반", PHASE_FIRST), ("후반", PHASE_SECOND), ("연장 전반", PHASE_ET1),
+                          ("연장 후반", PHASE_ET2)):
+            its = sorted([t for t in timeline if _event_phase(t[0]) == ph],
+                         key=lambda x: (_min_sortkey(x[0]), x[3]))
+            if not its:
+                continue
+            L.append(f"- {title}")
+            for m, t, _c, _k in its:
+                L.append(f"  {_fmt_min(m)}'  {t}")
+    if pso and pso.get("kicks"):
+        L.append(f"- 승부차기 ({hn} {pso.get('home_goals', 0)} - {pso.get('away_goals', 0)} {an})")
+        sc = {"home": 0, "away": 0}
+        for k in pso["kicks"]:
+            ok = k.get("res") == "goal"
+            if ok and k.get("side") in sc:
+                sc[k["side"]] += 1
+            mk = "성공" if ok else ("실축(선방)" if k.get("res") == "saved" else "실축")
+            L.append(f"  {k.get('n', '')}번  {k.get('name') or '?'} ({hn if k.get('side') == 'home' else an})"
+                     f"  {mk}  [{sc['home']}-{sc['away']}]")
+
+    ts = payload.get("team_stats")
+    if ts and ts.get("home") and ts.get("away"):
+        h, a = ts["home"], ts["away"]
+        L.append("")
+        L.append(f"[경기 통계]  {hn} - {an}")
+        rows = (("점유율", f"{h.get('poss', 0)}%", f"{a.get('poss', 0)}%"),
+                ("슈팅", h.get("shots", 0), a.get("shots", 0)),
+                ("유효 슈팅", h.get("shots_on", 0), a.get("shots_on", 0)),
+                ("코너킥", h.get("corners", 0), a.get("corners", 0)),
+                ("파울", h.get("fouls", 0), a.get("fouls", 0)),
+                ("패스 성공률", f"{float(h.get('pass_acc', 0)) * 100:.0f}%", f"{float(a.get('pass_acc', 0)) * 100:.0f}%"),
+                ("오프사이드", h.get("offsides", 0), a.get("offsides", 0)),
+                ("옐로카드", h.get("yellow_cards", 0), a.get("yellow_cards", 0)),
+                ("레드카드", h.get("red_cards", 0), a.get("red_cards", 0)),
+                ("세이브", h.get("saves", 0), a.get("saves", 0)))
+        for lab, hv, av in rows:
+            L.append(f"  {lab}: {hv} - {av}")
+    return "\n".join(L)
+
+
 class MatchDetailDialog(QDialog):
     def __init__(self, data, parent=None):
         super().__init__(parent)
@@ -1359,7 +1653,9 @@ class MatchDetailDialog(QDialog):
         rs_color = {"승": "#4488ff", "무": "#888888", "패": "#ff4444"}.get(rs, "#ccc")
 
         # ── 헤더: 리그 / 주차 / 스코어 ──────────────────────────
-        head = QLabel(f"⚽ {data.get('league_name','')}  ·  "
+        # [2026-12-12 게임 모드] payload["header_text"]가 있으면(게임 모드 경기 — 연도·주차가 없다) 그 문구를 쓴다.
+        head = QLabel(f"{payload['header_text']}  ({loc})" if payload.get("header_text") else
+                      f"⚽ {data.get('league_name','')}  ·  "
                       f"{data.get('year','')}년 {data.get('week','')}주차  ({loc})")
         head.setStyleSheet("color:#44ccff;font-size:13px;font-weight:bold;")
         head.setWordWrap(True)
@@ -1418,9 +1714,18 @@ class MatchDetailDialog(QDialog):
             rs_color = "#4488ff" if _won else "#ff4444"
         else:
             res = QLabel(f"({rs})")
+        if payload.get("result_text") is not None:   # [2026-12-12 게임 모드] 홈 기준 승패 대신 결과 문구
+            res = QLabel(payload["result_text"])
+            rs_color = "#cccccc"
         res.setStyleSheet(f"color:{rs_color};font-size:14px;font-weight:bold;")
         res.setAlignment(Qt.AlignmentFlag.AlignCenter)
         root.addWidget(res)
+        if payload.get("lineup_notes"):                # [2026-12-18 게임 모드] 부진으로 선발 제외
+            nl = QLabel("\n".join(str(x) for x in payload["lineup_notes"]))
+            nl.setStyleSheet("color:#999999;font-size:11px;")
+            nl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            nl.setWordWrap(True)
+            root.addWidget(nl)
 
         line = QFrame(); line.setFrameShape(QFrame.Shape.HLine)
         line.setStyleSheet("color:#2a2a2a;")
@@ -1442,7 +1747,7 @@ class MatchDetailDialog(QDialog):
             elif benched or _reason == "bench":
                 _txt = "🪑 벤치 대기"
             elif _reason == "spectator":       # [G2] 사용자 감독 팀·구단주 구단 경기 관전 기록
-                _txt = "👀 관전 경기"
+                _txt = "🎮 게임 모드 경기" if payload.get("header_text") else "👀 관전 경기"
             else:
                 _txt = "결장"
             msg = QLabel(_txt)
@@ -1498,6 +1803,7 @@ class MatchDetailDialog(QDialog):
             for _ev in _fold_banners(events):
                 if isinstance(_ev, (list, tuple)) and len(_ev) >= 2:
                     _tl.append((_ev[0], str(_ev[1]), None, float(_min_sortkey(_ev[0]))))
+        self._copy_tl = _tl    # [2026-12-12] "경기 기록 복사"가 같은 타임라인을 쓴다
 
         def _phase_items(phase):
             _its = sorted([(m, t, c, _k) for m, t, c, _k in _tl if _event_phase(m) == phase],
@@ -1779,6 +2085,20 @@ class MatchDetailDialog(QDialog):
             if (_x, _y) != (_g.x(), _g.y()):
                 self.move(_x, _y)
 
+    def _copy_match_record(self, btn):
+        from PyQt6.QtGui import QGuiApplication
+        from PyQt6.QtCore import QTimer
+        try:
+            txt = build_match_copy_text(self._data, getattr(self, "_copy_tl", None))
+        except Exception as _e:
+            print(f"[MATCH-DETAIL] 경기 기록 복사 실패: {_e}", flush=True)
+            btn.setText("⚠ 복사 실패")
+            QTimer.singleShot(1500, lambda: _safe_set_text(btn, "📋 경기 기록 복사"))
+            return
+        QGuiApplication.clipboard().setText(txt)
+        btn.setText("✅ 복사됨")
+        QTimer.singleShot(1200, lambda: _safe_set_text(btn, "📋 경기 기록 복사"))
+
     def _show_stats(self):
         """[2026-08 버그수정, 신민용 리포트: "버튼 한 번 더 누르면 그
         창 닫히게 해줘"] 이미 열려 있으면 닫고(토글), 닫혀 있으면 연다.
@@ -1795,6 +2115,14 @@ class MatchDetailDialog(QDialog):
         super().closeEvent(event)
 
     def _add_close(self, root):
+        # [2026-12-12 신설, 신민용 요청: "경기 상세 닫기 버튼 위에 '경기 기록 복사' — 팀명, 감독·수석코치, 포메이션,
+        # 주전, 교체, 경기 통계까지 텍스트로. 이름은 L. 마리니 같은 축약이 아니라 원래 이름(로렌초 마리니)"]
+        cbtn = QPushButton("📋 경기 기록 복사")
+        cbtn.setStyleSheet("QPushButton{background:#22303a;color:#cde;border:1px solid #33506a;"
+                           "border-radius:6px;padding:8px;font-size:12px;font-weight:bold;}"
+                           "QPushButton:hover{background:#2b3d4a;}")
+        cbtn.clicked.connect(lambda: self._copy_match_record(cbtn))
+        root.addWidget(cbtn)
         btn = QPushButton("닫기")
         btn.setStyleSheet("QPushButton{background:#2a2a2a;color:#ccc;border:none;"
                           "border-radius:6px;padding:8px;font-size:12px;}"

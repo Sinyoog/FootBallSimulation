@@ -403,7 +403,12 @@ class MainWindow(QMainWindow):
         year   = st["current_year"]
         week   = st["current_week"]
         season = st["current_season"]
-        phase  = _phase_label(week, self.lang)
+        try:
+            from game_engine import my_league_first_week as _mlfw
+            _fw = _mlfw(p)
+        except Exception:
+            _fw = None
+        phase  = _phase_label(week, self.lang, _fw)
 
         # [2026-09 신설] 년도 앞에 현재 난이도, "N시즌 M주차"와 시즌 표시 사이에 나이 — 년생(생년)은 노출하지 않고 나이만.
         diff_idx   = 0 if self.lang == "ko" else 1
@@ -626,7 +631,7 @@ class MainWindow(QMainWindow):
 
 # ── 유틸 ──────────────────────────────────────────────────────
 
-def _phase_label(week, lang):
+def _phase_label(week, lang, first_week=None):
     """[2026-07 수정, 신민용 요청: "여름/겨울에 비시즌이 한 번씩 있으니
     상반기·하반기·비시즌 이렇게 1년에 비시즌이 2번 뜨면 좋겠다"]
     예전엔 여름(프리시즌, 1~3주)은 '비시즌'으로 뜨는데 겨울(국제대회
@@ -636,6 +641,9 @@ def _phase_label(week, lang):
     구간이라는 건 괄호로 부기해 정보 손실 없이 통일한다."""
     ps, pe = SEASON_PHASES["preseason1"]
     fs, fe = SEASON_PHASES["first_half"]; ss, se = SEASON_PHASES["second_half"]
+    # [2026-12-13 카라바오컵 6번] 내 리그가 3주차에 개막하면(잉글랜드 1부) 그 주부터 상반기 — 다른 리그는 예전 그대로
+    if first_week and first_week < fs and first_week <= week < fs:
+        return "상반기"  if lang=="ko" else "First Half"
     if   ps <= week <= pe:  return "비시즌"  if lang=="ko" else "Off-Season"
     elif fs <= week <= fe:  return "상반기"  if lang=="ko" else "First Half"
     elif week < ss:         return "비시즌"  if lang=="ko" else "Mid-Season"

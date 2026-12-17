@@ -2226,6 +2226,7 @@ _HIST_YEAR_TABLES_FOR_REPAIR = (
     "ai_player_position_history_half", "season_individual_awards",
     "league_season_standings", "league_season_standings_half",
     "team_season_lineup", "team_season_lineup_half", "team_b_history",
+    "team_season_player_stats",   # [2026-12-12] team_season_lineup과 같은 순간에 쓰인다 — 같은 규칙
 )
 
 
@@ -2251,6 +2252,7 @@ _HIST_CURRENT_YEAR_SNAPSHOT_DAY = {
     "ai_player_season_team_stats": (300, 43),
     "team_season_lineup": (300, 43),
     "ai_player_position_history": (300, 43),
+    "team_season_player_stats": (300, 43),   # [2026-12-12] team_season_lineup과 같음
 }
 
 
@@ -2268,6 +2270,7 @@ _HIST_CURRENT_YEAR_SNAPSHOT_DAY = {
 # 넘어가는 중) 기록이라 성격이 다르다.
 _HIST_TRANSITION_WRITES_CURRENT_YEAR = frozenset({
     "ai_player_position_history", "team_season_lineup",
+    "team_season_player_stats",   # [2026-12-12] team_season_lineup과 같은 순간(다음 시즌 스냅샷)에 쓰인다
 })
 
 
@@ -2697,6 +2700,8 @@ _HISTORY_TASK_SQL = {
         "(team_id, year, formation, slots_json, bench_json) VALUES (?,?,?,?,?)",
     "ai_player_position_history_half":
         "INSERT OR REPLACE INTO ai_player_position_history_half(player_id, year, position, role) VALUES (?,?,?,?)",
+    "team_season_player_stats":   # [2026-12-12 게임 모드] team_season_lineup과 같은 순간·같은 큐
+        "INSERT OR REPLACE INTO team_season_player_stats(year, player_id, st) VALUES (?,?,?)",
     "team_season_lineup_half":
         "INSERT OR REPLACE INTO team_season_lineup_half"
         "(team_id, year, formation, slots_json, bench_json) VALUES (?,?,?,?,?)",
@@ -3277,6 +3282,19 @@ def init_db(load=True):
         slots_json TEXT DEFAULT '[]', bench_json TEXT DEFAULT '[]')""")
     c.execute("""CREATE UNIQUE INDEX IF NOT EXISTS hist.idx_team_season_lineup_half_year_team
         ON team_season_lineup_half(year, team_id)""")
+    # [2026-12-12 신설, 신민용 확정 — 게임 모드(역대 팀 대회)] 위 team_season_lineup(그 해 팀 스냅샷)에
+    # 들어간 선수들의 "그 순간" 세부 능력치. ai_players에는 현재 값만 있고(노화는 신체 능력치부터 깎이는 등
+    # 고르게 변하지 않아 현재 값을 옮겨서는 과거 능력치를 복원할 수 없다), 은퇴하면 OVR·포지션만 남는다.
+    # team_season_lineup을 쓰는 바로 그 순간(ai_lifecycle._snapshot_season_positions의 팀 스냅샷)에 같이 쓴다 —
+    # 그래서 타이밍·연도 귀속·불러오기 복구 규칙도 team_season_lineup과 완전히 같다(_HIST_* 목록 참고).
+    # st = (ovr, age, ALL_STATS 15개 순서) 17개 값을 chr(값+1)로 바꾼 17글자 문자열(인코딩·디코딩은
+    # ai_lifecycle.stat_snap_encode/stat_snap_decode). 내 선수는 id -1(_MY_LINEUP_ID).
+    # PK를 (year, player_id)로 둔 이유: 한 해 행이 B-tree 끝에 붙기만 해서 해가 쌓여도 쓰기 시간이 그대로다
+    # (선수 먼저면 해마다 전 선수 자리에 끼워 넣느라 점점 느려진다 — 실측 20년 0.20s→0.47s vs 0.21s→0.22s).
+    # 게임 로직은 이 표를 읽지 않는다(기록 전용 — 게임 모드만 읽음).
+    c.execute("""CREATE TABLE IF NOT EXISTS hist.team_season_player_stats(
+        year INTEGER, player_id INTEGER, st TEXT,
+        PRIMARY KEY(year, player_id)) WITHOUT ROWID""")
 
     # [2026-09 신설, 신민용 요청: "세계 선수 검색에서 상반기/하반기를 다
     # 나눠야 한다 — 상반기엔 주전이었다가 하반기엔 로테이션으로 가는
@@ -4059,6 +4077,12 @@ def init_db(load=True):
     # cup_entries/cup_matches/cup_history와 완전히 같은 원칙, 테이블만 분리.
     from competition.lower_cup_engine import init_lower_cup_tables
     init_lower_cup_tables(c)
+    # [2026-12-12 신설] 카라바오컵(잉글랜드 리그컵) 전용 표 — competition/carabao_engine.py
+    from competition.carabao_engine import init_carabao_tables
+    init_carabao_tables(c)
+    # [2026-12-13 신설 — 카라바오컵 최종 설계 5번] 리그 경기 날짜 조정 기록(원래 날짜 보존 — ±3일은 원래 날짜 기준)
+    from competition.competition_common import init_league_shift_table
+    init_league_shift_table(c)
     # [2026-09 신설] 국내 슈퍼컵(domestic_super_cup_engine) — 대륙 슈퍼컵
     # (sc_*)과 별개로, 그 나라 1부 리그 우승팀 vs 국내컵 우승팀(단판,
     # 4주차)이 붙는 대회. 토너먼트가 아니라 매년 1경기뿐이라 sc_*보다
@@ -4987,6 +5011,11 @@ def init_db(load=True):
         # "마지막에 몇 명 남았는지"가 아니라 "원래 몇 팀이 있었는지"로
         # 강수가 정해지게 한다.
         "ALTER TABLE cup_tournaments ADD COLUMN standard_bracket_size INTEGER DEFAULT 0",
+        # [2026-12-12 신설, 신민용 확정: "국내컵 A-2 대진"] 대진 계획(competition/cup_bracket_plan.make_plan
+        # 결과 + 그 해 챔스 참가팀 id)과 진행 상태({"pos": 다음 단계, "waiting": 한 라운드 늦게 들어올 팀}).
+        # NULL이면 예전 방식(국군컵·업데이트 전에 시작된 대회).
+        "ALTER TABLE cup_tournaments ADD COLUMN bracket_plan TEXT DEFAULT NULL",
+        "ALTER TABLE cup_tournaments ADD COLUMN bracket_state TEXT DEFAULT NULL",
         # [2026-08 신설, 골 시상 시스템] awards에 골 이벤트 연결 + 표시용
         # 캐시(week/match_info) — goal_events와 조인 안 하고 상 목록 화면을
         # 바로 그리기 위한 캐시(league_season_standings와 같은 사전계산
@@ -8624,6 +8653,12 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     삭제는 그대로 다 수행). 실제 선수단 재생성은 그 다음 사용자가
     "새 게임"→"생성"/"랜덤 생성"을 눌러 reset_game_data()가 (skip 없이)
     다시 호출되는 시점에 진행률 창과 함께 정식으로 일어난다."""
+    # [2026-12-12] 게임 모드 저장 파일(game_mode_state.json) — 참가팀이 이전 세계 선수단이라 새 게임에서 지운다.
+    try:
+        from mode.store import clear_state as _gm_clear_state
+        _gm_clear_state()
+    except Exception as _e_gm:
+        print(f"[게임 모드] 저장 파일 정리 실패(건너뜀): {_e_gm}", flush=True)
     _apss_bump()        # [2026-11 성능] 새 게임 — 기록 DB 재사용 값 폐기
     _aip_bump()
     invalidate_intl_apps_cache()   # [2026-09] intl_squad 합계 캐시(새 DB/초기화 시 반드시 버린다)
@@ -8748,6 +8783,9 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               # 재사용되는 구조라, 안 지우면 이전 판의 3부/4부 컵 대진과
               # 우승 기록이 새 게임의 엉뚱한 팀 것으로 그대로 남는다.
               "lower_cup_tournaments","lower_cup_entries","lower_cup_matches","lower_cup_history",
+              # [2026-12-12 신설] 카라바오컵 — 위 주석의 "새 대회 표 추가 깜빡함" 재발 방지로 만들 때 같이 넣는다.
+              "carabao_tournaments","carabao_entries","carabao_matches","carabao_history",
+              "league_day_shifts",   # [2026-12-13] 리그 경기 날짜 조정 기록(5번) — 같은 이유로 만들 때 같이 넣는다
               # [2026-09 신설] 국내 슈퍼컵(domestic_super_cup_engine) — 위
               # lower_cup_*에서 이미 한 번 재발했던 "새 대회 표를 이 목록에
               # 추가하는 걸 깜빡함" 패턴의 다섯 번째 재발을 막기 위해,
@@ -8870,6 +8908,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               # 그대로 남아있었을 것(season_individual_awards와 동일한
               # 유령참조 패턴 — 다만 아직 사용자 리포트는 없었다).
               "hist.team_season_lineup", "hist.team_season_lineup_half",
+              # [2026-12-12] 위 두 표 선수들의 그 해 세부 능력치(게임 모드) — 같은 이유로 비운다.
+              "hist.team_season_player_stats",
               # [2026-08 신설] 연도별 평점/골/도움 요약(세계 축구 기록실
               # 확장) 아카이브도 위 ai_player_position_history와 완전히
               # 같은 이유로 새 게임 시작 시 비운다 — 이 프로젝트에서
@@ -9006,7 +9046,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     c.execute("DELETE FROM meta WHERE key='gk_short_after_offseason'")
     c.execute("DELETE FROM meta WHERE key='ai_age_year'")   # [2026-12-05] 새 게임 = 나이가 시작 연도 나이(fill_retired_extra_fields)
     # [2026-10] 내 경기 AI 선수 실측 기록 — player_id·tournament_id가 새 판에서 재사용된다.
-    for _rt in ("real_match_stats", "real_team_matches",
+    for _rt in ("real_match_stats", "real_team_matches", "form_log",
                 "gerd_muller_goals"):   # [2026-10-30] 게르트 뮐러상 칸별 골 — player_id가 새 판에서 재사용된다
         try:
             c.execute(f"DELETE FROM {_rt}")
@@ -9065,6 +9105,12 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         run_initial_enlistment(c, get_game_start_year())
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('military_init_year', ?)", (str(get_game_start_year()),))
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('military_log_year_v2', '1')")   # 새 게임은 고친 규약으로 기록됨
+    if not skip_ai_regen:
+        try:
+            import squad_depth as _sd_rst     # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 새 월드의 빈 후보 자리
+            print(f"[DEPTH] 새 월드 {_sd_rst.repair(c, get_game_start_year(), new_only=True)}")
+        except Exception as _sde:
+            print(f"[선수단 깊이] 새 월드 보정 실패(계속 진행): {_sde}")
     conn.commit()
     _rst_mark("포메이션/클럽전력 + commit")
     # [2026-09 신설 — 감독 시스템] 감독을 새 월드 기준으로 다시 만든다.
@@ -9543,8 +9589,10 @@ def set_ai_player_nationality(player_id: int, nationality: str, conn=None) -> bo
     붙여 표시 — get_ai_player_detail 등 참고), 임의 문자열이 그대로
     들어가면 화면상 국기가 안 붙거나 존재하지 않는 나라가 될 수 있다 —
     countries 테이블에 실제 존재하는 이름인지 검증한 뒤에만 반영한다.
-    선수가 없거나(retired 등 ai_players에 없는 id 포함) 국가명이 유효하지
-    않으면 아무것도 바꾸지 않고 False.
+    선수가 없거나 국가명이 유효하지 않으면 아무것도 바꾸지 않고 False.
+    [2026-12-18 신민용 요청: "은퇴해도 국대를 나간 게 아니면 국적 변경 가능하게"] 은퇴 선수(ai_players_retired)도
+    된다 — 조건은 국가대표 출전 기록 없음 하나(병역 조건은 이미 끝난 일이라 보지 않는다). 은퇴 후 감독·코치가 된
+    선수면 감독 국적도 같이 바꾸고(set_manager_nationality와 같은 원칙), 현직 대표팀 감독이면 그쪽 규칙대로 거부.
 
     [2026-09 수정, 위 true_nationality 컬럼 주석 참고] 이건 클럽 쿼터
     전환(_enforce_foreign_quota_worldwide 등)과 달리 사용자가 그 선수의
@@ -9556,7 +9604,9 @@ def set_ai_player_nationality(player_id: int, nationality: str, conn=None) -> bo
     conn = conn or get_conn()
     try:
         row = conn.execute("SELECT id FROM ai_players WHERE id=?", (player_id,)).fetchone()
-        if not row:
+        retired = row is None and conn.execute("SELECT 1 FROM ai_players_retired WHERE id=?",
+                                               (player_id,)).fetchone() is not None
+        if not row and not retired:
             return False
         valid = conn.execute("SELECT 1 FROM countries WHERE name=?", (nationality,)).fetchone()
         if not valid:
@@ -9566,6 +9616,13 @@ def set_ai_player_nationality(player_id: int, nationality: str, conn=None) -> bo
         # 먼저 막고 안내하지만, 다른 호출 경로가 생겨도 뚫리지 않게 여기서도 막는다.
         if get_ai_player_intl_caps(player_id, conn):
             return False
+        if retired:
+            _mgr = get_player_manager_ids([player_id], conn).get(player_id)
+            if _mgr:
+                return set_manager_nationality(_mgr, nationality, conn)   # 선수 기록 국적도 같이 바꾼다
+            conn.execute("UPDATE ai_players_retired SET nationality=? WHERE id=?", (nationality, player_id))
+            conn.commit()
+            return True
         # [2026-10 병역 시스템, 신민용 확정] 한국→타국은 미필만 가능(복무중·군필·면제 불가),
         # 바꾸면 "미필 이탈" 표시를 남긴다. 타국→한국은 귀화가 아니라 "원래 한국인" 취급:
         # 30세 이하 미필, 31세 이상 군필 — 단 미필 이탈 표시가 있으면 미필(다음 새해 강제 입대).
@@ -12143,6 +12200,8 @@ def _init_nationality_tables():
         _fl = _INTL_BREAKOUT_FLOOR.get(get_country_grade(name))
         if _fl is not None:
             _NAT_OVR_FLOOR[name] = _fl
+    # [2026-12-16] 국가별 기준선 덮어쓰기(constants.NAT_STAR_FLOOR_OVERRIDE 주석 참고)
+    _NAT_OVR_FLOOR.update(getattr(_C_seed_age, "NAT_STAR_FLOOR_OVERRIDE", {}) or {})
 
 
 # [2026-09 신설, 신민용 리포트: "레알 마드리드 후보로 OVR 70 이런 애들이
@@ -12177,12 +12236,31 @@ _NAT_OVR_FLOOR: dict = {}
 _NAT_OVER_CEIL_WEIGHT = 0.02
 
 
+_EURO_B_NATS = None
+
+
+def _euro_b_nats():
+    """유럽 B급 국가 집합(국대 등급 B·유럽 대륙). 한 번만 계산."""
+    global _EURO_B_NATS
+    if _EURO_B_NATS is None:
+        from constants import get_country_grade
+        from data.countries import COUNTRY_DATA
+        _EURO_B_NATS = {n for n, _f, c, _l, _r in COUNTRY_DATA if c == "유럽" and get_country_grade(n) == "B"}
+    return _EURO_B_NATS
+
+
 def _nat_ceiling_penalty(nat, slot_ovr):
     """이 국적이 이 슬롯 OVR을 감당할 수 있는지에 따른 가중치 배율."""
     if slot_ovr is None:
         return 1.0
     _fl = _NAT_OVR_FLOOR.get(nat)
-    return _NAT_OVER_CEIL_WEIGHT if (_fl is not None and slot_ovr >= _fl) else 1.0
+    if not (_fl is not None and slot_ovr >= _fl):
+        return 1.0
+    # [2026-12-16 신민용 확정] 유럽 B급은 90~94 자리만 벌점 완화(95+ 자리는 기존 ×0.02 그대로)
+    _w = getattr(_C_seed_age, "NAT_EURO_B_90_94_WEIGHT", 0) or 0
+    if _w and slot_ovr < 95 and nat in _euro_b_nats():
+        return _w
+    return _NAT_OVER_CEIL_WEIGHT
 
 
 _GRADE_TIER = {"F": 0, "E": 1, "D": 2, "C": 3, "B": 4, "A": 5, "S": 6, "SS": 7}

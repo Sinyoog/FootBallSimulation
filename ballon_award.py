@@ -212,7 +212,13 @@ def productivity(e):
     tgc = e.get("team_gc")
     tdef = (band(tgc, *TEAM_GC_BAND) * max(0.0, min(1.0, e.get("share") or 0.0)) * lvl) if tgc is not None else 0.0
     if pos in GK_POS:
-        gk_rel = (1 - DEF_TEAM_SHARE) * soft_band(e.get("gk_save"), *GK_SAVE_BAND) + DEF_TEAM_SHARE * tdef
+        # [2026-12-14 신민용 확정] 선방률의 GK 그룹 중앙값(GK_SAVE_BAND 하한) 초과분에만 리그 수준을 곱한다(야신상
+        # level_adjusted와 같은 원칙 — 같은 선방이라도 어디서 했는지). 발롱도르·골든보이·코파 트로피·대륙 올해의 선수
+        # GK 공통. 팀 수비(tdef)에는 원래부터 리그 수준이 들어가 있다.
+        gk_sv = e.get("gk_save")
+        if gk_sv is not None and gk_sv > GK_SAVE_BAND[0]:
+            gk_sv = GK_SAVE_BAND[0] + (gk_sv - GK_SAVE_BAND[0]) * max(0.0, min(1.0, lvl))
+        gk_rel = (1 - DEF_TEAM_SHARE) * soft_band(gk_sv, *GK_SAVE_BAND) + DEF_TEAM_SHARE * tdef
         prod = PROD_MIX * gk_rel + (1 - PROD_MIX) * vol
     else:
         prod = PROD_MIX * rel + (1 - PROD_MIX) * vol
@@ -379,6 +385,7 @@ TOP1_PATH_DESC = {
     "C-1": "C-1 리그 MVP + 공격P/평점 1위 + 챔스 8강↑",
     "C-2": "C-2 리그 득점·도움왕 + 공격P 1위·평점 3위↑ + 챔스 8강↑",
     "D": "D 5대 리그 우승 + 리그 MVP/득점왕",
+    "B-핵심": "B 유럽 밖 리그 — 국가대표 대회 성적 + 그 대회 핵심 활약",
 }
 
 
@@ -392,6 +399,8 @@ def top1_paths(g):
       tier1     소속 리그가 1부인가 · league_awards {'MVP', '득점왕', '도움왕'} 중 받은 것
       ga_rank / rt_rank  리그 공격포인트·평점 순위(1부터)"""
     out = []
+    if g.get("europe_league") is False:
+        return _top1_paths_non_europe(g)
     cl = g.get("cl_stage")
     if cl in TOP1_CL_SF or g.get("el_win") or g.get("sa_cl_win"):
         out.append("A")
@@ -421,6 +430,34 @@ def top1_paths(g):
     return out
 
 
+def _top1_paths_non_europe(g):
+    """[2026-12-14 신설, 신민용 확정 — 2번 A안] 유럽 밖 리그 소속(입력 europe_league False)의 1위 자격 — 국가대표 경로만,
+    그 대회 핵심 활약이 있어야 한다. 남미 챔스(리베르타도레스) 우승 · 리그 우승만으로는 1위가 안 된다(2~30위 순위는 점수
+    그대로). 대회별 인정 성적은 B와 같다(월드컵·유로 4강↑ · 코파 결승↑ · 그 밖 대륙선수권 우승) + 출전 50% +
+    핵심 활약(core — 그 대회 개인 기록이 4강 이상 팀 주전 중앙값(BD_IND_FLOOR)을 넘음, intl_core). 예외: 그 대회 MVP·
+    득점왕(월드컵·유로·코파)은 핵심 활약으로 본다."""
+    for t in g.get("intl") or ():
+        n, apps = t.get("n") or 0, t.get("apps") or 0
+        nm = t.get("name")
+        if n <= 0 or apps * 2 < n or nm not in TOP1_INTL_RULES:
+            continue
+        if t.get("stage") in TOP1_INTL_RULES[nm] and t.get("core"):
+            return ["B-핵심"]
+        if nm in TOP1_INTL_NAMES and (t.get("mvp") or t.get("scorer")):
+            return ["B-예외"]
+    return []
+
+
+def intl_core(row):
+    """[2026-12-14] 국가대표 주요 대회 한 개의 '핵심 활약' — 그 대회 개인 기록(intl_tournament_perf)이 대회·포지션별 최저선
+    (4강 이상 팀 주전 중앙값, BD_IND_FLOOR)보다 높은가. row = _ballon_dor_attach_intl의 bd_intl 한 줄."""
+    if not row or not row.get("apps"):
+        return False
+    grp = _ind_group(row.get("pos") or "")
+    f = BD_IND_FLOOR.get((row.get("name"), grp), BD_IND_FLOOR_GROUP[grp])
+    return intl_tournament_perf(row) > f
+
+
 # [2026-11-26 신설, 신민용 확정 — A-3] 1위 자격 예외 — 필터 적용 전 순서(상위 3명 경쟁까지 거친 순서)의 1위에게만
 #   자격을 추가로 인정한다(둘 중 하나라도 충족하면). 기존 자격 경로·점수·경쟁 순서·Top10·Top30 선정은 그대로.
 #   예외-리그우승(A-1): 그 1위가 5대 리그 1부 우승팀 소속(top1_paths 입력 big5_champ와 같은 판정).
@@ -441,6 +478,8 @@ def top1_exception_paths(top, g_first):
     out = []
     if not top:
         return out
+    if (g_first or {}).get("europe_league") is False:
+        return out              # [2026-12-14] 유럽 밖 리그 소속은 예외(리그우승·개인압도)로 1위가 되지 않는다
     if (g_first or {}).get("big5_champ"):
         out.append("예외-리그우승")
     p0 = top[0].get("personal")
@@ -640,6 +679,8 @@ def score_season_bd(entries):
         e["s_intl_team"] = W_INTL * max(0.0, min(1.0, e.get("intl_v") or 0.0))
         e["s_intl_ind"] = BD_IND_W * intl_individual(e.get("bd_intl"))
         e["s_intl"] = e["s_intl_team"] + e["s_intl_ind"]
+        # [2026-12-14] 발롱도르 팀 성적 강화 — 클럽 성과는 bd_club_value(league_v·cup_lv·cont_lv는 예전 값 그대로 남김)
+        e["team_v"] = bd_club_value(e)
     by_team = {}
     for e in entries:
         by_team.setdefault(e.get("team_id"), []).append(e)
@@ -647,8 +688,8 @@ def score_season_bd(entries):
         rk = decay_ranks(members)
         for e in members:
             e["team_rank_in_team"] = rk[id(e)]
-            e["decay"] = DECAY[min(rk[id(e)], len(DECAY) - 1)]
-            e["s_team"] = W_TEAM * e["team_v"] * e["decay"]
+            e["decay"] = BD_TEAM_DECAY[min(rk[id(e)], len(BD_TEAM_DECAY) - 1)]
+            e["s_team"] = BD_TEAM_W * e["team_v"] * e["decay"]
     for e in entries:
         e["trophy"] = e["s_team"] + e["s_intl"]
         e["total"] = e["personal"] + e["trophy"]
@@ -676,6 +717,41 @@ BD_E_CONT_STAGE = {"우승": 1.0, "준우승": 0.7, "4강": 0.5, "8강": 0.35, "
 BD_E_DECAY = (1.0, 0.5, 0.0)
 BD_E_CHALLENGE_GAP = 0.5
 BD_E_TOP, BD_E_POOL = 3, 10
+
+
+# ════════════════════════════════════════════════════════════════════════════════════════════════════════
+# [2026-12-14 신설, 신민용 확정 — 발롱도르 팀 성적 강화] 발롱도르 전용(score_season_bd · contest_top3). 기존 소속팀 성적
+#   (W_TEAM 1.5, 단계표가 완만 — 챔스 준우승 = 우승의 80%, 리그 2위 = 85%, 예상 우승 0.8 할인)으로는 6관왕 + 챔스 우승과
+#   리그 1관왕 + 챔스 준우승의 차이가 0.27점뿐이었다(신민용 리포트). 대륙 올해의 선수·골든보이(score_season)는 그대로.
+#   ① 배점 1.5 → 3.0(BD_TEAM_W) ② 리그 순위표 = E 표(1위 1.0 · 2위 0.65 · 3위 0.5 · 4위 0.4 …), 우승 난이도 할인 없음
+#   ③ 리그 위상 = 리그 수준^2(BD_LEAGUE_LEVEL_EXP — 리그 수준은 그 시즌 league_power ÷ 최고 리그라 고정 등급표를 따로
+#      두지 않는다. 예: 수준 0.95 → 0.90, 0.92 → 0.85, 0.83 → 0.69). 국내컵은 예전처럼 리그 수준 1회.
+#   ④ 원톱 명문 리그 보정 — 5대 리그 중 명문 3등급 구단이 하나뿐인 리그(data.prestige_clubs: 독일 바이에른 · 프랑스
+#      PSG)의 그 구단은 리그 성적만 × BD_SOLO_PRESTIGE_MULT(입력 solo_prestige). 대륙대회·국내컵에는 안 건다.
+#      발롱 점수에는 원래 명문 가산이 없어 중복 보정이 아니다(명문 보정은 경기 전력·이적 쪽).
+#   ⑤ 대륙대회 단계표를 가파르게(BD_CONT_STAGE — 준우승 0.55, 4강 0.4, 8강 0.25 …) × 대회 가중치 × 출전 비율(cont_wp)
+#   ⑥ 팀 안 개인 점수 순위 배분 100/50/25/15%(BD_TEAM_DECAY — 강팀 조연이 위로 올라오지 않게)
+#   ⑦ 상위 3명 경쟁(contest_top3)도 같은 클럽 성과·배점을 쓴다(다른 표를 쓰면 경쟁 단계에서 순서가 다시 뒤집힌다).
+#   11시즌 오프라인 재채점(테스트 런 2000~2010): 수상자 변화 0, 유럽 챔스 우승팀 최고 순위 16→6·16→8·24→15,
+#   상위 10명 중 팀 내 조연 26→20, 개인 점수 1위가 수상 못한 해 3/11 그대로.
+# ════════════════════════════════════════════════════════════════════════════════════════════════════════
+BD_TEAM_W = 3.0
+BD_TEAM_DECAY = (1.0, 0.5, 0.25, 0.15)
+BD_LEAGUE_LEVEL_EXP = 2.0
+BD_SOLO_PRESTIGE_MULT = 0.8
+BD_CONT_STAGE = {"우승": 1.0, "준우승": 0.55, "4강": 0.4, "8강": 0.25, "16강": 0.15, "플레이오프": 0.05, "리그페이즈": 0.03}
+
+
+def bd_club_value(e):
+    """발롱도르 클럽 성과 0~1 = 리그 0.4 + 국내컵 0.1 + 대륙대회 0.5(위 ①~⑤). 입력: league_rank·league_n·relegated·
+    league_level·solo_prestige·cup_v·cont_stage·cont_wp."""
+    lvl = e.get("league_level")
+    lvl = 1.0 if lvl is None else lvl
+    lv = e_league_rank_value(e.get("league_rank"), e.get("league_n"), e.get("relegated")) * lvl ** BD_LEAGUE_LEVEL_EXP
+    if e.get("solo_prestige"):
+        lv *= BD_SOLO_PRESTIGE_MULT
+    cont = BD_CONT_STAGE.get(e.get("cont_stage"), 0.0) * max(0.0, e.get("cont_wp") or 0.0)
+    return team_value(lv, (e.get("cup_v") or 0.0) * lvl, cont)
 
 
 def e_league_rank_value(rank, n_teams, relegated=False):
@@ -722,7 +798,8 @@ def contest_top3(top):
                          if rank_in[id(e)] == 0 and e["personal"] >= floor - BD_E_CHALLENGE_GAP - 1e-12]
     for e in pool:
         d = BD_E_DECAY[min(rank_in[id(e)], len(BD_E_DECAY) - 1)]
-        e["contest"] = e["personal"] + (e.get("s_intl") or 0.0) + BD_E_W_CLUB * e_club_value(e) * d
+        # [2026-12-14] 클럽 성과·배점을 기본 채점(bd_club_value · BD_TEAM_W)과 같게
+        e["contest"] = e["personal"] + (e.get("s_intl") or 0.0) + BD_TEAM_W * bd_club_value(e) * d
     win = sorted(pool, key=lambda e: (-round(e["contest"], 9), -round(e["personal"], 9), e["player_id"]))[:BD_E_TOP]
     wid = {id(e) for e in win}
     new = win + [e for e in top10 if id(e) not in wid] + lst[BD_E_POOL:]

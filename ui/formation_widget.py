@@ -2007,6 +2007,14 @@ def apply_custom_name_live(player_id: int, new_name: str):
                     w.refresh_roster()
         except RuntimeError:
             _LIVE_TEAM_PANELS.discard(w)   # 이미 닫혀 C++ 객체가 사라진 패널
+    # [2026-12-12 신민용 요청] 열려 있는 게임 모드 창에도 바로 반영(창을 연 적이 없으면 모듈이 없어 건너뜀)
+    import sys as _sys
+    _gm = _sys.modules.get("ui.game_mode_window")
+    if _gm is not None:
+        try:
+            _gm.apply_name_live(player_id, new_name)
+        except Exception as _e:
+            print("[게임 모드] 이름 반영 실패(건너뜀):", _e, flush=True)
 
 
 def apply_ovr_edit_live(player_id: int):
@@ -2170,6 +2178,14 @@ def open_nationality_edit_dialog(parent, player_id: int, current_nationality: st
             f"(출전 기록: {_desc})")
         return None
 
+    # [2026-12-18] 은퇴 후 대표팀 감독이 된 선수 — 감독 국적과 같은 사람이라 감독 쪽 규칙(현직 대표팀 감독 잠금)을 따른다.
+    from database import get_player_manager_ids, is_current_national_manager
+    _mgr = get_player_manager_ids([player_id]).get(player_id)
+    if _mgr and is_current_national_manager(_mgr):
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.information(parent, "국적 변경 불가", "현직 대표팀 감독은 국적을 바꿀 수 없습니다.")
+        return None
+
     dlg = QDialog(parent)
     dlg.setWindowTitle("국적 변경 — 쉬움 난이도")
     dlg.setStyleSheet("QDialog{background:#1e1e1e;color:#ccc;}")
@@ -2266,7 +2282,8 @@ _RENAME_SCOPE_BTN_STYLE = (
     "#4caf50;font-weight:bold;}")
 
 
-def open_bulk_rename_dialog(parent, starters: list, bench: list, team_country: str = None) -> list:
+def open_bulk_rename_dialog(parent, starters: list, bench: list, team_country: str = None,
+                            keep_open: bool = False, on_saved=None, defer_browser: bool = False) -> list:
     """[2026-08 신설, 신민용 요청: "이름 일괄변경 — 리그명 표시줄 좌우/
     세계기록실 대회명 옆에 버튼을 만들어서, 쉼표로 구분한 이름을 위에서
     부터 순서대로 배정하고 싶다"] 메인 포메이션 화면(FormationWidget)과
@@ -2552,9 +2569,55 @@ def open_bulk_rename_dialog(parent, starters: list, bench: list, team_country: s
     btn_row.addWidget(cancel_btn)
     btn_row.addWidget(save_btn)
     v.addLayout(btn_row)
+    # [2026-12-12] defer_browser: 세계 축구 기록실은 지금 다시 그리지 않고 그 창으로 돌아갈 때(게임 모드 명단에서 부를 때)
+    _apply = (lambda _t, _n: _bulk_rename_apply(_t, _n, defer_browser=True)) if defer_browser else _bulk_rename_apply
 
-    save_btn.clicked.connect(dlg.accept)
-    cancel_btn.clicked.connect(dlg.reject)
+    # [2026-12-12 신민용 요청: "세계 축구 기록실 이름 일괄변경에서 이름을 바꾸면 창이 꺼지는데, 닫기 전까진
+    # 안 꺼지게"] keep_open이면 저장해도 창이 남는다 — 저장할 때마다 DB 저장·다른 화면 반영(_apply)을
+    # 바로 하고 on_saved(이번에 바뀐 쌍)로 호출부 화면도 다시 그린다. 입력칸은 비우고 미리보기·범위 인원은
+    # 새 이름 기준으로 다시 계산. 반환값은 창을 닫을 때까지 바뀐 쌍 전부.
+    _all_changed = []
+    status_lbl = None
+    if keep_open:
+        cancel_btn.setText("닫기")
+        status_lbl = QLabel("")
+        status_lbl.setStyleSheet("color:#8fd18f;font-size:11px;")
+        btn_row.insertWidget(0, status_lbl)
+
+        def _save_keep():
+            nonlocal unnamed_targets
+            _rk = next((k for k, b in scope_btns.items() if b.isChecked()), "all")
+            _names = [n.strip() for n in edit.toPlainText().split(",") if n.strip()]
+            _batch = _apply(_filter_nat(_role_lists[_rk], _cur_nat()), _names)
+            if not _batch:
+                status_lbl.setText("바뀐 이름이 없습니다")
+                return
+            _all_changed.extend(_batch)
+            _new = dict(_batch)
+            for p in _all_rows:
+                if p.get("id") in _new:
+                    p["name"] = _new[p.get("id")]
+                    if "display_name" in p:
+                        p["display_name"] = _new[p.get("id")]
+                    _named[p.get("id")] = _new[p.get("id")]
+            unnamed_targets = [p for p in all_targets if not _named.get(p.get("id"))]
+            _role_lists["unnamed"] = unnamed_targets
+            scope_btns["unnamed"].setEnabled(bool(unnamed_targets))
+            edit.blockSignals(True)
+            edit.clear()
+            edit.blockSignals(False)
+            _refresh_preview()
+            status_lbl.setText(f"✅ {len(_batch)}명 저장됨")
+            if on_saved is not None:
+                try:
+                    on_saved(_batch)
+                except Exception as _e:
+                    print("[이름 일괄변경] 화면 갱신 실패(건너뜀):", _e, flush=True)
+        save_btn.clicked.connect(_save_keep)
+        cancel_btn.clicked.connect(dlg.accept)
+    else:
+        save_btn.clicked.connect(dlg.accept)
+        cancel_btn.clicked.connect(dlg.reject)
 
     # [2026-09 신설, 신민용 리포트: "이름 짓고 엔터 누르면 지금은 한 칸
     # 아래로 가는데, 엔터 누르면 저장하기가 눌린 것처럼 만들어줘"]
@@ -2586,13 +2649,21 @@ def open_bulk_rename_dialog(parent, starters: list, bench: list, team_country: s
     # 있는 QDialog는 파이썬 참조가 사라져도 C++ 객체가 부모에 매달려
     # 계속 살아남는다 — 다 쓴 즉시 삭제 예약.
     dlg.deleteLater()
+    if keep_open:
+        return _all_changed
     if not _accepted:
         return []
 
     scope_key = next((k for k, b in scope_btns.items() if b.isChecked()), "all")
     target_list = _filter_nat(_role_lists[scope_key], _cur_nat())
     names = [n.strip() for n in _text.split(",") if n.strip()]
+    return _apply(target_list, names)
 
+
+def _bulk_rename_apply(target_list, names, defer_browser=False):
+    """이름 일괄변경 저장 + 열린 화면 반영 — 바뀐 (player_id, new_name) 쌍 리스트.
+    defer_browser: 열린 세계 축구 기록실은 지금 다시 그리지 않고 그 창이 다시 활성화될 때 반영."""
+    from database import set_ai_player_custom_name
     changed = []
     for pl, new_name in zip(target_list, names):
         pid = pl.get("id")
@@ -2610,8 +2681,9 @@ def open_bulk_rename_dialog(parent, starters: list, bench: list, team_country: s
         # 함수 지역 import로 한 번만 가져온다.
         # [2026-10 성능] 사람마다 기록실 창을 갱신하던 것(26명이면 역대 개인상 26번 재조회)을 마지막에 한 번만.
         try:
-            from ui.world_browser_window import apply_custom_names_live_to_browser
-            apply_custom_names_live_to_browser([pid for pid, _new_name in changed])
+            from ui.world_browser_window import apply_custom_names_live_to_browser, queue_renames_for_browser
+            (queue_renames_for_browser if defer_browser else apply_custom_names_live_to_browser)(
+                [pid for pid, _new_name in changed])
         except Exception:
             pass
     return changed
@@ -3494,7 +3566,13 @@ class FormationWidget(QWidget):
 
         self.copy_squad_btn.setText("✅ 복사됨")
         from PyQt6.QtCore import QTimer
-        QTimer.singleShot(1200, lambda: self.copy_squad_btn.setText("📋 스쿼드 기록 복사"))
+        # [2026-12-13] 1.2초 안에 창이 닫혀 버튼이 지워져도 예외 없이 넘어간다(world_browser_window._reset_btn_text_later와 같은 이유)
+        def _reset(_b=self.copy_squad_btn):
+            try:
+                _b.setText("📋 스쿼드 기록 복사")
+            except RuntimeError:
+                pass
+        QTimer.singleShot(1200, _reset)
 
     def _on_popup_closed(self, *_a):
         """팝업이 닫기 버튼/ESC/창닫기로 실제로 닫혔을 때 하이라이트와

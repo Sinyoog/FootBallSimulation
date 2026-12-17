@@ -156,6 +156,20 @@ _CONTINENTS = ("유럽", "아시아", "아프리카", "남미", "북미")
 _SF_DAY = week_to_day(SC_START_WEEK)          # Day1 — 준결승 2경기
 _FINAL_DAY = _SF_DAY + 5                       # Day6 — 3·4위전 + 결승
 
+# [2026-12-13 신설, 신민용 확정: "대륙 슈퍼컵 유로파랑 챔스 우승 2팀만 1대1 단판으로"] 대륙 슈퍼컵을 4팀(4강·결승·
+# 3/4위전)에서 **챔스 우승팀 vs 유로파 우승팀 단판 1경기(결승, 중립)**로 바꾼다. 이유: 4팀 형식은 29주(197~203일)
+# 한 주 안에 준결승 → 2일 뒤 결승/3·4위전을 넣어야 해서, 리그 경기가 주 중간에 있는 팀은 규칙(경기 간격 2일)상
+# 어떤 날짜로도 풀 수 없는 경우가 시즌마다 생겼다(10시즌 × 2시드 실측: 이틀 연속 91건, 해결 불가 50팀).
+# 단판 1경기는 7개 후보일 중 두 팀 모두 2일 간격인 날 하나만 있으면 되고, 없으면 리그 경기 하나를 ±1~3일 옮긴다
+# (competition_common._league_shift_for — 같은 안전 규칙). 같은 실측 일정으로 정적 판정: 100경기 중 73경기는 바로,
+# 27경기는 리그 1경기 이동으로 가능, 불가 0.
+# 날짜는 대회를 만들 때(챔스·유로파가 끝난 23주 무렵) 정하지 않고, 29주 컵·대륙대항전 날짜가 정해지는 배치
+# (competition_common.assign_pending_club_cup_days — 28주 시작) 바로 뒤에 정한다(assign_pending_sc_days). 일찍
+# 정하면서 리그를 옮기면 아직 날짜가 없는 다른 컵 경기의 여지를 줄여 다른 팀에 새 충돌이 생긴다(5번 작업 때
+# 준결승 이동을 막은 것과 같은 이유). False면 예전 4팀 형식 그대로. 이미 만들어진 예전 4팀 대회는 끝까지 예전대로 진행된다.
+SC_ONE_MATCH = True
+_SC_ONE_OFFSETS = (5, 6, 4, 3, 2, 1, 0)        # 1순위 = 예전 결승 기본일(offset 5), 그다음 늦은 쪽 → 이른 쪽
+
 
 def _pick_sc_days(team_ids, year, conn=None):
     """[2026-08 버그수정, 신민용 리포트: "슈퍼컵이 경기가 진행됐다고는
@@ -334,8 +348,11 @@ def _sc_log_if_short(conn, year, home, away, day, offsets):
                                     reason="하한" if lb else "먼저정한컵"))
 
 
-def _pick_one_sc_day(conn, year, team_ids, offsets):
-    """그 경기 두 팀만 기준으로 offsets 순서대로 날짜를 고른다."""
+def _pick_one_sc_day(conn, year, team_ids, offsets, allow_shift=False):
+    """그 경기 두 팀만 기준으로 offsets 순서대로 날짜를 고른다.
+    [2026-12-13 카라바오컵 최종 설계 5번] allow_shift=True(실제 배정할 때만)이고 2일 간격 날이 없으면, 실패로 두기 전에
+    competition_common._league_shift_for(리그 경기 날짜 ±1~3일 조정 — 같은 안전 규칙)로 그 날을 막는 리그 경기 하나를
+    옮겨 본다. 화면용 예약일 조회(_my_reserved_next_day)는 DB를 바꾸지 않도록 allow_shift=False 그대로."""
     from constants import MIN_MATCH_DAY_GAP
     busy = _sc_busy(conn, year, team_ids)
     best, best_day = -1, None
@@ -346,6 +363,20 @@ def _pick_one_sc_day(conn, year, team_ids, offsets):
             return cand
         if dist > best:
             best, best_day = dist, cand
+    if allow_shift:
+        from competition import competition_common as _CC
+        if _CC.LEAGUE_DAY_SHIFT_ENABLED:
+            try:
+                from game_engine import get_state as _gs
+                _cur = (_gs() or {}).get("current_day") or 0
+            except Exception:
+                _cur = 0
+            _bm = club_busy_days(conn, year, SC_START_WEEK, team_ids, exclude=("sc_matches",))
+            _busy = {t: set(_bm.get(t, ())) for t in team_ids if t}
+            _sh = _CC._league_shift_for(conn, year, SC_START_WEEK, team_ids[0], team_ids[1] if len(team_ids) > 1 else None,
+                                        _busy, [_SF_DAY + off for off in offsets], _cur)
+            if _sh is not None:
+                return _sh[0]
     return best_day if best_day is not None else _SF_DAY + offsets[0]
 
 
@@ -357,7 +388,7 @@ def _assign_sc_sf_days(tid, year):
         "WHERE tournament_id=? AND stage='SF'", (tid,)).fetchall()
     for r in rows:
         day = _pick_one_sc_day(conn, year, (r["home_team_id"], r["away_team_id"]),
-                               (0, 1, 2))
+                               (0, 1, 2), allow_shift=False)
         _sc_log_if_short(conn, year, r["home_team_id"], r["away_team_id"], day, (0, 1, 2))
         conn.execute("UPDATE sc_matches SET day=? WHERE id=?", (day, r["id"]))
     conn.commit()
@@ -404,7 +435,7 @@ def _assign_sc_final_days(tid, year):
                 day = reserved
             else:
                 day = _pick_one_sc_day(conn, year, (r["home_team_id"], r["away_team_id"]),
-                                       offsets)
+                                       offsets, allow_shift=True)
             _sc_log_if_short(conn, year, r["home_team_id"], r["away_team_id"], day, offsets)
             conn.execute("UPDATE sc_matches SET day=? WHERE id=?", (day, r["id"]))
     conn.commit()
@@ -428,6 +459,8 @@ def _season_finalists(year, continent):
     # 그런데 여기서 컨퍼런스 우승팀을 필수로 요구해서 남미 슈퍼컵이 매년 조용히 건너뛰어졌다.
     # 컨퍼런스를 열지 않는 대륙은 네 번째 팀을 유로파 준우승팀으로 한다(신민용 확정 — 챔스 1·2위
     # + 유로파 1·2위, 4팀 대회 형식 그대로).
+    if SC_ONE_MATCH:
+        return _season_two_champions(year, continent)
     from competition.continental_qualification import CONFERENCE_TEAM_CAP
     no_conference = CONFERENCE_TEAM_CAP.get(continent, 1) <= 0
     ecl_t = None if no_conference else get_tournament(CONFERENCE_CFG, year, continent)
@@ -469,6 +502,78 @@ def _season_finalists(year, continent):
             "ovr": src.get("ovr", 50),
         })
     return seeds
+
+
+def _season_two_champions(year, continent):
+    """[2026-12-13 신설, SC_ONE_MATCH] 그 해 그 대륙 챔스 우승팀 + 유로파 우승팀 2팀 시드. 두 대회가 끝나야 하고(컨퍼런스는
+    보지 않는다 — 남미처럼 컨퍼런스가 없는 대륙도 같은 규칙), 우승팀을 특정할 수 없거나 두 팀이 같으면 None
+    (_season_finalists와 같은 처리 — 그 해 그 대륙 슈퍼컵을 조용히 건너뛴다)."""
+    cl_t = get_tournament(CHAMPIONS_CFG, year, continent)
+    el_t = get_tournament(EUROPA_CFG, year, continent)
+    if not (cl_t and el_t and cl_t["status"] == "done" and el_t["status"] == "done"):
+        return None
+    cl_champion, _ = _finalist_pair("cl_matches", cl_t["id"])
+    el_champion = el_t["winner_team_id"] or None
+    if not (cl_champion and el_champion) or cl_champion == el_champion:
+        return None
+    seeds = []
+    for team_id, role, src_cfg, src_tid in ((cl_champion, "cl_champion", CHAMPIONS_CFG, cl_t["id"]),
+                                             (el_champion, "el_champion", EUROPA_CFG, el_t["id"])):
+        src = entry(src_cfg, src_tid, team_id)
+        seeds.append({
+            "team_id": team_id, "role": role,
+            "team_name": src.get("team_name", "?"), "flag": src.get("flag", ""),
+            "country": src.get("country", ""), "grade": src.get("grade", ""),
+            "ovr": src.get("ovr", 50),
+        })
+    return seeds
+
+
+def _assign_sc_one_day(tid, year):
+    """[2026-12-13 신설, SC_ONE_MATCH] 단판 1경기의 날짜 — 그 경기 두 팀 기준으로 29주 7개 후보일(_SC_ONE_OFFSETS 순)
+    중 2일 간격인 날, 없으면 리그 경기 하나를 ±1~3일 옮겨서(allow_shift), 그래도 없으면 가장 먼 날(실패 기록)."""
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT id, home_team_id, away_team_id FROM sc_matches "
+        "WHERE tournament_id=? AND stage='F' AND home_score<0 AND (day IS NULL OR day=0)", (tid,)).fetchall()
+    for r in rows:
+        day = _pick_one_sc_day(conn, year, (r["home_team_id"], r["away_team_id"]), _SC_ONE_OFFSETS, allow_shift=True)
+        _sc_log_if_short(conn, year, r["home_team_id"], r["away_team_id"], day, _SC_ONE_OFFSETS)
+        conn.execute("UPDATE sc_matches SET day=? WHERE id=?", (day, r["id"]))
+    conn.commit()
+    conn.close()
+    return len(rows)
+
+
+def assign_pending_sc_days(horizon=None):
+    """[2026-12-13 신설, SC_ONE_MATCH] 날짜가 아직 없는 단판 슈퍼컵 경기를, 그 주(29주)가 배치 범위(horizon = (연도,
+    현재 주+1))에 들어오면 정한다 — competition_common.assign_pending_club_cup_days가 같은 주 컵·대륙대항전 배치를
+    끝낸 직후 부른다. horizon이 None이면 현재 상태로 계산. 반환: 날짜를 정한 경기 수."""
+    if horizon is None:
+        try:
+            from game_engine import get_state
+            _st = get_state() or {}
+            horizon = (_st.get("current_year") or 0, (_st.get("current_week") or 0) + 1)
+        except Exception:
+            return 0
+    conn = get_conn()
+    try:
+        rows = conn.execute(
+            """SELECT DISTINCT t.id, t.year FROM sc_matches m JOIN sc_tournaments t ON t.id=m.tournament_id
+               WHERE t.status!='done' AND m.stage='F' AND m.home_score<0 AND (m.day IS NULL OR m.day=0)
+                 AND NOT EXISTS (SELECT 1 FROM sc_matches s WHERE s.tournament_id=t.id AND s.stage='SF')
+                 AND (t.year < ? OR (t.year = ? AND m.week <= ?))""",
+            (horizon[0], horizon[0], horizon[1])).fetchall()
+    except Exception:
+        rows = []
+    conn.close()
+    n = 0
+    for r in rows:
+        n += _assign_sc_one_day(r["id"], r["year"])
+    if n:
+        bump_match_day_generation()
+        _invalidate_sc_active_cache()
+    return n
 
 
 def _build_super_cup(year, continent):
@@ -515,6 +620,19 @@ def _build_super_cup(year, continent):
     # OVR 기준으로 1v4/2v3으로 짝짓는다.
     t = get_tournament(SC_CFG, year, continent)
     start_knockout(SC_CFG, t, [s["team_id"] for s in seeds], SC_ROUND_WEEKS)
+    if len(seeds) == 2:
+        # [2026-12-13, SC_ONE_MATCH] 2팀이면 start_knockout이 곧바로 결승(F) 1경기를 만든다(first_stage_for(2)="F",
+        # 중립). 날짜는 지금 정하지 않는다 — 29주 배치(assign_pending_sc_days) 때 정한다. 이미 그 주가 배치 범위면
+        # (예외적으로 늦게 만들어진 경우) 바로 정한다.
+        assign_pending_sc_days()
+        bump_match_day_generation()
+        _invalidate_sc_active_cache()
+        from game_engine import add_log
+        add_log(f"🏆 {year}년 {name} 대진 확정: "
+                f"{seeds[0].get('flag','')}{seeds[0].get('team_name','?')} vs "
+                f"{seeds[1].get('flag','')}{seeds[1].get('team_name','?')} "
+                f"({SC_STAGE_KO['F']} 단판, {SC_START_WEEK}주차)", "event")
+        return
     # [2026-09] 준결승 2경기를 경기별로 날짜 배정(_assign_sc_sf_days 주석 참고).
     _assign_sc_sf_days(tid, year)
     # 경기일이 새로 생겼으니 _week_intl_cl_day 캐시 무효화
@@ -689,6 +807,10 @@ def process_super_cup_week(week, day=None):
 
     from game_engine import get_player
     p = get_player()
+    # [2026-12-13, SC_ONE_MATCH 안전장치] 정상이라면 28주 배치에서 이미 날짜가 정해져 있다. 혹시 날짜 없이 경기 주에
+    # 들어왔으면(배치를 거치지 않은 경로) 시뮬 전에 지금 정한다 — 날짜 0인 경기를 그 주 첫날 바로 치르지 않게.
+    if week >= SC_START_WEEK - 1:
+        assign_pending_sc_days((year, week + 1))
     for t in tours:
         conn = get_conn()
         if day is not None:

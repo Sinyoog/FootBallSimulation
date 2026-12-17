@@ -46,9 +46,10 @@ CONTEST_X = 0.10
 KO16 = frozenset({"16강", "8강", "4강", "3위", "4위", "준우승", "우승"})
 REMAIN = {"우승": 0, "준우승": 0, "3위": 0, "4위": 0, "4강": 1, "8강": 2, "16강": 3}
 STAGE_TABLE = {"cup": _Y.CUP_STAGE, "lower_cup": _Y.CUP_STAGE, "club": _Y.CONT_STAGE, "cwc": _Y.CONT_STAGE,
-               "intl": _Y.INTL_STAGE, "olympic": _Y.INTL_STAGE}
+               "intl": _Y.INTL_STAGE, "olympic": _Y.INTL_STAGE,
+               "carabao": _Y.CUP_STAGE}     # [2026-12-14] 카라바오컵 — 국내컵과 같은 단계표, 자기 묶음
 GROUP = {"league": "league", "cup": "cup", "lower_cup": "lower_cup", "club": "club", "cwc": "club",
-         "intl": "intl", "olympic": "olympic"}
+         "intl": "intl", "olympic": "olympic", "carabao": "carabao"}
 KINDS = tuple(GROUP)
 _DEFAULT_MEANS = (0.75, 1.3, 0.3)
 
@@ -77,7 +78,7 @@ def prepare_entry(e):
 
 def small_cup(comp):
     """16강 라운드가 없는 16팀 이하 녹아웃 국내컵·하위컵 — 참가팀 전원이 '최종 16팀 안'."""
-    if comp.get("kind") not in ("cup", "lower_cup") or comp.get("has_r16"):
+    if comp.get("kind") not in ("cup", "lower_cup", "carabao") or comp.get("has_r16"):
         return False
     n = comp.get("n_teams")
     if n is None:

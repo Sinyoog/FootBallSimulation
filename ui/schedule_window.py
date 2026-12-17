@@ -448,10 +448,10 @@ class ScheduleWindow(QDialog):
             ("🥉 컨퍼런스리그", [
                 ("리그 스테이지", lambda: self._make_champions_tab(
                     "groups", engine=conference_engine, comp_title="컨퍼런스리그",
-                    header_color="#20A464"), False),
+                    header_color="#A3C940"), False),
                 ("본선", lambda: self._make_champions_tab(
                     "ko", engine=conference_engine, comp_title="컨퍼런스리그",
-                    header_color="#20A464"), False),
+                    header_color="#A3C940"), False),
             ]),
             # 슈퍼컵은 리그 스테이지가 없는 4팀 다이렉트 토너먼트 —
             # 예전과 같이 대진표 한 장뿐이다(색상도 기존 버건디 유지).
@@ -471,6 +471,11 @@ class ScheduleWindow(QDialog):
                 ("내 경기", lambda: self._make_cup_tab(my_view=True), False),
                 ("전체 일정", lambda: self._make_cup_tab(my_view=False), True),
                 ("본선", lambda: self._make_cup_bracket_tab(), False),
+                # [2026-12-14 신민용 확정: "컵 대회 안에서 카라바오컵 예선 이런식으로"] 카라바오컵(잉글랜드 리그컵)은
+                # 따로 대분류를 두지 않고 컵대회 안에 단계 탭으로 — 예선(예비 라운드·1·2라운드 전체 경기 표)과
+                # 본선(32강~결승 대진표). 내 팀이 그 해 카라바오컵에 없으면 빌더가 None → 두 탭 모두 안 생긴다.
+                ("카라바오컵 예선", lambda: self._make_carabao_tab(prelim=True), False),
+                ("카라바오컵 본선", lambda: self._make_carabao_bracket_tab(), False),
             ]),
             ("🎗️ 3부·4부컵", [
                 ("내 경기", lambda: self._make_lower_cup_tab(my_view=True), False),
@@ -636,7 +641,8 @@ class ScheduleWindow(QDialog):
                     conn.close()
             if cat_label == "🎖️ 컵대회":
                 from competition import cup_engine
-                return bool(cup_engine._my_cup_tournament(p, year)) or bool(self._cup_all_exists())
+                return (bool(cup_engine._my_cup_tournament(p, year)) or bool(self._cup_all_exists())
+                        or self._my_carabao_t(p, year) is not None)   # [2026-12-14] 카라바오컵도 이 대분류 안
             if cat_label == "🎗️ 3부·4부컵":
                 from competition import lower_cup_engine
                 _lt = lower_cup_engine._my_lower_cup_tournament(p, year)
@@ -951,7 +957,33 @@ class ScheduleWindow(QDialog):
         conn.close()
         return n > 0
 
-    # ── 국제대회 탭 ──────────────────────────────
+    # ── 카라바오컵(잉글랜드 리그컵) ─────────────────
+    # [2026-12-13 신설] 색 — center_panel(일정 카드)·log_panel(로그 상자)·세계 기록실과 같은 값.
+    # [2026-12-14] 대분류는 없앴다 — 컵대회 대분류 안의 "카라바오컵 예선"/"카라바오컵 본선" 탭.
+    _CARABAO_COLOR = "#008F5E"
+    _CARABAO_PRELIM_ROUNDS = ("예비 라운드", "1라운드", "2라운드")
+
+    def _my_carabao_t(self, p, year):
+        """그 해 내 나라 카라바오컵 대회 — 내 팀이 참가팀(carabao_entries)이거나 경기에 들어 있을 때만(3·4부컵
+        _my_team_in_lower_cup과 같은 기준, 이적 전 팀으로 뛴 경기는 is_my로 남는다). 아니면 None."""
+        from competition import carabao_engine
+        my_tid = (p or {}).get("current_team_id") or 0
+        if not my_tid:
+            return None
+        t = carabao_engine._my_carabao_tournament(p, year)
+        if not t:
+            return None
+        conn = get_conn()
+        try:
+            if conn.execute("SELECT 1 FROM carabao_entries WHERE tournament_id=? AND team_id=? LIMIT 1",
+                            (t["id"], my_tid)).fetchone():
+                return t
+            if conn.execute("SELECT 1 FROM carabao_matches WHERE tournament_id=? AND (is_my=1 OR home_team_id=? "
+                            "OR away_team_id=?) LIMIT 1", (t["id"], my_tid, my_tid)).fetchone():
+                return t
+        finally:
+            conn.close()
+        return None
 
     def _make_intl_tab(self, mode="groups", qual=False, kinds=None, stage=None, tid=None):
         """[2026-09 확장, 신민용 리포트 19번: "랭킹 평가전은 경기 일정에
@@ -2467,12 +2499,44 @@ class ScheduleWindow(QDialog):
         t = lower_cup_engine._my_lower_cup_tournament(p, st["current_year"])
         if not t or not self._my_team_in_lower_cup(t["id"], p["current_team_id"]):
             return None
+        return self._cup_table_widget(t, p, "lower_cup_matches", "lower_cup_entries", "🎗️", "#00A6A6", my_view)
 
+    def _make_carabao_tab(self, my_view=False, prelim=False):
+        """[2026-12-13 신설] 카라바오컵 일정/결과 표 — 3·4부컵과 같은 표(_cup_table_widget)에 표 이름·아이콘·색만
+        바꿔 넘긴다. [2026-12-14] prelim=True면 예선 라운드(예비 라운드·1·2라운드) 전체 경기만 — 내 경기는 색으로 강조."""
+        from game_engine import get_state, get_player
+        st = get_state(); p = get_player()
+        if not st or not p or not p.get("current_team_id"):
+            return None
+        t = self._my_carabao_t(p, st["current_year"])
+        if not t:
+            return None
+        return self._cup_table_widget(t, p, "carabao_matches", "carabao_entries", "🥤", self._CARABAO_COLOR, my_view,
+                                      rounds=(self._CARABAO_PRELIM_ROUNDS if prelim else None),
+                                      view_label=("예선" if prelim else None))
+
+    def _make_carabao_bracket_tab(self):
+        """[2026-12-13 신설] 카라바오컵 본선 대진표(32강~결승) — 국내컵·3·4부컵 공용 _cup_bracket_widget 재사용."""
+        from game_engine import get_state, get_player
+        st = get_state(); p = get_player()
+        if not st or not p or not p.get("current_team_id"):
+            return None
+        t = self._my_carabao_t(p, st["current_year"])
+        if not t:
+            return None
+        return self._cup_bracket_widget(t, p, "carabao_matches", "carabao_entries", "🥤", self._CARABAO_COLOR)
+
+    def _cup_table_widget(self, t, p, match_tbl, entry_tbl, icon, color, my_view=False, rounds=None, view_label=None):
+        """3·4부컵·카라바오컵 공용 일정/결과 표(예전 _make_lower_cup_tab 본문 — 표 이름·아이콘·색만 인자로).
+        rounds: 이 라운드 이름들만(None = 전부). view_label: 제목 끝 괄호 글자(None = 내 경기/전체 일정)."""
+        from game_engine import day_to_full_date_str
         conn = get_conn()
         rows = conn.execute(
-            """SELECT * FROM lower_cup_matches WHERE tournament_id=?
+            f"""SELECT * FROM {match_tbl} WHERE tournament_id=?
                ORDER BY round_idx ASC, slot ASC""", (t["id"],)).fetchall()
         conn.close()
+        if rounds is not None:
+            rows = [r for r in rows if r["round_name"] in rounds]
         if not rows:
             return None
 
@@ -2494,10 +2558,10 @@ class ScheduleWindow(QDialog):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(6)
 
-        hdr = QLabel(f"🎗️ {t['year']}년 {t['name']}" +
+        hdr = QLabel(f"{icon} {t['year']}년 {t['name']}" +
                      (f"  —  현재 성적: {t['my_result']}" if t.get("my_result") else "") +
-                     ("  (내 경기)" if my_view else "  (전체 일정)"))
-        hdr.setStyleSheet("color:#00A6A6;font-size:14px;font-weight:bold;")
+                     (f"  ({view_label})" if view_label else ("  (내 경기)" if my_view else "  (전체 일정)")))
+        hdr.setStyleSheet(f"color:{color};font-size:14px;font-weight:bold;")
         lay.addWidget(hdr)
 
         cols = ["라운드", "날짜", "홈팀", "스코어", "원정팀", "결과"]
@@ -2516,7 +2580,7 @@ class ScheduleWindow(QDialog):
         entry_map = {
             er["team_id"]: (er["team_name"], er["tier"])
             for er in conn.execute(
-                "SELECT team_id, team_name, tier FROM lower_cup_entries WHERE tournament_id=?",
+                f"SELECT team_id, team_name, tier FROM {entry_tbl} WHERE tournament_id=?",
                 (t["id"],)).fetchall()
         }
         for i, r in enumerate(rows):
@@ -2536,14 +2600,17 @@ class ScheduleWindow(QDialog):
             else:
                 w2 = r["home_team_id"] if r["home_score"] > r["away_score"] else r["away_team_id"]
                 result = "승" if w2 == my_tid else ("무" if r["home_score"] == r["away_score"] else "패")
-            date_str = day_to_full_date_str(t["year"], r["day"])
+            # [2026-12-13] 카라바오컵은 라운드가 만들어진 뒤 그 주 직전에 날짜가 배정된다(배정 전 day=0) — 배정 전이면
+            # 주차만 보여준다. 3·4부컵은 day가 항상 채워져 있어 예전과 같다.
+            date_str = (day_to_full_date_str(t["year"], r["day"]) if r["day"]
+                        else f"{r['week']}주차 (날짜 미정)")
             vals = [r["round_name"], date_str, hn, score, an, result if (my_view or is_my) else ""]
             for j, v in enumerate(vals):
                 item = QTableWidgetItem(str(v))
                 if j in (0, 1, 3, 5):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 if is_my:
-                    item.setForeground(QColor("#00A6A6"))
+                    item.setForeground(QColor(color))
                 tbl.setItem(i, j, item)
         conn.close()
         lay.addWidget(tbl)

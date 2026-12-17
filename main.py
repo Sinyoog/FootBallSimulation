@@ -191,6 +191,10 @@ def main():
     # 표 칸 다시 누르면 선택 해제(_TableClickToggle 주석 참고). app에 붙여 두어 수명을 같이 한다.
     app._table_click_toggle = _TableClickToggle()
     app.installEventFilter(app._table_click_toggle.filter)
+    # [2026-12-13] 자기 복사 단축키가 없는 표(게임 모드 등)도 Ctrl+C로 선택 영역 전체를 그리드로 복사(ui/table_copy.py)
+    from ui.table_copy import TableGridCopy
+    app._table_grid_copy = TableGridCopy(app)
+    app.installEventFilter(app._table_grid_copy)
 
     # DB 초기화 (최초 1회 데이터 삽입)
     init_db()

@@ -29,6 +29,19 @@
 # 열린다. 다만 이벤트 로그(add_log)는 여전히 '내 나라(또는 대표국적)'
 # 대회일 때만 남긴다 — 안 그러면 관심 없는 200개국 소식이 매주 로그에
 # 다 쌓인다.
+# [2026-12-12 개편, 신민용 확정: "국내컵 참가 확대 · A-2 대진 · 2부 15주 제한"]
+# 새로 여는 국내컵(국군컵 제외)은 competition/cup_bracket_plan이 미리 계산한 대진 계획대로 진행한다
+# (_start_domestic_cup_for_country → _start_planned_cup, _start_next_round → _start_next_round_planned):
+#   · 참가 범위 확대(CUP_MAX_TIER_BY_COUNTRY) — 잉글랜드 8부, 프랑스·스페인·독일 7부, 브라질 6부, 이탈리아 4부
+#   · 5부 이하 "예선 N라운드" → 3·4부가 함께 합류하는 라운드부터 "1라운드" → … → 16강
+#   · 인원은 같은 부수 일부(무작위)를 한 라운드 늦게 들여 맞춘다 — 2부는 늦추지 않음(상반기 합류)
+#   · 챔스 참가팀(5주에 8주 배정 규칙으로 미리 셈)은 일반 1부보다 늦게, 대부분 16강에 바로 합류
+#   · 16강 전까지 1부는 하위 부수와 먼저 짝, 부전승은 마지막 수단(상위 부수부터, 같은 부수 안 무작위)
+#   · 1부 합류 전 라운드는 상반기(5·7·9·12·15주, 잉글랜드 5·6·8·10·12·15주), 뒤는 하반기(30·34·35·36·38·40·42주,
+#     짝수 해는 34 대신 33주 — cup_bracket_plan.h2_weeks_for_year). 2026-12-12 10시즌 검증(시드 777·2026) 후 채택
+# 국군컵(군대)과 이 업데이트 전에 시작된 대회(bracket_plan이 없는 행)는 예전 방식(_start_next_round_legacy)
+# 그대로 끝까지 간다.
+import json
 import random
 from database import get_conn
 
@@ -59,6 +72,10 @@ def _invalidate_cup_engine_caches():
     참고)."""
     _tier_teams_cache.clear()
     _entry_cache.clear()
+    try:
+        _CL_PRED_CACHE.clear()
+    except NameError:
+        pass
 
 # 라운드별 주차 후보 — 1부가 아직 합류 전이면 앞쪽(챔스 시작 전) 구간을,
 # 합류한 뒤로는 뒤쪽(챔스 이후) 구간을 순서대로 사용한다. round_counter를
@@ -145,21 +162,28 @@ CUP_NAME_BY_COUNTRY = {
 # 절대 넘을 수 없는 전역 상한이다 — CUP_MAX_TIER_BY_COUNTRY에 5보다 큰 값이
 # 있어도(예전 잉글랜드=10) 5로 잘린다. _cup_max_tier_for_country()에서
 # min(5, ...)로 강제한다.
+# [2026-12-12 개편, 신민용 확정: "국내컵 참가 범위 확대"] 리그가 깊은 나라는 더 아래 부수까지 참가한다
+# (그 부수 팀 전원). 잉글랜드 8부, 프랑스·스페인·독일 7부, 브라질 6부. S·A급 리그 나라는 최소 4부까지
+# (이탈리아 3→4부). 나머지 나라는 예전처럼 5부까지(DEFAULT). 전역 상한은 이 표의 최댓값(8).
 DEFAULT_CUP_MAX_TIER = 5
-CUP_ABSOLUTE_MAX_TIER = 5   # 6부 이상은 어느 나라든 컵 자체에 못 나감
+CUP_ABSOLUTE_MAX_TIER = 8
 
 CUP_MAX_TIER_BY_COUNTRY = {
-    "잉글랜드": 10,   # FA컵 — 실제론 훨씬 개방적이지만 CUP_ABSOLUTE_MAX_TIER(5)로 잘림
-    "스페인": 4,      # 코파 델 레이 — 1ª/2ª RFEF(3~4부)까지
-    "독일": 4,        # DFB-포칼 — 3부(리가)+지역컵 선발 4부팀까지, 전체 개방은 아님
-    "이탈리아": 3,    # 코파 이탈리아 — 세리에 A/B/C 일부까지로 제한적
+    "잉글랜드": 8,    # FA컵 — 8부부터 예선
+    "프랑스": 7,      # 쿠프 드 프랑스
+    "스페인": 7,      # 코파 델 레이
+    "독일": 7,        # DFB-포칼
+    "브라질": 6,      # 코파 두 브라지우
+    "이탈리아": 4,    # 코파 이탈리아 — S·A급 최소 4부
 }
+# 예전 방식(대진 계획 없이 라운드마다 인원 조절)으로 계속 여는 나라 — 국군컵(병역 시스템)
+LEGACY_CUP_COUNTRIES = ("군대",)
 
 
 def _cup_max_tier_for_country(country_id):
     """이 나라 컵대회가 참가시키는 최대 하부리그 티어(그 이하 부수는 컵에
     합류하지 않음). CUP_MAX_TIER_BY_COUNTRY에 없으면 DEFAULT_CUP_MAX_TIER,
-    있어도 CUP_ABSOLUTE_MAX_TIER(5)를 절대 못 넘는다."""
+    있어도 CUP_ABSOLUTE_MAX_TIER를 절대 못 넘는다."""
     conn = get_conn()
     row = conn.execute("SELECT name FROM countries WHERE id=?", (country_id,)).fetchone()
     conn.close()
@@ -517,10 +541,20 @@ def start_domestic_cup(year, season):
     for cid in country_ids:
         if cid in existing_cids:
             continue
-        _start_domestic_cup_for_country(year, cid, my_cid, add_log)
+        _start_domestic_cup_for_country(year, cid, my_cid, add_log, season=season)
 
 
-def _start_domestic_cup_for_country(year, cid, my_cid, add_log):
+def _start_domestic_cup_for_country(year, cid, my_cid, add_log, season=None):
+    """[2026-12-12] 국군컵만 예전 방식(_start_domestic_cup_legacy), 나머지는 대진 계획 방식."""
+    conn = get_conn()
+    row = conn.execute("SELECT name FROM countries WHERE id=?", (cid,)).fetchone()
+    conn.close()
+    if (row["name"] if row else "") in LEGACY_CUP_COUNTRIES:
+        return _start_domestic_cup_legacy(year, cid, my_cid, add_log)
+    return _start_planned_cup(year, cid, my_cid, add_log, season)
+
+
+def _start_domestic_cup_legacy(year, cid, my_cid, add_log):
     """한 나라의 컵대회 1개를 개막한다(대진 첫 라운드까지). start_domestic_cup()의
     국가별 반복 본체 — 예전 start_domestic_cup()의 내용을 그대로 country_id
     파라미터화한 것.
@@ -744,6 +778,13 @@ def _cup_bye_count(n, cap=64):
 
 
 def _start_next_round(t, p=None):
+    """[2026-12-12] 대진 계획이 있는 대회는 계획대로, 없는 대회(국군컵·업데이트 전 대회)는 예전 방식."""
+    if t.get("bracket_plan"):
+        return _start_next_round_planned(t, p=p)
+    return _start_next_round_legacy(t, p=p)
+
+
+def _start_next_round_legacy(t, p=None):
     """생존 풀(alive=1) + 다음 합류 티어를 합쳐 한 라운드를 만든다.
     합칠 티어가 더 없으면 생존 풀만으로 진행(순수 토너먼트 단계).
 
@@ -956,7 +997,7 @@ def _start_next_round(t, p=None):
         conn.commit(); conn.close()
         _t2 = get_cup_tournament(t.get("year"), t["country_id"])
         if _t2:
-            _start_next_round(_t2, p=p)
+            _start_next_round_legacy(_t2, p=p)
         return
     # [2026-10, 3단계] 날짜는 여기서 정하지 않는다 — 비워 둔(대기) 경기를 주 처리가
     # 끝난 뒤 competition_common.assign_pending_club_cup_days가 같은 주의 다른 컵
@@ -978,6 +1019,221 @@ def _start_next_round(t, p=None):
     conn.close()
     if _is_mine:
         add_log(f"🏆 {t['name']} {rname} 대진 확정 ({len(pool)}팀 + 부전승 {len(byes)}팀)", "event")
+
+
+# ═══════════════════════ [2026-12-12] 대진 계획 방식 ═══════════════════════
+_CL_PRED_CACHE: dict = {}
+
+
+def predict_cl_team_ids(year, season):
+    """이 해 챔피언스리그 참가팀(team_id 집합)을 8주 배정과 같은 규칙으로 미리 센다 —
+    continental_qualification.start_all_continental_competitions와 같은 입력(직전 시즌 순위,
+    대륙별 allocate_continental_slots, 4팀 미만이면 대회 없음). 국내컵은 5주에 열리므로 8주 전에
+    필요하다. 같은 해 결과는 캐시(시즌 전환 때 _invalidate_cup_engine_caches가 비움)."""
+    key = (year, season)
+    if key in _CL_PRED_CACHE:
+        return _CL_PRED_CACHE[key]
+    out = set()
+    prev = season - 1
+    if prev >= 0:
+        from competition import continental_qualification as _cq
+        for cont in ("유럽", "아시아", "아프리카", "남미", "북미"):
+            try:
+                alloc = _cq.allocate_continental_slots(cont, prev, year)
+            except Exception as e:
+                print(f"[CUP] 챔스 참가팀 예측 실패({cont}): {e}", flush=True)
+                continue
+            if len(alloc["champions"]) >= 4:
+                out.update(e["team_id"] for e in alloc["champions"])
+    _CL_PRED_CACHE[key] = out
+    return out
+
+
+def country_cup_inputs(cid, year, season, conn=None):
+    """대진 계획 입력 — ({참가 부수: 팀 수}, 이 나라 1부 중 챔스 참가팀 id 집합). cup_plan(리그 일정용
+    예측)도 같은 함수를 쓴다."""
+    _max_tier = _cup_max_tier_for_country(cid)
+    own = conn is None
+    if own:
+        conn = get_conn()
+    rows = conn.execute(
+        """SELECT t.id, l.tier FROM teams t JOIN leagues l ON t.league_id=l.id
+           WHERE l.country_id=? AND l.tier<=?""", (cid, _max_tier)).fetchall()
+    if own:
+        conn.close()
+    counts = {}
+    tier1 = set()
+    for tid_, tier in rows:
+        counts[tier] = counts.get(tier, 0) + 1
+        if tier == 1:
+            tier1.add(tid_)
+    cl = predict_cl_team_ids(year, season) & tier1
+    return counts, cl
+
+
+def _start_planned_cup(year, cid, my_cid, add_log, season):
+    from competition import cup_bracket_plan as BP
+    from game_engine import get_player
+    if season is None:
+        from game_engine import get_state
+        season = (get_state() or {})["current_season"]
+    counts, cl = country_cup_inputs(cid, year, season)
+    if sum(counts.values()) < 2:
+        return
+    plan = BP.make_plan(counts, len(cl), year)   # [2026-12-12] 하반기 주차는 그 해 A매치 기간 기준
+    p = get_player()
+    my_tid = p.get("current_team_id", 0) if (p and cid == my_cid) else 0
+    my_in = 1 if my_tid else 0
+    cup_name = _cup_name_for_country(cid)
+    n_real = sum(1 for s_ in plan["steps"] if s_["play"])
+    conn = get_conn(); c = conn.cursor()
+    c.execute("""INSERT INTO cup_tournaments(year, country_id, name, status,
+                 total_rounds, round_counter, pending_tiers, has_qualifying,
+                 my_in, my_team_id, standard_bracket_size, bracket_plan, bracket_state)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+              (year, cid, cup_name, "active", n_real, 0, "", plan["qual_rounds"], my_in, my_tid,
+               plan["std"], json.dumps({"plan": plan, "cl_ids": sorted(cl)}, ensure_ascii=False),
+               json.dumps({"pos": 0, "waiting": []})))
+    conn.commit(); conn.close()
+    if cid == my_cid:
+        add_log(f"🏆 {year}년 {cup_name} 개막 (참가 리그 {max(counts)}부까지, {plan['N']}팀)", "event")
+    t = get_cup_tournament(year, cid)
+    _start_next_round(t, p=p)
+
+
+def _planned_teams(cid, step, cl_ids, year):
+    """그 토큰 단계에 합류할 팀 [(team_id, name, ovr, tier)]."""
+    out = []
+    for tier in step["tiers"]:
+        for tid_, name, ovr in _tier_teams(cid, str(tier), year=year):
+            if tier == 1:
+                in_cl = tid_ in cl_ids
+                if (step["tok"] == "1b") != in_cl:
+                    continue
+            out.append((tid_, name, ovr, tier))
+    return out
+
+
+def _cross_pairs(pool):
+    """[2026-12-12 신민용 확정] 16강 전까지 1부는 하위 부수와 먼저 짝 — 남는 1부끼리·하위끼리만 서로.
+    pool은 이미 섞여 있다. 홈·원정은 무작위."""
+    ones = [x for x in pool if x[3] == 1]
+    others = [x for x in pool if x[3] != 1]
+    pairs = []
+    while ones and others:
+        pairs.append((ones.pop(), others.pop()))
+    rest = ones or others
+    for i in range(0, len(rest) - 1, 2):
+        pairs.append((rest[i], rest[i + 1]))
+    random.shuffle(pairs)
+    return [(b, a) if random.random() < 0.5 else (a, b) for a, b in pairs]
+
+
+def _start_next_round_planned(t, p=None):
+    """대진 계획(cup_tournaments.bracket_plan)의 다음 단계 하나를 연다. 경기 없는 단계(그 단계에 들어올
+    팀이 모두 다음 라운드로 미뤄진 경우)는 주를 쓰지 않고 바로 다음 단계로 넘어간다."""
+    from game_engine import add_log, get_player
+    if p is None:
+        p = get_player()
+    tid = t["id"]
+    bp = json.loads(t["bracket_plan"])
+    plan, cl_ids = bp["plan"], set(bp.get("cl_ids") or [])
+    state = json.loads(t.get("bracket_state") or '{"pos": 0, "waiting": []}')
+    _is_mine = (t["country_id"] == _my_country_id(p or {}))
+    while True:
+        pos = state["pos"]
+        steps = plan["steps"]
+        conn = get_conn()
+        survivors = [(r["team_id"], r["team_name"], 0.0, r["tier"]) for r in conn.execute(
+            "SELECT team_id, team_name, tier FROM cup_entries WHERE tournament_id=? AND alive=1",
+            (tid,)).fetchall()]
+        conn.close()
+        if pos >= len(steps):
+            if len(survivors) == 1:
+                _finish_tournament(t, survivors[0][0])
+            return
+        step = steps[pos]
+        # 이번 단계에 들어오는 팀 = 직전 단계에서 미룬 팀 + (토큰 단계면) 이 토큰 중 지금 합류하는 팀
+        entering = [tuple(x) for x in state.get("waiting") or []]
+        next_wait = []
+        if plan.get("direct_all") and pos == 0:
+            # 소국 예외(참가팀 = 표준 강수) — 첫 라운드(16강·8강…)에 전원 합류
+            entering = [(tid_, nm_, ovr_, int(tr))
+                        for tr in sorted(plan["tier_counts"], key=int, reverse=True)
+                        for tid_, nm_, ovr_ in _tier_teams(t["country_id"], str(tr), year=t.get("year"))]
+        if step["kind"] == "token":
+            conn = get_conn()
+            already = {r[0] for r in conn.execute(
+                "SELECT team_id FROM cup_entries WHERE tournament_id=?", (tid,)).fetchall()}
+            conn.close()
+            new = [x for x in _planned_teams(t["country_id"], step, cl_ids, t.get("year"))
+                   if x[0] not in already and x[0] not in {w[0] for w in entering}]
+            late = min(step["late"], len(new))
+            if late:
+                random.shuffle(new)
+                next_wait, new = new[:late], new[late:]
+            entering += new
+        if entering:
+            conn = get_conn()
+            conn.executemany("""INSERT INTO cup_entries(tournament_id, team_id, team_name, tier, ovr)
+                                VALUES(?,?,?,?,?)""",
+                             [(tid, x[0], x[1], x[3], x[2]) for x in entering])
+            conn.commit(); conn.close()
+            _entry_cache_keys = [(tid, x[0]) for x in entering]
+            for k in _entry_cache_keys:
+                _entry_cache.pop(k, None)
+        pool = survivors + [(x[0], x[1], 0.0, x[3]) for x in entering]
+        if not step["play"] or len(pool) < 2:
+            # 경기 없는 단계(그 단계 팀이 모두 다음 라운드로 미뤄졌거나, 인원을 맞추려고 전원 그대로 다음
+            # 단계로 가는 경우) — 들어온 팀은 그대로 생존, 미룬 팀만 다음 단계로 넘긴다(주 소모 없음)
+            state = {"pos": pos + 1, "waiting": [list(x) for x in next_wait]}
+            conn = get_conn()
+            conn.execute("UPDATE cup_tournaments SET bracket_state=? WHERE id=?", (json.dumps(state), tid))
+            conn.commit(); conn.close()
+            if len(pool) == 1 and pos + 1 >= len(steps):
+                _finish_tournament(t, pool[0][0])
+                return
+            continue
+        if len(pool) != step["play"]:
+            print(f"[CUP] {t['name']} {t.get('year')} {step['name']}: 계획 {step['play']}팀 ≠ 실제 {len(pool)}팀",
+                  flush=True)
+        matches_n = min((step["play"] - step["bye"]) // 2, len(pool) // 2)
+        n_bye = len(pool) - 2 * matches_n
+        random.shuffle(pool)
+        byes = []
+        if n_bye > 0:
+            # 부전승: 상위 부수부터, 같은 부수 안 무작위(섞인 순서 유지 안정 정렬)
+            pool.sort(key=lambda x: x[3])
+            byes, pool = pool[:n_bye], pool[n_bye:]
+            random.shuffle(pool)
+        if step["kind"] == "std":
+            pairs = [(pool[i], pool[i + 1]) for i in range(0, len(pool) - 1, 2)]
+        else:
+            pairs = _cross_pairs(pool)
+        conn = get_conn()
+        p_row = conn.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
+        my_tid = p_row["current_team_id"] if p_row else 0
+        round_counter = t["round_counter"]
+        rows = []
+        for k, (h, a) in enumerate(pairs):
+            is_my = 1 if my_tid in (h[0], a[0]) else 0
+            rows.append((tid, step["name"], round_counter, step["week"], h[0], a[0], is_my, k,
+                         len(pool) + len(byes), my_tid if is_my else 0))
+        conn.executemany("""INSERT INTO cup_matches
+                            (tournament_id, round_name, round_idx, week,
+                             home_team_id, away_team_id, is_my, slot, pool_entering,
+                             my_team_id)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""", rows)
+        state = {"pos": pos + 1, "waiting": [list(x) for x in next_wait]}
+        conn.execute("UPDATE cup_tournaments SET round_counter=?, bracket_state=? WHERE id=?",
+                     (round_counter + 1, json.dumps(state), tid))
+        conn.commit(); conn.close()
+        if _is_mine:
+            if byes:
+                add_log(f"🏆 {t['name']} {step['name']}: {len(byes)}팀 부전승", "event")
+            add_log(f"🏆 {t['name']} {step['name']} 대진 확정 ({len(pairs) * 2}팀"
+                    + (f" + 부전승 {len(byes)}팀" if byes else "") + ")", "event")
+        return
 
 
 def _entry(tid, team_id):

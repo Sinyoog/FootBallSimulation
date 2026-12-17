@@ -22,6 +22,7 @@ import bisect   # [2026-09 신설] _find_buy_replacement의 OVR 구간 탐색용
 import itertools   # [2026-11 성능] _snapshot_season_ratings 묶음 행 조립(repeat)
 import contextlib   # [2026-08 최적화] _indexes_off_for_mass_update용
 import economy as _economy   # [2026-09 최적화] 이적료 산정 배치 캐시 begin/end용
+import squad_depth as _SD   # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 이적시장 판매 선택·마지막 보정
 import club_ledger as _CL   # [2026-11-21 클럽 선수단 운영 개편 — 검증용, club_ledger.py 참고]
 import virtual_youth as _VY   # [2026-11-22 1단계 — 가상 유스·공급원 공통 판정(이 모듈 한 곳)]
 import youth_reform as _YR   # [2026-11-25 유스 개편 — constants.VY_REFORM(꺼져 있으면 아무것도 안 함)]
@@ -1376,6 +1377,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
         print(f"[MANAGER] 감독 교체 처리 실패(계속 진행): {_e}")
         _mgr_changed = set()
     formations = _shuffle_formations(c, forced_teams=_mgr_changed)
+    _depth_repair(c, year)   # [2026-12-18 신민용 확정] 새 포메이션까지 정해진 뒤 — 자리마다 후보 1명 보장(squad_depth 주석)
     _t_shuffle = _time_perf.perf_counter()
     # [2026-08 신설, 신민용 요청: "이 시즌에 얘가 어디 포지션을 갔는지가
     # 중요한거야"] 방금 이번 시즌 포메이션이 확정됐으니(바로 위), 그
@@ -1564,6 +1566,7 @@ def run_ai_mid_season_transfer(year, verbose_log=None, my_team_id=None):
         # [2026-11-03 신민용 확정] 겨울 이적시장 뒤에도 GK 4명 팀(임대·제대 복귀 등 불가피한 초과)의 초과 GK를 GK 부족
         # 팀으로 우선 이동한다(받을 팀이 없으면 그대로 — 조기은퇴·필드 선수 맞교환 없음).
         _gk3_excess_move(c, year, "겨울 이적시장")
+        _depth_repair(c, year, mid=True)   # [2026-12-18 신민용 확정] 자리마다 후보 1명 보장
     finally:
         _economy.end_fee_batch()
     conn.commit()
@@ -1584,6 +1587,31 @@ def run_ai_mid_season_transfer(year, verbose_log=None, my_team_id=None):
 # ─────────────────────────────────────────────
 # 0. 나이 보정 (구버전 세이브: age=0/NULL → 랜덤 부여)
 # ─────────────────────────────────────────────
+def _depth_repair(c, year, mid=False):
+    """[2026-12-18 신민용 확정] squad_depth.repair — 실패해도 시즌 진행은 계속한다(아무것도 안 바꾼 상태로 되돌린다)."""
+    import time
+    _t0 = time.perf_counter()
+    _sp = False
+    try:
+        c.execute("SAVEPOINT squad_depth")
+        _sp = True
+        st = _SD.repair(c, year, mid=mid)
+        c.execute("RELEASE squad_depth")
+        _sp = False
+        _perf_log(f"[DEPTH] {year} {'겨울' if mid else '오프시즌'} {st} {time.perf_counter() - _t0:.1f}s")
+    except Exception as e:
+        import traceback as _tb
+        if _sp:
+            c.execute("ROLLBACK TO squad_depth")
+            c.execute("RELEASE squad_depth")
+        print(f"[선수단 깊이] 보정 실패(계속 진행): {e}\n{_tb.format_exc()}")
+
+
+CELL_OF = _SD.CELL
+# 목적지 배율 단위는 측면 좌우 균형(SIDE_DST_NEED_STEPS)과 같다 — "인원 1명 적은 팀"과 같은 우선순위.
+_DEPTH_NEED_W = math.exp(1.0 / 0.15)
+
+
 def _ensure_ai_ages(c):
     """[2026-07 최적화, 신민용 리포트: "연도전환 최적화 더 해봐"] 이 보정은
     '구버전 세이브에 남아있던 age=0/NULL'을 고치기 위한 1회성 마이그레이션인데,
@@ -6939,6 +6967,9 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
     # [2026-11-21 클럽 선수단 운영 개편] full 모드: 이적시장 수요·판매 가중치는 V3.1 공식 그대로, 목표는 공통 수요 장부
     # 목표표(포메이션, T — 인원이 바뀌어도 고정). 판매는 아래 _lg_gate(판매+대체 한 거래)를 거친다.
     _LGM = _CL.Ledger(c, year, "winter" if is_mid_season else "summer") if _CL.full() else None
+    # [2026-12-18 신민용 확정 — 자리마다 후보 1명] 파는 팀이 팔아도 되는 선수 안에서 고르게 할 포메이션 표(squad_depth.free_ids)
+    _sd_form = None if _LGM is not None else {r[0]: r[1] for r in c.execute("SELECT id, formation FROM teams").fetchall()}
+    _sd_need = None if _sd_form is None else (_SD.need_by_cell(), _sd_form)
     _v31m = _sqv31_on() or _LGM is not None
     _pidx = _SLOT_POS_IDX_V31 if _v31m else _SLOT_POS_IDX
     pos_count_by_tid = {}
@@ -7644,9 +7675,14 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
                     # 출발할 때만 넘긴다(그 외 팀은 None이라 기존과 동일).
                     bra_export=(_bra_ctx if dst_country_by_tid.get(src) == "브라질"
                                 else None),
-                    vet_fit=_vf_ctx, only_ids=_oi)
+                    vet_fit=_vf_ctx, only_ids=_oi, depth_need=_sd_need)
                 _tc0 = _time_tm.perf_counter()
-                result = _call(_vc_oi) if _vc_oi else _call()
+                if _vc_oi:
+                    result = _call(_vc_oi)
+                else:
+                    # [2026-12-18] 팔면 어느 자리의 후보가 비는 선수는 빼고 고른다. 그런 선수뿐이거나 거래가 안 되면 예전처럼.
+                    _sd_ok = _SD.free_ids(team_players.get(src, ()), _sd_form.get(src)) if _sd_form is not None else None
+                    result = (_call(_sd_ok) if _sd_ok else None) or _call()
                 _CL.LOG["t_call_us"] += int((_time_tm.perf_counter() - _tc0) * 1000000)
                 if _LGM is not None and result:
                     _tg0 = _time_tm.perf_counter()
@@ -8031,7 +8067,7 @@ FREE_AGENT_TYPE = "자유계약 이적"
 _FA_GENERIC_TYPES = frozenset(("리그내", "국내 타부수", "국제 이동", "계약 만료 이적"))
 _FA_KEEP_TYPES = frozenset((
     "완전 이적", "연장", "입대", "제대", "진급", "강등", "1군 콜업",
-    "GK 교환 이적", "GK 정원 정리 이적",
+    "GK 교환 이적", "GK 정원 정리 이적", "포지션 보강 교환",
     "유스 승격(1군)", "유스 승격(B팀)", "유스 승격(C팀)", "유스 승격(공급원)", "유스 승격(육성)",
     "유스 사다리 승격(1군)", "유스 사다리 승격(B팀)", "유스 사다리 승격(C팀)", "유스 조기 콜업"))
 FREE_AGENT_LOG = []   # 검증용: (year, log_id, 원래 종류, 원래 이적료)
@@ -9287,7 +9323,7 @@ def _do_one_transfer_cached(src, dst_pool_tids, team_players, team_avg, year, pr
                              pos_count_by_tid=None, dst_ovr_floor_by_tid=None,
                              src_floor_ref=None, vet_route=None, bra_export=None, up_gate=None,
                              tgt_by_tid=None, size_cap=None, size_extra_tid=None, vet_fit=None,
-                             side_off_by_tid=None, only_ids=None):
+                             side_off_by_tid=None, only_ids=None, depth_need=None):
     """[최적화] ORDER BY RANDOM() 없이 Python-side shuffle로 이적 처리.
     team_players: {team_id: [{"id","position","ovr","contract_end_year",
     "last_transfer_year"}, ...]} 선조회 캐시.
@@ -9912,6 +9948,10 @@ def _do_one_transfer_cached(src, dst_pool_tids, team_players, team_avg, year, pr
         # 인원 가중치(_size_weight: exp(−인원/0.15))와 같은 눈금 — constants.SIDE_DST_*_STEPS 주석 참고.
         _sd_ex = math.exp(-_csd2.SIDE_DST_EXCESS_STEPS / 0.15)
         _sd_need = math.exp(_csd2.SIDE_DST_NEED_STEPS / 0.15)
+    # [2026-12-18 신민용 확정 — 자리마다 후보 1명] 이 포지션 인원이 선발 + 후보 1명보다 적은 팀이 먼저 데려간다.
+    _dpn = (depth_need[0].get(CELL_OF.get(mover["position"])) if (depth_need and pos_count_by_tid is not None and _mv_si > 0)
+            else None)
+    _dpn_form = depth_need[1] if _dpn else None
     _quota_check_on = foreign_count_by_tid is not None and bool(_mover_nat)
     # [2026-11 신설, 신민용 확정 — 노장 이적 현실화] 규칙 1(35세+ 받는 팀 주전·핵심만, _vet_fit_ok)과
     # 규칙 3(유럽 1부를 떠나는 30세+는 유럽 밖이면 귀국·허용국(_VET_OK_COUNTRIES)만 — 출발 리그 기준, 커리어
@@ -10002,6 +10042,8 @@ def _do_one_transfer_cached(src, dst_pool_tids, team_players, team_avg, year, pr
                     w *= _sd_ex
                 elif _sdd < -_sd_tol:
                     w *= _sd_need
+            if _dpn is not None and pos_count_by_tid[t][_mv_si] < _dpn.get(_dpn_form.get(t), 0):
+                w *= _DEPTH_NEED_W
             _dc_append(t)
             _w_append(w)
             _wsum += w
@@ -10059,6 +10101,8 @@ def _do_one_transfer_cached(src, dst_pool_tids, team_players, team_avg, year, pr
                     w *= _sd_ex
                 elif _sdd < -_sd_tol:
                     w *= _sd_need
+            if _dpn is not None and pos_count_by_tid[t][_mv_si] < _dpn.get(_dpn_form.get(t), 0):
+                w *= _DEPTH_NEED_W
             _dc_append(t)
             _w_append(w)
             _wsum += w
@@ -12663,6 +12707,58 @@ def _rebalance_squad_sizes(c, year):
 _MY_LINEUP_ID = -1
 
 
+# [2026-12-12 신설, 신민용 확정 — 게임 모드(역대 팀 대회)] team_season_lineup에 팀 스냅샷을 쓰는 바로 그 순간,
+# 그 팀 선수들의 세부 능력치를 hist.team_season_player_stats에 같이 남긴다(database.py 표 주석 참고).
+# 읽기만 한다 — 난수·DB 상태·선수 순서 어느 것도 바꾸지 않는다(게임 로직은 이 표를 읽지 않음).
+# 저장 형식: (ovr, age, ALL_STATS 15개) 17개 값을 각각 chr(값 + 1)로 바꾼 17글자 문자열(값은 0~254로 자름 —
+# 능력치 최대 105라 전부 1바이트 글자, NUL 없음). 문자열은 SQL 안(char())에서 만든다 — 파이썬에서 행마다
+# bytes를 만들면 27만 명에 0.86초, SQL char()는 0.35초(같은 값, 실측).
+STAT_SNAP_FIELDS = ("ovr", "age") + tuple(ALL_STATS)
+_STAT_SNAP_SQL = "char(" + ",".join(f"MIN(MAX(IFNULL({_f},0),0),254)+1" for _f in STAT_SNAP_FIELDS) + ")"
+
+
+def stat_snap_encode(vals):
+    """파이썬 쪽 인코딩(내 선수용) — _STAT_SNAP_SQL과 같은 규칙."""
+    return "".join(chr(max(0, min(254, int(v or 0))) + 1) for v in vals)
+
+
+def stat_snap_decode(st):
+    """저장 문자열 → {"ovr", "age", 능력치 15개} dict. 게임 모드(역대 선수단 복원)가 쓴다."""
+    return dict(zip(STAT_SNAP_FIELDS, (ord(ch) - 1 for ch in st)))
+
+
+def _team_stat_snapshot_rows(c, year, by_team, me, full_scan):
+    """by_team(팀 id → 선수 행 목록)에 든 선수 전원 + (그 팀 소속이면) 내 선수의 (year, player_id, st) 행.
+    full_scan=True(전 세계 팀 스냅샷)는 ai_players를 한 번 훑고, 아니면(몇 팀만) 500개씩 끊어 id로 찾는다.
+    player_id 오름차순 — (year, player_id) PK 순서대로 넣으면 B-tree 끝에 차곡차곡 붙는다."""
+    ids = set()
+    for players in by_team.values():
+        for p in players:
+            ids.add(p["id"])
+    out = []
+    if ids:
+        if full_scan:
+            out = [(year, _i, _s) for _i, _s in c.execute(
+                f"SELECT id, {_STAT_SNAP_SQL} FROM ai_players NOT INDEXED WHERE team_id IS NOT NULL").fetchall()
+                if _i in ids]
+        else:
+            _ids = sorted(ids)
+            for i in range(0, len(_ids), 500):
+                _ch = _ids[i:i + 500]
+                out.extend((year, _i, _s) for _i, _s in c.execute(
+                    f"SELECT id, {_STAT_SNAP_SQL} FROM ai_players "
+                    f"WHERE id IN ({','.join('?' * len(_ch))})", _ch).fetchall())
+    if me is not None and me["current_team_id"] in by_team:
+        try:
+            _mr = c.execute(f"SELECT {', '.join(STAT_SNAP_FIELDS)} FROM my_player WHERE id=1").fetchone()
+            if _mr:
+                out.append((year, _MY_LINEUP_ID, stat_snap_encode(tuple(_mr))))
+        except Exception:
+            pass
+    out.sort(key=lambda t: t[1])
+    return out
+
+
 def _snapshot_season_positions(c, year, only_missing=False, rows=None,
                                 preserve_role=False):
     """[2026-08 신설, 신민용 요청: "이 시즌에 얘가 어디 포지션을 갔는지가
@@ -12706,6 +12802,7 @@ def _snapshot_season_positions(c, year, only_missing=False, rows=None,
     # 원인"이라는 구조가 그대로 무너진다. 그래서 43주차 호출만
     # preserve_role=True로 부른다 — 겨울 이적으로 새로 들어와 아직
     # 역할이 없는 선수는 여기서 처음 부여받는다.
+    rows_was_none = rows is None   # [2026-12-12 게임 모드] 전 세계 팀 스냅샷인지(능력치 스냅샷 조회 방식)
     _kept_roles = {}
     if preserve_role:
         try:
@@ -13000,6 +13097,10 @@ def _snapshot_season_positions(c, year, only_missing=False, rows=None,
     from database import history_enqueue
     if team_inserts:
         history_enqueue("team_season_lineup", team_inserts)
+        # [2026-12-12 게임 모드] 바로 위 팀 스냅샷과 같은 순간의 세부 능력치(_team_stat_snapshot_rows 주석)
+        _stat_rows = _team_stat_snapshot_rows(c, year, by_team, _me, full_scan=(rows_was_none))
+        if _stat_rows:
+            history_enqueue("team_season_player_stats", _stat_rows)
 
     if inserts:
         # [2026-08 최적화] player_id 순으로 정렬해서 넣는다. 이 표의 기본키는
@@ -13293,7 +13394,7 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
     from constants import get_goal_env_mult
 
     if competitions is None:
-        competitions = ("cup", "cl", "sc", "cwc", "lower_cup", "dsc")
+        competitions = ("cup", "cl", "sc", "cwc", "lower_cup", "dsc", "carabao")
 
     # [2026-09 성능, 신민용 리포트: "43주차(승강제)·52주차 딜레이가 심하다"]
     # NOT INDEXED가 붙은 이유 — 이 쿼리는 "팀이 있는 전세계 선수 전부"(26만
@@ -13674,6 +13775,12 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
         "cwc": ("cwc_matches", "cwc_tournaments"),
         "lower_cup": ("lower_cup_matches", "lower_cup_tournaments"),
         "dsc": ("domestic_sc_matches", "domestic_sc_tournaments"),
+        # [2026-12-14 신설, 신민용 확정 — 카라바오컵 선수 기록] 잉글랜드 리그컵. lower_cup·dsc와 같은 이유·같은 패턴
+        # (표 구성이 같아 표 이름만 끼운다). 맨 뒤에 둬서 기존 대회들의 처리 순서·난수는 그대로이고, 이 대회
+        # 처리 중 쓰는 공용 난수는 아래 루프에서 앞뒤로 상태를 되돌려 다른 결과에 영향이 없게 한다.
+        # 카라바오 결승은 41주라 43주 스냅샷 때 이미 끝나 있다. 내 경기·커버 경기 실측은 real_stats comp
+        # "carabao"로 이미 쌓인다(carabao_engine real_ctx) — 아래 _blend_real_rows가 그대로 합친다.
+        "carabao": ("carabao_matches", "carabao_tournaments"),
     }
     # [주의] comp_match_counts의 키 순서(cup→cl→sc→cwc→lower_cup→dsc)는
     # 아래 대회별 루프의 처리 순서이자 _apply_ace_concentration의 난수
@@ -13774,7 +13881,15 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
 
     by_comp_inserts = []
     _rl_comp_rows = []   # [2026-11-22] 기록 화면 통산 장부용 (선수, 대회, 그 대회를 뛴 팀, 골, 도움)
+    _rng_keep = None
     for comp, counts in comp_match_counts.items():
+        # [2026-12-14] 카라바오컵은 공용 난수(_apply_ace_concentration 등)를 써도 그 뒤 게임 흐름이 예전과 같도록
+        # 이 대회 처리 전 상태를 저장했다가 끝나면 되돌린다(루프 맨 끝 / 다음 대회 시작 때).
+        if _rng_keep is not None:
+            random.setstate(_rng_keep)
+            _rng_keep = None
+        if comp == "carabao":
+            _rng_keep = random.getstate()
         # [2026-09 버그수정] 위 _FIRST_HALF_COMPS 주석 참고 — 상반기 대회면
         # 이적자만 상반기 팀으로 옮긴 사본을 쓴다(다른 선수 행은 그대로).
         if comp in _FIRST_HALF_COMPS and _mover_first_team:
@@ -13914,6 +14029,9 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
         by_comp_inserts.extend(tuple(row[:10]) for row in comp_raw)
         _rl_comp_rows.extend((row[0], comp, row[10], row[4], row[5]) for row in comp_raw)
 
+    if _rng_keep is not None:
+        random.setstate(_rng_keep)
+        _rng_keep = None
     if by_comp_inserts:
         by_comp_inserts.sort(key=lambda t: (t[0], t[1], t[2]))
         from database import history_enqueue

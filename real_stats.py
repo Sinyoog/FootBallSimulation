@@ -31,7 +31,7 @@ def migrations():
         "CREATE TABLE IF NOT EXISTS real_team_matches(team_key TEXT, year INTEGER, comp TEXT, tkey TEXT, "
         "matches INTEGER DEFAULT 0, PRIMARY KEY(team_key, year, comp, tkey)) WITHOUT ROWID",
         "CREATE INDEX IF NOT EXISTS idx_rms_comp_year ON real_match_stats(comp, year)",
-    ]
+    ] + __import__("form_rule").migrations()      # [2026-12-18] 부진 기용용 최근 경기 폼
 
 
 def upgrade(conn):
@@ -57,7 +57,7 @@ def upgrade(conn):
 
 
 def reset_tables():
-    return ("real_match_stats", "real_team_matches")
+    return ("real_match_stats", "real_team_matches", "form_log")
 
 
 def _gk_index(lst):
@@ -85,6 +85,11 @@ def record(conn, ctx, player_ratings, hs, as_, year):
             """INSERT INTO real_team_matches(team_key, year, comp, tkey, matches) VALUES(?,?,?,?,1)
                ON CONFLICT(team_key, year, comp, tkey) DO UPDATE SET matches = matches + 1""",
             (str(team), year, comp, tkey))
+        try:
+            import form_rule as _fr                # [2026-12-18 부진 기용] 팀의 최근 경기 폼(내 선수 포함)
+            _fr.log_match(conn, comp, tkey, team, lst, year)
+        except Exception as _fe:
+            print("form_log 기록 오류(건너뜀):", _fe)
         gk_i = _gk_index(lst)
         for i, e in enumerate(lst):
             if not e or e.get("is_me"):
