@@ -64,9 +64,29 @@ def _has_table(conn, name):
 
 
 # ── 능력 생성 ────────────────────────────────────────────────────────
-def _make_abilities(rng, req, age):
+def _squeeze(x, top, k):
+    return top + (x - top) * k if x > top else x
+
+
+def coach_center(req):
+    """[2026-12-18 ① B2] 그 자리의 기대 코치 능력 — 요구 능력 72 이하는 그대로, 넘는 부분은 0.6배.
+    무직 수석 재취업 판정도 이 값과 비교한다."""
+    r = float(req)
+    p = C.ASSISTANT_COACH_B2_PIVOT
+    return r if r <= p else p + (r - p) * C.ASSISTANT_COACH_B2_SLOPE
+
+
+def coach_gap(aa, req):
+    """무직 수석의 코치 능력과 그 자리 기대 코치 능력의 거리."""
+    return float(aa) - coach_center(req)
+
+
+def _make_abilities(rng, req, age, coach_req=None, crng=None):
     """감독 능력(숨김) = 자리 요구 능력 기준 + 개인 편차 + 드문 재능 꼬리(신인 감독과 같은 표),
-    잠재력 = 신인 감독 잠재력 식, 코치 능력 = 자리 요구 능력 기준 독립 추첨."""
+    잠재력 = 신인 감독 잠재력 식, 코치 능력 = 기대 코치 능력 기준 별도 추첨.
+    [2026-12-18 ①② B2 채택] 코치 능력 = N(기대 코치 능력, B2_SD) + 재능 꼬리, 88 초과 절반(코치 전용 난수 crng).
+    rng에서는 예전 코치 능력 난수를 그대로 한 번 뽑아 버린다 — 감독 능력·잠재력과 그 뒤 난수가 예전과 같다.
+    coach_req = 코치 능력 기준(U-23 수석만 다름), crng가 없으면(외부 호출) rng에서 이어 뽑는다."""
     import manager_ability as mab
     lo, hi = C.MANAGER_ROOKIE_ABILITY_RANGE
     v = float(req) + rng.gauss(0.0, C.ASSISTANT_MGR_ABILITY_SD)
@@ -75,8 +95,15 @@ def _make_abilities(rng, req, age):
         v += t
     ab = int(max(lo, min(hi, round(v))))
     pot = mab._rookie_potential(rng, ab, age)
-    aa = int(_clamp(round(rng.gauss(float(req), C.ASSISTANT_ABILITY_SD)),
-                    C.MANAGER_ABILITY_MIN, C.MANAGER_ABILITY_MAX))
+    cq = float(req if coach_req is None else coach_req)
+    rng.gauss(cq, C.ASSISTANT_ABILITY_SD)             # 예전 코치 능력 난수 — 소비량을 예전과 같게(값은 안 씀)
+    cr = crng if crng is not None else rng
+    raw = cr.gauss(coach_center(cq), C.ASSISTANT_COACH_B2_SD)
+    t2 = mab._pick_tier(cr, C.MANAGER_ROOKIE_TALENT_TIERS)
+    if t2 is not None:
+        raw += t2
+    raw = _squeeze(raw, *C.ASSISTANT_COACH_B2_TOP)
+    aa = int(_clamp(round(raw), C.MANAGER_ABILITY_MIN, C.MANAGER_ABILITY_MAX))
     return ab, pot, aa
 
 
@@ -136,6 +163,18 @@ class _Req:
         if kind == "club":
             return float(self.ja.club(key, seat.get("job_level")))
         return float(self.ja.nation(seat.get("country") or ""))
+
+    def coach(self, seat_key, seat):
+        """[2026-12-18 ②] 코치 능력 기준 — U-23 수석만 U-23 감독 자리 수준(OVR 눈금), 나머지는 위와 같다.
+        숨김 감독 능력은 계속 __call__ 값을 쓴다(③ 범위 밖)."""
+        if seat_key[0] == "u23":
+            from competition.oly_manager import job_level as _oly_lv
+            return float(self.ja._lv2ovr(_oly_lv(seat.get("country") or "")))
+        return self(seat_key, seat)
+
+
+def _crng(salt, year, seat_key):
+    return _r("asst_coach", salt, year, seat_key[0], seat_key[1])
 
 
 # ── 새 수석 만들기 (묶음) ──────────────────────────────────────────────
@@ -197,7 +236,7 @@ def seed_if_needed(conn, year, verbose=False):
         rng = _r("asst_seed", salt, year, sk[0], sk[1])
         row = build_manager_row(rng, seat["nat"], year, age_range=tuple(C.ASSISTANT_SEED_AGE))
         age = int(year) - int(row[2])
-        ab, pot, aa = _make_abilities(rng, req(sk, seat), age)
+        ab, pot, aa = _make_abilities(rng, req(sk, seat), age, req.coach(sk, seat), _crng(salt, year, sk))
         specs.append({"seat_key": sk, "row": row, "ab": ab, "pot": pot, "aa": aa,
                       "job_level": seat["job_level"], "under": seat["manager_id"]})
     ids = _insert_new(conn, year, specs)
@@ -237,6 +276,44 @@ class MarketCtx:
             self.by_nat.setdefault(r[1] or "", []).append(aid)
             if own is not None:
                 self.club_seat[own] = (aid, int(lk[3] or 0))
+        # [2026-12-18 유스 감독 2단계, 신민용 승인 — 2026-12-19 채택] 유스 감독도 신인 감독 자리 후보 —
+        #   Y-A 모구단 유스 감독 → 자기 B·C팀(산하팀) 신인 자리 · Y-B 산하팀 없는 구단의 U-21 감독 → 자기 1군 신인 자리
+        #   (둘 다 수석 내부 승격과 같은 판정식 — 2026-12-19 재시도 2부터 수석보다 먼저 심사) · Y-C 현직·무직 유스 감독 → 다른 구단 신인 자리(수석과 같은
+        #   후보 풀 — 국적·요구치 ±ASSISTANT_MGR_PICK_MAX_GAP 규칙 그대로, 수석 출신 60 / 은퇴 선수 40 비율도 그대로).
+        #   판정에는 유스 감독의 숨김 감독 능력(생성값 그대로)을 쓴다. 무직 유스 감독 중 시작 유스 감독(youth_seed)은 1단계
+        #   재취업 규칙처럼 뺀다. 유스 감독 기능(YOUTH_COACH_ENABLED)이 꺼져 있으면 아무것도 넣지 않는다.
+        self.youth = set()
+        self.youth_by_parent = {}   # 모구단 id -> [(aid, 직함, 재임 시작 연도)]
+        self.team_info = {}         # team_id -> (classification_status, parent_team_id)
+        self.aff_parents = set()
+        self.notes = []             # 측정용 — 신인 자리 임명 출처 [(team_id, 출처, aid 또는 None)]
+        import youth_coach as _YC
+        self.youth_on = _YC.enabled()   # [2026-12-19 유스 감독 2단계 채택] 유스 감독 기능이 켜져 있으면 항상
+        if self.youth_on:
+            for r in conn.execute("SELECT id, classification_status, parent_team_id FROM teams"):
+                self.team_info[int(r[0])] = (r[1] or "", int(r[2]) if r[2] else None)
+                if (r[1] or "") == "AFFILIATE" and r[2]:
+                    self.aff_parents.add(int(r[2]))
+            for r in conn.execute(
+                    """SELECT l.manager_id, l.team_id, l.title, l.start_year, m.nationality, COALESCE(m.manager_ability,0)
+                       FROM youth_coach_links l JOIN managers m ON m.id = l.manager_id
+                       WHERE l.end_year IS NULL AND m.status='youth' AND m.retired=0 ORDER BY l.manager_id"""):
+                aid = int(r[0])
+                par = self.team_info.get(int(r[1]), ("", None))[1]
+                self.youth.add(aid)
+                self.info[aid] = (int(r[5] or 0), r[4] or "", par)
+                self.by_nat.setdefault(r[4] or "", []).append(aid)
+                if par is not None:
+                    self.youth_by_parent.setdefault(par, []).append((aid, r[2] or "", int(r[3] or 0)))
+            for r in conn.execute(
+                    """SELECT id, nationality, COALESCE(manager_ability,0) FROM managers
+                       WHERE retired=0 AND status='youth_free' AND COALESCE(youth_seed,0)=0 ORDER BY id"""):
+                aid = int(r[0])
+                self.youth.add(aid)
+                self.info[aid] = (int(r[2] or 0), r[1] or "", None)
+                self.by_nat.setdefault(r[1] or "", []).append(aid)
+            self.stats.update({"youth_promo_aff": 0, "youth_promo_main": 0, "youth_promo_checked": 0,
+                               "youth_hired_elsewhere": 0})
 
     def try_promote(self, team_id, req, prestige):
         """그 팀 수석 내부 승격 — 승격하면 수석 manager_id, 아니면 None."""
@@ -258,6 +335,40 @@ class MarketCtx:
             return aid
         return None
 
+    def try_youth_promote(self, team_id, req, prestige):
+        """[2026-12-19 채택] Y-A·Y-B 유스 감독 내부 승격 — 신인 감독 자리에서 수석 내부 승격보다 먼저 심사한다(ai_lifecycle) — 승격하면 그 유스 감독 manager_id, 아니면 None.
+        Y-A: 공석이 산하팀(B·C팀)이면 모구단 유스 감독 전원(직함 무관). Y-B: 공석이 산하팀 없는 구단 1군이면 그 구단 U-21 감독.
+        조건·확률은 수석 내부 승격(try_promote)과 같은 식 — 지금 유스 자리 ASSISTANT_PROMO_MIN_YEARS년 이상, 감독 능력 vs
+        요구 능력 적합도 × 명문 배율. 후보가 여럿이면 감독 능력이 가장 높은 사람 한 명만 판정한다."""
+        if not self.youth_on:
+            return None
+        cs, par = self.team_info.get(int(team_id), ("", None))
+        if cs == "AFFILIATE" and par is not None:
+            kind, cands = "aff", self.youth_by_parent.get(par, ())
+        elif cs != "AFFILIATE" and int(team_id) not in self.aff_parents:
+            kind, cands = "main", [x for x in self.youth_by_parent.get(int(team_id), ()) if x[1] == "U-21"]
+        else:
+            return None
+        cands = [x for x in cands if x[0] not in self.taken and self.year - x[2] >= C.ASSISTANT_PROMO_MIN_YEARS]
+        if not cands:
+            return None
+        aid = max(cands, key=lambda x: (self.info[x[0]][0], -x[0]))[0]
+        self.stats["youth_promo_checked"] += 1
+        off, span = C.ASSISTANT_PROMO_FIT
+        fit = _clamp((self.info[aid][0] - float(req) + off) / span, 0.0, 1.0)
+        mults = C.ASSISTANT_PROMO_PRESTIGE_MULT
+        p = C.ASSISTANT_PROMO_BASE * fit * mults[int(_clamp(int(prestige or 0), 0, len(mults) - 1))]
+        if p > 0 and _r("youth_promo_mgr", self.salt, self.year, team_id).random() < p:
+            self.taken.add(aid)
+            self.stats["youth_promo_" + kind] += 1
+            return aid
+        return None
+
+    def note(self, team_id, source, aid=None):
+        """측정용 기록만(판정·난수 무관)."""
+        if self.youth_on:
+            self.notes.append((int(team_id), source, aid))
+
     def route_is_assistant(self, team_id):
         return _r("asst_route", self.salt, self.year, team_id).random() < C.ASSISTANT_ROOKIE_SHARE
 
@@ -274,7 +385,7 @@ class MarketCtx:
         ws = [math.exp(-0.5 * ((self.info[a][0] - float(req)) / C.ASSISTANT_PICK_SIGMA) ** 2) for a in cands]
         aid = _weighted(_r("asst_take", self.salt, self.year, exclude_team), cands, ws)
         self.taken.add(aid)
-        self.stats["hired_elsewhere"] += 1
+        self.stats["youth_hired_elsewhere" if aid in self.youth else "hired_elsewhere"] += 1
         self.stats["hired_max_gap10x"] = max(self.stats.get("hired_max_gap10x", 0),
                                              int(round(abs(self.info[aid][0] - float(req)) * 10)))
         return aid
@@ -396,12 +507,39 @@ def offseason_pass(conn, year, verbose=False):
     if empty:
         req = _Req(conn)
         reqv = {sk: req(sk, seats[sk]) for sk in empty}
+        coachv = {sk: req.coach(sk, seats[sk]) for sk in empty}
         empty.sort(key=lambda sk: (-reqv[sk], sk))
         free_by_nat = {}
         for r in conn.execute(
                 """SELECT id, nationality, COALESCE(assistant_ability,0) FROM managers
                    WHERE retired=0 AND status='asst_free' AND COALESCE(asst_seed,0)=0 ORDER BY id"""):
             free_by_nat.setdefault(r[1] or "", []).append((int(r[0]), int(r[2] or 0)))
+        # [2026-12-18 유스 감독 2단계 Y-D, 신민용 승인 — 재시도 1회차 수정, 2026-12-19 채택] "무직 수석" 몫(ASSISTANT_FREE_REFILL_SHARE) 안에서,
+        # 유스 감독은 **자기 모구단의 클럽 수석 빈자리에만** 후보로 더한다(같은 국적 · 코치 능력 ±ASSISTANT_FREE_MAX_GAP · 요구치에
+        # 가까울수록 잘 뽑힘 — 다른 후보와 같은 규칙·같은 값). 처음 안(같은 국적 유스 감독 전원)은 무직 50% 몫을 거의 다 차지해
+        # 불합격(3시즌 스모크). 후보: 현직 유스 감독(지금 유스팀의 모구단) · 시작 유스 감독이 아닌 무직 유스 감독(마지막 유스팀의
+        # 모구단). 한 사람은 한 자리 후보로만 쓰인다(뽑히면 목록에서 빠짐). 현직이 뽑히면 상태가 'assistant'로 바뀌고 유스 재임은
+        # 바로 뒤 유스 감독 처리(youth_coach ⓪)가 닫는다 — 그 유스 빈자리는 같은 오프시즌 유스 시장에서 채운다.
+        import youth_coach as _YC
+        _yd = set()
+        _y_home = {}     # 모구단 id -> [(id, 코치 능력, 국적)]
+        if _YC.enabled():   # [2026-12-19 2단계 채택 — 스위치 제거]
+            _par = {int(r[0]): r[1] for r in conn.execute(
+                "SELECT id, parent_team_id FROM teams WHERE classification_status='VIRTUAL_YOUTH'")}
+            _last = {}
+            for r in conn.execute(
+                    """SELECT l.manager_id, l.team_id, COALESCE(m.assistant_ability,0), m.nationality, m.status
+                       FROM youth_coach_links l JOIN managers m ON m.id = l.manager_id
+                       WHERE m.retired=0 AND (m.status='youth' AND l.end_year IS NULL
+                             OR m.status='youth_free' AND COALESCE(m.youth_seed,0)=0)
+                       ORDER BY l.manager_id, l.start_year, l.id"""):
+                _last[int(r[0])] = (r[1], int(r[2] or 0), r[3] or "")     # 무직은 마지막(가장 늦은) 유스 재임
+            for aid, (vt, aa, nat) in sorted(_last.items()):
+                home = _par.get(int(vt))
+                if home:
+                    _y_home.setdefault(int(home), []).append((aid, aa, nat))
+                    _yd.add(aid)
+            st["refill_youth"] = 0
         reuse, specs = [], []
         xp_pool = None
         import ai_lifecycle as AL
@@ -412,13 +550,22 @@ def offseason_pass(conn, year, verbose=False):
             rng = _r("asst_fill", salt, year, sk[0], sk[1])
             # [B안 확정] 무직 수석은 절반만 — 나머지는 신규 진입(비선출 시작 수석이 오래 순환하지 않게).
             use_free = rng.random() < C.ASSISTANT_FREE_REFILL_SHARE
-            fl = ([x for x in free_by_nat.get(nat, ()) if abs(x[1] - rq) <= C.ASSISTANT_FREE_MAX_GAP]
+            # [2026-12-18 ①] 코치 능력과 "그 자리의 기대 코치 능력"의 거리(coach_gap).
+            cq = coachv[sk]
+            fl = ([x for x in free_by_nat.get(nat, ()) if abs(coach_gap(x[1], cq)) <= C.ASSISTANT_FREE_MAX_GAP]
                   if use_free else [])
+            if use_free and _y_home and sk[0] == "club":   # [Y-D] 자기 모구단 유스 감독만 더한다
+                fl += [(a_, aa_) for a_, aa_, n_ in _y_home.get(int(sk[1]), ())
+                       if n_ == nat and abs(coach_gap(aa_, cq)) <= C.ASSISTANT_FREE_MAX_GAP]
             if fl:
-                pick = _weighted(rng, fl, [_closeness(x[1], rq, C.ASSISTANT_PICK_SIGMA) for x in fl])
-                free_by_nat[nat].remove(pick)
+                pick = _weighted(rng, fl, [_closeness(coach_gap(x[1], cq), 0.0, C.ASSISTANT_PICK_SIGMA)
+                                           for x in fl])
+                if pick[0] in _yd:
+                    _y_home[int(sk[1])] = [x for x in _y_home.get(int(sk[1]), ()) if x[0] != pick[0]]
+                else:
+                    free_by_nat[nat].remove(pick)
                 reuse.append((pick[0], sk, seat["job_level"], seat["manager_id"]))
-                st["refill_free"] += 1
+                st["refill_youth" if pick[0] in _yd else "refill_free"] += 1
                 continue
             row = build_manager_row(rng, nat, year,
                                     age_range=(C.MANAGER_ROOKIE_AGE_MIN, C.MANAGER_ROOKIE_AGE_MAX))
@@ -435,7 +582,7 @@ def offseason_pass(conn, year, verbose=False):
             else:
                 st["new_nonplayer"] += 1
             age = year - int(row[2])
-            ab, pot, aa = _make_abilities(rng, rq, age)
+            ab, pot, aa = _make_abilities(rng, rq, age, cq, _crng(salt, year, sk))
             specs.append({"seat_key": sk, "row": row, "ab": ab, "pot": pot, "aa": aa,
                           "job_level": seat["job_level"], "under": seat["manager_id"]})
         if reuse:

@@ -549,7 +549,7 @@ def _best_rows(conn, t, year):
         lab = _CLUB_COMP_LABEL[t["etbl"]]
         where, args = "category='club' AND competition=?", (f"{r[0]} {lab}" if r and r[0] else lab,)
     try:
-        return conn.execute("SELECT player_id, position, xi_formation, xi_slot FROM hist.season_individual_awards "
+        return conn.execute("SELECT player_id, position, xi_formation, xi_slot, team_id FROM hist.season_individual_awards "
                             f"WHERE year=? AND award_kind='베스트11' AND {where} ORDER BY rank, id",
                             (year, *args)).fetchall()
     except Exception:
@@ -584,13 +584,21 @@ def best_entry(conn, t, year, rows=None):
     rows = _best_rows(conn, t, year) if rows is None else rows
     info = player_info(conn, [r[0] for r in rows], year)
     squad, seats = [], []
-    for pid, pos, _form, slot in rows:
+    tnames = {}
+    for r in rows:                       # [2026-12-18] 수상 당시 소속팀(명단 "당시 팀" 칸·경기 기록 복사)
+        if len(r) > 4 and r[4] and r[4] not in tnames:
+            t_ = conn.execute("SELECT name FROM teams WHERE id=?", (r[4],)).fetchone()
+            tnames[r[4]] = (t_[0] if t_ else "") or ""
+    for r in rows:
+        pid, pos, slot = r[0], r[1], r[3]
         p = info.get(pid)
         if p is None:
             continue
         p = dict(p)
         if pos:
             p["position"] = pos          # 그 시즌(그 대회) 포지션
+        if len(r) > 4 and tnames.get(r[4]):
+            p["club_then"] = tnames[r[4]]
         squad.append(p)
         seats.append(slot)
     if len(squad) != 11:
@@ -688,35 +696,85 @@ def _club_item(e, cur_year):
             "flag": e.get("flag") or "", "text": e["label"]}
 
 
-def refresh_names(entries, conn=None):
-    """[2026-12-12] 저장해 둔 참가팀(entries)의 선수 이름을 지금 이름(지은 이름 또는 AI 코드)으로 — 창을 닫아 둔
-    사이 바꾼 이름도 다시 열면 반영된다. 바뀐 선수 수를 돌려준다."""
-    ids = set()
-    for e in entries:
-        for p in list(e.get("lineup") or []) + list(e.get("bench") or []):
-            if p and isinstance(p.get("src_id"), int) and p["src_id"] >= 0:
-                ids.add(p["src_id"])
-    if not ids:
+def refresh_people(entries, conn=None):
+    """[2026-12-12, 2026-12-18 국적·감독 추가 — 신민용 리포트: "기록실에서 국적을 바꿔도 게임 모드는 그대로라 빼고 다시
+    넣어야 한다"] 저장해 둔 참가팀(entries)·나만의 팀의 선수 이름·국적과 나만의 팀 감독 이름을 지금 값으로 맞춘다 — 창을
+    닫아 둔 사이 바꾼 것도 다시 열면 반영된다. 국적은 팀을 새로 넣을 때(player_info)와 같은 칸을 읽는다.
+    능력치·OVR·나이·포지션은 "그 해 기록"이라 건드리지 않는다(진행 중인 대회의 결과도 그대로). 바뀐 칸 수를 돌려준다."""
+    people = [p for e in entries for p in list(e.get("lineup") or []) + list(e.get("bench") or [])
+              if p and isinstance(p.get("src_id"), int) and p["src_id"] >= 0]
+    mgrs = [m for m in (e.get("manager") for e in entries) if isinstance(m, dict) and m.get("kind") == "real" and m.get("id")]
+    ids = sorted({p["src_id"] for p in people})
+    if not ids and not mgrs:
         return 0
     own = conn is None
     conn = conn or _conn()
+    custom, nat, minfo = None, {}, {}
     try:
-        from database import get_ai_player_custom_names
-        custom = get_ai_player_custom_names(sorted(ids), conn) or {}
-    except Exception:
-        custom = {}
+        from database import get_ai_player_custom_names, get_manager_name_info
+        if ids:
+            try:
+                custom = get_ai_player_custom_names(ids, conn) or {}
+            except Exception as e:
+                print(f"[게임 모드] 이름 조회 실패(저장된 이름 유지): {e}", flush=True)
+            for tbl in ("ai_players_retired", "ai_players"):      # 양쪽에 있으면 현역 값(player_info와 같은 순서)
+                for ch in _chunks(ids):
+                    nat.update((r[0], r[1] or "") for r in conn.execute(
+                        f"SELECT id, nationality FROM {tbl} WHERE id IN ({','.join('?' * len(ch))})", ch))
+        if mgrs:
+            minfo = get_manager_name_info(sorted({m["id"] for m in mgrs}), conn)
     finally:
         if own:
             conn.close()
     n = 0
-    for e in entries:
-        for p in list(e.get("lineup") or []) + list(e.get("bench") or []):
-            if p and isinstance(p.get("src_id"), int) and p["src_id"] >= 0:
-                nm = custom.get(p["src_id"]) or ai_player_code(p["src_id"])
-                if p.get("name") != nm:
-                    p["name"] = nm
-                    n += 1
+    for p in people:
+        pid = p["src_id"]
+        if custom is not None:
+            nm = custom.get(pid) or ai_player_code(pid)
+            if p.get("name") != nm:
+                p["name"] = nm
+                n += 1
+        if pid in nat and p.get("nationality") != nat[pid]:      # 기록이 없어진 선수는 저장된 값 유지
+            p["nationality"] = nat[pid]
+            n += 1
+    for m in mgrs:
+        d = minfo.get(m["id"])
+        nm = (d["custom"] or d["fallback"]) if d else None
+        if nm and m.get("name") != nm:
+            m["name"] = nm
+            n += 1
     return n
+
+
+def then_clubs(entry, conn=None):
+    """[2026-12-18 신민용 요청: "베스트 11 명단에 그 당시 팀"] 선수마다 연도가 같지 않은 팀(베스트 11·나만의 팀)의
+    {실제 선수 id: 그 해 소속팀 이름}. 선수 dict의 club_then을 먼저 쓰고, 없으면(예전에 넣어 둔 팀) 그 해 시즌 기록으로
+    찾는다. 그 밖의 팀은 None(칸을 안 보인다)."""
+    if entry.get("kind") not in ("best", "custom"):
+        return None
+    ps = [p for p in list(entry.get("lineup") or []) + list(entry.get("bench") or [])
+          if p and isinstance(p.get("src_id"), int)]
+    out = {p["src_id"]: p["club_then"] for p in ps if p.get("club_then")}
+    need = {}
+    for p in ps:
+        if p["src_id"] not in out and p["src_id"] >= 0:
+            y = p.get("year") or entry.get("year")
+            if y:
+                need.setdefault(int(y), []).append(p["src_id"])
+    if need:
+        own = conn is None
+        conn = conn or _conn()
+        try:
+            from mode.custom_team import _then
+            for y, ids in need.items():
+                out.update({k: v for k, v in _then(conn, ids, y)[1].items() if v})
+        except Exception as e:
+            print(f"[게임 모드] 당시 팀 조회 실패(빈 칸): {e}", flush=True)
+        finally:
+            if own:
+                conn.close()
+    return out
+
 
 # ─────────────────────────── 명단 창 — 후보 당시 포지션 ───────────────────────────
 
@@ -732,6 +790,8 @@ def bench_positions_then(entry, conn=None):
     if not bench:
         return {}
     reg = {p["src_id"]: (p.get("position") or "") for p in bench}
+    if entry.get("kind") == "custom":        # [2026-12-18] 나만의 팀 — 선수마다 연도가 달라 이미 그 해 포지션이 들어 있다
+        return reg
     if entry.get("kind") == "club":
         own = conn is None
         conn = conn or _conn()

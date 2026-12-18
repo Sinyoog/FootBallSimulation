@@ -2055,6 +2055,14 @@ def apply_nationality_edit_live(player_id: int, new_nationality: str):
                     pl["nationality"] = new_nationality
         except RuntimeError:
             _LIVE_TEAM_PANELS.discard(w)
+    # [2026-12-18 신민용 리포트: "기록실에서 국적을 바꿔도 게임 모드는 그대로"] 열려 있는 게임 모드 창에도 바로 반영
+    import sys as _sys
+    _gm = _sys.modules.get("ui.game_mode_window")
+    if _gm is not None:
+        try:
+            _gm.apply_nationality_live(player_id, new_nationality)
+        except Exception as _e:
+            print("[게임 모드] 국적 반영 실패(건너뜀):", _e, flush=True)
 
 
 def open_ovr_edit_dialog(parent, player_id: int, cur_ovr: int):

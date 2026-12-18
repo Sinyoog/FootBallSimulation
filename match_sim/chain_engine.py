@@ -567,7 +567,36 @@ class _Side:
         return self.slots or _FALLBACK_SLOTS
 
 
-def _build_tab(ents, role_w, aff_table, gk_lane_c=0.0):
+# ══════════════ [2026-12-18 경기 규칙 2판(rules=2), 신민용 승인 "2단계"] ══════════════
+# 경기 상세에 사건별 선수가 나오면서 드러난 비논리적 장면을 고친다. _ChainMatch.rules로 구분한다 — 1 = 그 전 엔진과 비트
+# 단위로 같음(게임 모드에 저장된 예전 대회를 같은 시드로 되살릴 때만 쓴다), 2 = 지금 규칙(본 게임·새 대회 전부).
+#  ① 좌우: 공격 쪽 "왼쪽"에는 상대 "오른쪽" 수비가 선다(LW ↔ RB). 예전엔 양 팀이 자기 기준 왼쪽을 같은 쪽으로 세서 LW를 LB가
+#     막았다(측면 1대1의 73%). 공이 넘어가면 측면도 뒤집는다. 측면 수비가 반대편까지 가는 일은 거의 없게(LANE_FLOOR_DEF),
+#     스루패스를 받은 선수는 자기 쪽에서 뛴다.
+#  ② 자책골: 골이 된 슈팅 중 일부가 수비를 맞고 들어간 것(OG_SHARE) — 총 골 수는 그대로다. 슈터는 슈팅만 기록(유효슈팅·골 아님).
+#  ③ 교체: 경기 중 부상 교체(INJURY_OFF — 내 선수는 부상 시스템이 따로 있어 제외)와 하프타임 교체(HT_*).
+#  ④ 페널티킥: 박스 반칙을 줄이고(현실 경기당 0.23~0.45개, 예전 0.50), 키커 성공률을 현실(약 78%)에 맞춘다(예전 61%).
+#  ⑤ 코너킥을 찬 선수는 그 코너를 직접 헤딩하지 않는다.
+_FLIP = {"L": "R", "C": "C", "R": "L"}
+DEF_LANE_OPP = {p: {ln: t.get(_FLIP[ln], 0.0) for ln in ("L", "C", "R")} for p, t in DEF_LANE_AFFINITY.items()}
+LANE_FLOOR_DEF = 0.01
+LANE_FLOOR_ATT = 0.06         # 공격 쪽도 반대편 측면 선수가 볼을 받는 일은 드물게(예전 0.12)
+OG_SHARE = {"cutback": 0.07, "header": 0.05, "corner_header": 0.07, "box": 0.04, "box_dribble": 0.04, "rebound": 0.04,
+            "long": 0.04, "far": 0.04}
+INJURY_OFF = 0.85             # 부상으로 경기가 멈췄을 때(INJURY_PER_MIN) 그 선수가 더 못 뛸 확률
+HT_LOSING = {1: 0.28, 2: 0.50}     # 하프타임: 1골 / 2골 이상 지고 있을 때 바꿀 확률
+HT_LEVEL = 0.15                    # 비기거나 이기고 있을 때
+HT_BOOKED = 0.18                   # 경고 받은 수비수·미드필더를 빼 줄 확률(선수마다)
+HT_MAX_DROP = 4.0                  # 들어갈 선수가 이보다 더 떨어지면 안 바꾼다
+PK_LOGIT = 0.65                    # PK 득점 확률(로짓) 가산 — XG_SCALE(0.78)이 PK까지 깎던 몫
+THRU_FOUL_BOX = 0.30               # 뒷공간 침투를 막다 난 반칙이 박스 안일 확률(예전 0.6)
+BOX_FOUL_MULT2 = 0.11              # 박스 안 경합 반칙 배율(예전 0.15)
+BOX_AERIAL_DEF2 = 0.08             # 박스 안 공중볼 반칙 중 수비 반칙(= PK) 비율(예전 0.15)
+XG_SCALE2 = 0.79                   # PK 골이 줄어든 몫
+
+
+def _build_tab(ents, role_w, aff_table, gk_lane_c=0.0, floor0=None):
+    """floor0: [rules 2] 그 쪽과 인연이 없는 측면 선수(친화도 0)의 바닥값 — None이면 예전처럼 0.12."""
     tab = {}
     for z in (D3, M3, A3, BOX):
         rw = role_w[z]
@@ -580,7 +609,8 @@ def _build_tab(ents, role_w, aff_table, gk_lane_c=0.0):
                 if e.role == "GK":
                     lw = 1.0 if ln == "C" else gk_lane_c
                 else:
-                    lw = aff_table.get(e.pos, {}).get(ln, 0.05) + 0.12
+                    lw = aff_table.get(e.pos, {}).get(ln, 0.05)
+                    lw = floor0 if (floor0 is not None and lw == 0.0) else lw + 0.12
                 w *= lw
                 if e.el_s > 0 and e.role != "GK":     # [등급별 캐리] 스타는 볼을 더 받는다
                     _rt = 0.5 if (e.role == "DEF" and role_w is ATT_ROLE_W) else 1.0
@@ -635,6 +665,7 @@ _PSO_KEYS = ("setpiece", "shooting", "confidence", "concentration", "positioning
 
 
 class _ChainMatch:
+    rules = 2              # [2026-12-18] 경기 규칙 판 — 위 "경기 규칙 2판" 주석. 1이면 예전 엔진 그대로
     scorer_conc = False    # [2026-12-01] 위 SCORER_CONC_* — simulate_chain_match(scorer_conc=True)일 때만
     def __init__(self, home_lineup, away_lineup, home_boost, away_boost, home_boost_position,
                  away_boost_position, home_adv, seed, home_formation, away_formation, home_bench,
@@ -643,6 +674,9 @@ class _ChainMatch:
                  home_prem_scale=1.0, away_prem_scale=1.0, goal_mult=1.0, scorer_conc=False):
         self.scorer_conc = bool(scorer_conc)       # [2026-12-01] 위 SCORER_CONC_* — 국가대표 내 경기만
         self.goal_mult = float(goal_mult or 1.0)   # [2026-11 득점 환경] shot()의 xG 배율
+        _v2 = self.rules >= 2
+        self._box_foul = BOX_FOUL_MULT2 if _v2 else BOX_FOUL_MULT
+        self._xg_scale = XG_SCALE2 if _v2 else XG_SCALE
         # 시드가 없으면 전역 random에서 시드를 하나 뽑는다 — 게임 전체 난수 흐름(세이브 재현성)과 이어지게.
         self.rng = random.Random(seed) if seed is not None else random.Random(random.getrandbits(64))
         # [G1] 선수별 카드 성향 보정 {선수 id: {"yellow_add", "red_add", "no_cards"}} — 내 선수 성격('폭력적'·'페어플레이어') 등.
@@ -697,6 +731,7 @@ class _ChainMatch:
         self.half_delays = {"goals": 0, "subs": 0, "cards": 0, "inj": 0}
         self.pending_sub_minutes = []
         self.pending_dead = 0.0
+        self.hurt = []             # [rules 2] 부상으로 다음 데드볼에 나갈 선수 [(팀, 선수)]
         self.last_min_int = 0
         self.bip, self.dead = 0.0, 0.0
         self.added_log = {}
@@ -843,8 +878,9 @@ class _ChainMatch:
         sd.line_q += MID_SCREEN_THRU * sd.anchor     # [중원 지배] ⑤ 스루패스 차단
         ml = [e.prs for e in field if e.third == "MID"] or [e.prs for e in field] or [50.0]
         sd.mid_q = sum(ml) / len(ml)
-        sd.att_tab = _build_tab(ents, ATT_ROLE_W, ATT_LANE_AFFINITY, 0.3)
-        sd.def_tab = _build_tab(ents, DEF_ROLE_W, DEF_LANE_AFFINITY, 0.0)
+        sd.att_tab = _build_tab(ents, ATT_ROLE_W, ATT_LANE_AFFINITY, 0.3, LANE_FLOOR_ATT if self.rules >= 2 else None)
+        sd.def_tab = (_build_tab(ents, DEF_ROLE_W, DEF_LANE_OPP, 0.0, LANE_FLOOR_DEF) if self.rules >= 2 else
+                      _build_tab(ents, DEF_ROLE_W, DEF_LANE_AFFINITY, 0.0))
 
     def pick(self, tab, z, ln, exclude=None):
         pop, cum = tab[(z, ln)]
@@ -863,10 +899,12 @@ class _ChainMatch:
     def pick_def(self, sd, z, ln):
         return self.pick(sd.def_tab, z, ln)
 
-    def pick_air(self, sd, z, ln, defending):
+    def pick_air(self, sd, z, ln, defending, exclude=None):
         tab = sd.def_tab if defending else sd.att_tab
         pop, cum = tab[(z, ln)]
         ws = [max(1.0, e.air) ** 2 for e in pop]
+        if exclude is not None and len(pop) > 1:
+            ws = [0.0 if e is exclude else w for e, w in zip(pop, ws)]
         return self.rng.choices(pop, weights=ws, k=1)[0]
 
     # ── 시계 ──────────────────────────────────────────────────────────
@@ -930,6 +968,11 @@ class _ChainMatch:
         if self.rng.random() < INJURY_PER_MIN:
             self.pending_dead += self.rng.uniform(*T_DEAD["injury"])
             self.half_delays["inj"] += 1
+            if self.rules >= 2 and self.rng.random() < INJURY_OFF:
+                _sd = self.H if self.rng.random() < 0.5 else self.A
+                _p = self.rng.choice([q for q in _sd.cur if q is not None])
+                if _p.get("id") != -1:                    # 내 선수 부상은 본 게임 부상 시스템이 따로 정한다
+                    self.hurt.append((_sd, _p))
         if m >= self.next_rebuild_min:
             self.next_rebuild_min = m + 5
             self.rebuild(self.H)
@@ -989,6 +1032,8 @@ class _ChainMatch:
         self.pending_dead = 0.0
         self.tick(t, inplay=False)
         self.dead_ball = True
+        if self.hurt and self.injury_subs(int(self.cur_min()), False):
+            self.tick(self.rng.uniform(*T_DEAD["sub"]), inplay=False)
         if self.pending_sub_minutes:
             self.pending_sub_minutes = []
             did = self.try_subs(int(self.cur_min()), False)
@@ -996,6 +1041,8 @@ class _ChainMatch:
                 self.tick(self.rng.uniform(*T_DEAD["sub"]), inplay=False)
 
     def start_poss(self, sd, z, ln, carrier=None, counter=0, ctx=None):
+        if self.rules >= 2 and sd is not self.att:
+            ln = _FLIP[ln]         # 공이 상대에게 넘어갔다 — 같은 자리가 상대에겐 반대쪽이다
         self.att = sd
         self.zone, self.lane = z, ln
         self.car = carrier if carrier is not None else self.pick_att(sd, z, ln)
@@ -1157,7 +1204,8 @@ class _ChainMatch:
                                 "out_id": op.get("id"), "out_name": op.get("name"),
                                 "out_stamina": round(self.stam.get(op), 1),
                                 "in_id": bgk.get("id"), "in_name": bgk.get("name"),
-                                "reason": "gk_sent_off", "extra_time": m > REG_MINUTES})
+                                "reason": "gk_sent_off", "extra_time": m > REG_MINUTES,
+                                "in_pos": bgk.get("position"), "out_pos": op.get("position")})
                 self.rec("sub", sd, zone=M3, lane="C", in_id=bgk.get("id"), out_id=op.get("id"))
                 self.half_delays["subs"] += 1
             elif outs:
@@ -1168,6 +1216,92 @@ class _ChainMatch:
         # 퇴장으로 볼 가진 선수가 사라졌으면 다시 고른다
         if self.att is sd and (self.car is None or self.car.p is p):
             self.car = self.pick_att(sd, self.zone, self.lane)
+
+    # ── [rules 2] 부상 교체·하프타임 교체 ──────────────────────────────
+    def _swap_in(self, sd, idx, best_in, minute, reason):
+        """idx 자리 선수를 best_in으로 — try_subs와 같은 기록."""
+        out_p, labels = sd.cur[idx], sd.labels()
+        slot = labels[idx] if idx < len(labels) else out_p.get("position", "CM")
+        sd.cur[idx] = best_in
+        sd.bench.remove(best_in)
+        sd.used += 1
+        ap = sd.appear.get(_pkey(out_p))
+        if ap is not None:
+            ap["off"] = minute
+        sd.appear[_pkey(best_in)] = {"player": best_in, "slot": slot, "slot_idx": idx, "on": minute, "off": None,
+                                     "started": False, "gk": slot == "GK"}
+        sd.subs.append({"min": int(minute), "disp": display_minute(int(minute)), "slot": slot,
+                        "out_id": out_p.get("id"), "out_name": out_p.get("name"),
+                        "out_stamina": round(self.stam.get(out_p), 1), "in_id": best_in.get("id"),
+                        "in_name": best_in.get("name"), "reason": reason, "extra_time": bool(self.half >= 3),
+                        "in_pos": best_in.get("position"), "out_pos": out_p.get("position")})
+        self.rec("sub", sd, zone=M3, lane="C", in_id=best_in.get("id"), out_id=out_p.get("id"), reason=reason)
+        self.half_delays["subs"] += 1
+
+    def _best_bench(self, sd, slot):
+        """그 자리에 가장 잘 맞는 후보 — 골키퍼 자리엔 골키퍼만, 필드 자리엔 필드 선수만."""
+        c = [b for b in sd.bench if (b.get("position") == "GK") == (slot == "GK")]
+        return max(c, key=lambda b: self.slot_fit(b, slot), default=None)
+
+    def _after_subs(self, sd):
+        self.rebuild(sd)
+        if self.att is sd and self.car is not None and self.car.p not in sd.cur:
+            self.car = self.pick_att(sd, self.zone, self.lane)
+
+    def injury_subs(self, minute, free_window):
+        """다쳐서 더 못 뛰는 선수를 뺀다. 교체 인원·횟수가 남아 있고 그 자리에 넣을 후보가 있을 때만 — 없으면 참고 뛴다."""
+        todo, self.hurt, did = self.hurt, [], False
+        for sd in (self.H, self.A):
+            n = 0
+            for s2, p in todo:
+                idx = next((i for i, q in enumerate(sd.cur) if q is p), None) if s2 is sd else None
+                if idx is None or sd.used >= SUBS_MAX_PLAYERS or (not free_window and sd.windows <= 0):
+                    continue
+                labels = sd.labels()
+                b = self._best_bench(sd, labels[idx] if idx < len(labels) else p.get("position", "CM"))
+                if b is None:
+                    continue
+                self._swap_in(sd, idx, b, minute, "injury")
+                n += 1
+            if n:
+                did = True
+                if not free_window:
+                    sd.windows -= 1
+                self._after_subs(sd)
+        return did
+
+    def halftime_subs(self):
+        """하프타임 교체 — 경고 받은 수비·미드필더를 빼 주거나, 지고 있으면(가끔은 아니어도) 가장 처지는 공격·미드필더를 바꾼다.
+        교체 횟수(windows)를 쓰지 않는 시간이다. 팀마다 최대 2명, 들어갈 선수가 HT_MAX_DROP보다 더 떨어지면 안 바꾼다."""
+        r = self.rng
+        for sd in (self.H, self.A):
+            if not sd.bench or sd.used >= SUBS_MAX_PLAYERS:
+                continue
+            labels = sd.labels()
+            field = []
+            for i, p in enumerate(sd.cur):
+                slot = (labels[i] if i < len(labels) else p.get("position", "CM")) if p is not None else "GK"
+                if slot != "GK":
+                    field.append((i, p, slot, _third_of(_POS_XY.get(slot, (0.3, 0.5))[0])))
+            want = [(i, p, slot, "booked") for i, p, slot, th in field
+                    if th != "ATT" and _pstat(sd.ps, p).get("yellow") and r.random() < HT_BOOKED]
+            behind = self.other(sd).score - sd.score
+            if r.random() < (HT_LOSING[min(2, behind)] if behind > 0 else HT_LEVEL):
+                c = [x for x in field if x[3] != "DEF" and all(x[1] is not w[1] for w in want)]
+                if c:
+                    i, p, slot, _t = min(c, key=lambda x: (self.slot_fit(x[1], x[2]) * self.stam.perf(x[1]), x[0]))
+                    want.append((i, p, slot, "halftime"))
+            n = 0
+            for i, p, slot, why in want:
+                if n >= 2 or sd.used >= SUBS_MAX_PLAYERS:
+                    break
+                b = self._best_bench(sd, slot)
+                if b is None or self.slot_fit(b, slot) < self.slot_fit(p, slot) - HT_MAX_DROP:
+                    continue
+                self._swap_in(sd, i, b, 46, why)
+                n += 1
+            if n:
+                self._after_subs(sd)
 
     # ── 교체(기존 _try_subs와 같은 판단, 실행은 데드볼에서만) ────────────
     def slot_fit(self, p, slot):
@@ -1248,8 +1382,12 @@ class _ChainMatch:
                                 "out_stamina": round(st, 1), "in_id": best_in.get("id"),
                                 "in_name": best_in.get("name"),
                                 "reason": ("tired" if tired else (want or "quality")),
-                                "extra_time": bool(self.half >= 3)})
-                self.rec("sub", sd, zone=M3, lane="C", in_id=best_in.get("id"), out_id=out_p.get("id"))
+                                "extra_time": bool(self.half >= 3),
+                                # [2026-12-18] 교체 표시용 — 들어온·나간 선수의 등록 포지션(기록만, 판단·난수 무관).
+                                # "공격 강화"인데 CB 자리에 CB가 들어온 교체를 화면에서 구분한다(match_events.sub_reason_key).
+                                "in_pos": best_in.get("position"), "out_pos": out_p.get("position")})
+                self.rec("sub", sd, zone=M3, lane="C", in_id=best_in.get("id"), out_id=out_p.get("id"),
+                         **({"reason": "tired" if tired else (want or "quality")} if self.rules >= 2 else {}))
                 self.half_delays["subs"] += 1
                 did = True
             if n_this and not free_window:
@@ -1345,7 +1483,7 @@ class _ChainMatch:
         A, D = self.att, self.other(self.att)
         pr = self.pressure(D, z)
         u = self.rng.random()
-        bm = BOX_FOUL_MULT if z == BOX else 1.0
+        bm = self._box_foul if z == BOX else 1.0
         if u < RECV_FOUL * pr * 2.0 * bm:
             d = self.pick_def(D, z, self.lane)
             if self.rng.random() < self.clumsy(D, d):
@@ -1538,7 +1676,7 @@ class _ChainMatch:
         if self.rng.random() < FOUL_AERIAL:
             # 경합 중 파울 — 수비 반칙이면 공격 프리킥, 공격 반칙이면 수비 프리킥. 박스 안 공중볼은
             # 대개 공격수의 밀기 반칙으로 불린다(수비 반칙 = PK라 수비가 조심한다).
-            if self.rng.random() < (0.15 if z == BOX else 0.55):
+            if self.rng.random() < ((BOX_AERIAL_DEF2 if self.rules >= 2 else 0.15) if z == BOX else 0.55):
                 self.rec("buildup", A, zone=z, lane=ln,
                          aerial={"def_id": ed.p.get("id"), "att_id": ea.p.get("id"), "won_by": A.name})
                 A.detail["aerial_duels_ok"] += 1
@@ -1580,6 +1718,8 @@ class _ChainMatch:
         if ok:
             A.detail["box_entries"] += 1
             self.zone, self.car, self.assist_cand, self.ctx = BOX, recv, c, "one_v_one"
+            if self.rules >= 2 and recv.wide:
+                self.lane = recv.lane           # 측면 선수는 자기 쪽 뒷공간으로 빠진다(따라붙는 수비도 그쪽)
             # 뒤따라온 수비의 마지막 태클(실패하면 파울 → 득점 기회 저지)
             if r.random() < 0.25:
                 d = self.pick_def(D, BOX, self.lane)
@@ -1590,7 +1730,7 @@ class _ChainMatch:
                     D.detail["tackles"] -= 1
                     self.rec("buildup", A, zone=BOX, action="duel", actor_id=recv.p.get("id"), ok=True,
                              def_action="foul", def_actor_id=d.p.get("id"))
-                    self.foul(D, d, A, recv, BOX if r.random() < 0.6 else A3, self.lane,
+                    self.foul(D, d, A, recv, BOX if r.random() < (THRU_FOUL_BOX if self.rules >= 2 else 0.6) else A3, self.lane,
                               tactical=True, dogso=True)
                     return
                 if r.random() < _sig(L_RECV_TACKLE + K_DUEL * (d.tck - recv.drb) / 10.0 - 0.4):
@@ -1641,7 +1781,7 @@ class _ChainMatch:
             self.assist_cand = None
             return
         # 실패 — 무리한 태클이면 파울, 아니면 뺏김(일부는 터치 실수로 아웃)
-        if r.random() < FOUL_TACKLE * self.clumsy(D, d) * (1.0 + 0.6 * (pr - 0.5)) * (BOX_FOUL_MULT if z == BOX else 1.0):
+        if r.random() < FOUL_TACKLE * self.clumsy(D, d) * (1.0 + 0.6 * (pr - 0.5)) * (self._box_foul if z == BOX else 1.0):
             # 파울은 태클 기록이 아니다(태클 시도 = 볼에 닿은 태클·뚫린 태클)
             D.detail["tackles"] -= 1
             _pstat(D.ps, d.p)["tackles"] -= 1
@@ -1747,7 +1887,7 @@ class _ChainMatch:
         if D.gk is not None and r.random() < 0.15:
             self.gk_ball(D)
             return
-        ra = self.pick_air(A, BOX, "C", defending=False)
+        ra = self.pick_air(A, BOX, "C", defending=False, exclude=taker if self.rules >= 2 else None)
         dd = self.pick_air(D, BOX, "C", defending=True)
         self.tick(r.uniform(2, 4))
         won = self.aerial(A, ra, D, dd, BOX, "C", extra_edge=CROSS_AIR_DEF_EDGE)
@@ -1797,9 +1937,9 @@ class _ChainMatch:
         pr = self.pressure(D, z) if ctx not in ("pk", "fk") else 0.5
         stat = shooter.hed if ctx in ("header", "corner_header") else (shooter.fk if ctx in ("fk", "pk") else shooter.sht)
         gkq = D.gk.gkq if D.gk is not None else 30.0
-        xg = _sig(_logit(XG_BASE[ctx] * XG_SCALE) + K_SHOT * (effective_stat(stat) - 60.0) / 10.0
+        xg = _sig(_logit(XG_BASE[ctx] * self._xg_scale) + K_SHOT * (effective_stat(stat) - 60.0) / 10.0
                   - K_GK * (_gk_save_value(gkq) - 60.0) / 10.0 - 0.35 * (pr - 0.5)
-                  + (0.0 if ctx in ("pk",) else 0.0))
+                  + (PK_LOGIT if (ctx == "pk" and self.rules >= 2) else 0.0))
         if self.goal_mult != 1.0:
             # [2026-11 득점 환경, 신민용 확정 방향] 그 대회 AI 경기와 같은 득점 배율을 슈팅 단계에서 반영 —
             # 최종 스코어를 나중에 깎지 않고, 슈팅 하나하나의 득점 확률(xG)에 곱한다.
@@ -1838,6 +1978,14 @@ class _ChainMatch:
         pg = min(0.97, xg / max(0.05, 1.0 - bp))
         on_p = max(pg + 0.02, ON_BASE[ctx])
         v = r.random()
+        if v < pg and self.rules >= 2 and r.random() < OG_SHARE.get(ctx, 0.0):
+            og = self.pick_def(D, z, self.lane)
+            for _try in range(4):
+                if og.third != "ATT" and og.role != "GK":
+                    break
+                og = self.pick_def(D, z, self.lane)
+            if og.role != "GK":
+                return self.own_goal(A, D, og, shooter, kp, xg, kind, ctx, gk_id)
         if v < pg:
             A.stats["shots_on"] += 1
             ps["shots_on"] += 1
@@ -1889,6 +2037,25 @@ class _ChainMatch:
         self.rec("shot_off", A, zone=A3, kind=kind, ctx=ctx, shooter_id=sid, xg=round(xg, 4))
         self.goal_kick(D)
 
+    def own_goal(self, A, D, og, shooter, kp, xg, kind, ctx, gk_id):
+        """[rules 2] 슈팅이 수비수를 맞고 들어간 자책골. 기록은 공격 팀의 "goal" + own_goal — scorer_id는 자책골을 넣은
+        (수비 팀) 선수, shooter_id는 슈팅한 선수. 슈터에겐 슈팅만 남고(유효슈팅·골·도움 없음) 득점 순위에도 안 들어간다."""
+        st = _pstat(D.ps, og.p)
+        st["own_goals"] = st.get("own_goals", 0) + 1
+        A.stats["own_goals_for"] = A.stats.get("own_goals_for", 0) + 1
+        if D.gk is not None:
+            _pstat(D.ps, D.gk.p)["goals_conceded"] += 1
+        g = self.rec("goal", A, zone=A3, kind=kind, ctx=ctx, scorer_id=og.p.get("id"), gk_id=gk_id, xg=round(xg, 4),
+                     own_goal=True, shooter_id=shooter.p.get("id"))
+        if kp is not None:
+            g["key_pass_id"] = kp.p.get("id")
+            _pstat(A.ps, kp.p)["key_passes"] += 1
+            A.detail["xa"] += xg
+        A.score += 1
+        self.half_delays["goals"] += 1
+        self.dead_time("goal")
+        self.kickoff(D)
+
     # ── 하프 진행 ─────────────────────────────────────────────────────
     def added_minutes(self, h):
         d = self.half_delays
@@ -1920,6 +2087,10 @@ class _ChainMatch:
         H, A = self.H, self.A
         self.play_half(1, H)
         self.half, self.sec = 2, 0.0          # 하프타임 교체 — 46분으로 기록
+        if self.rules >= 2:
+            if self.hurt:
+                self.injury_subs(46, True)
+            self.halftime_subs()
         self.try_subs(46, True)
         self.play_half(2, A)
         hs90, as90 = H.score, A.score
@@ -1989,6 +2160,10 @@ class _ChainMatch:
                                                    ledger=ledger)
         for sd in (H, A):
             nm = {r_["id"]: r_["name"] for r_ in out_r[sd.name] if r_ and r_.get("id") is not None}
+            for r_ in out_r[sd.name]:
+                _og = (sd.ps.get(r_["id"]) or {}).get("own_goals") if r_ and r_.get("id") is not None else 0
+                if _og:
+                    r_["own_goals"] = _og
             rt = {r_["id"]: r_.get("rating") for r_ in out_r[sd.name] if r_ and r_.get("id") is not None}
             for s in sd.subs:
                 s["out_name"] = nm.get(s["out_id"]) or s.get("out_name") or "?"

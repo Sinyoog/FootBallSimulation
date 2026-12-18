@@ -1370,6 +1370,22 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
                     pass
         except Exception as _e:
             print(f"[수석코치] 연도 전환 처리 실패(계속 진행): {_e}")
+        # [2026-12-18 유스 감독 1단계] 수석 정리 뒤 유스 감독 정리(직함 승급·떠남·은퇴·내부 승급·충원).
+        # 1군 감독·수석 시장과는 사람이 섞이지 않는다(youth_coach 머리 주석).
+        try:
+            import youth_coach as _YC
+            if _YC.enabled():
+                import time as _yc_time
+                _yc_t0 = _yc_time.perf_counter()
+                _yc_st = _YC.offseason_pass(c, year)
+                _perf_log(f"[PERF-YOUTH] {year}년 유스 감독 처리 {_yc_time.perf_counter() - _yc_t0:.2f}s "
+                          + " ".join(f"{k}={v}" for k, v in _yc_st.items() if v))
+                try:
+                    _LAST_MANAGER_MARKET.update({"yc_" + k: v for k, v in _yc_st.items()})
+                except Exception:
+                    pass
+        except Exception as _e:
+            print(f"[유스 감독] 연도 전환 처리 실패(계속 진행): {_e}")
         if _mgr_changed:
             _perf_log(f"[MANAGER] {year}년 감독 교체 {len(_mgr_changed)}팀")
     except Exception as _e:
@@ -17886,8 +17902,16 @@ def _manager_turnover_run(c, year, season=None):
                 # 무관 — 자기 팀 스태프) → ② 수석 출신(ASSISTANT_ROOKIE_SHARE) / 은퇴 선수 직행(선출만).
                 # 한쪽이 비면 다른 쪽, 둘 다 없을 때만 예전처럼 비선출 신인(최후 수단 — 따로 센다).
                 # 새 감독 유입 총량은 기존 신인 수와 같다 — 무직 감독 재취업 몫을 빼앗지 않는다.
-                _pa = _acx.try_promote(tid, _req_ab, t.get("prestige"))
+                # [2026-12-19 유스 감독 2단계 채택] Y-A·Y-B(그 구단 — 산하팀이면 모구단 — 유스 감독 내부 승격)를
+                # 수석 내부 승격보다 먼저 심사한다(후보·확률식은 수석 내부 승격과 같다). 유스 감독 기능이 꺼져 있으면
+                # try_youth_promote는 난수를 쓰지 않고 바로 None이다.
+                _pa = _acx.try_youth_promote(tid, _req_ab, t.get("prestige"))
+                _src = "youth_promo"
+                if _pa is None:
+                    _pa = _acx.try_promote(tid, _req_ab, t.get("prestige"))
+                    _src = "asst_promo"
                 if _pa is not None:
+                    _acx.note(tid, _src, _pa)
                     hires.append((_pa, tid, year + vr.randint(MANAGER_CONTRACT_YEARS_MIN,
                                                               MANAGER_CONTRACT_YEARS_MAX), lv))
                     stats["rookie"] += 1
@@ -17902,12 +17926,14 @@ def _manager_turnover_run(c, year, season=None):
                     if _xp is None and not _to_asst:
                         _aid = _acx.take_for_manager(_rk_nat, _req_ab, tid)
                 if _aid is not None:
+                    _acx.note(tid, "youth_hire" if _aid in _acx.youth else "asst_hire", _aid)   # 측정용
                     hires.append((_aid, tid, year + vr.randint(MANAGER_CONTRACT_YEARS_MIN,
                                                                MANAGER_CONTRACT_YEARS_MAX), lv))
                     stats["rookie"] += 1
                     stats["rookie_from_asst"] = stats.get("rookie_from_asst", 0) + 1
                     changed.add(tid)
                     continue
+                _acx.note(tid, "explayer" if _xp is not None else "nonplayer")   # 측정용
                 if _xp is None:
                     stats["rookie_np_fallback"] = stats.get("rookie_np_fallback", 0) + 1
             else:
@@ -18077,6 +18103,8 @@ def _manager_turnover_run(c, year, season=None):
         print(f"[MANAGER] 능력치 채움 실패(계속 진행): {_e}")
     if _acx is not None:        # [2026-12 수석코치] 내부 승격 판정 수·승격 수 등(측정용)
         stats.update({"ac_mkt_" + k: v for k, v in _acx.stats.items()})
+        if _acx.notes:          # [2026-12-18 유스 감독 2단계] 신인 자리 임명 출처(측정용 — 판정·난수 무관)
+            stats["ac_mkt_notes"] = list(_acx.notes)
     _LAST_MANAGER_MARKET = stats
     return changed
 

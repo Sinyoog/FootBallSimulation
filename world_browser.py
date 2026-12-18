@@ -599,15 +599,51 @@ def _team_ever_player_ids(conn, team_ids):
 # U-21 등 가상 유스팀)이 있는 선수. 판정은 "팀 기준: 경력 포함" 토글과 상관없이 늘 경력으로 본다(유스 출신은 대개 지금은
 # 유스팀에 없다). 팀을 하나 고르면 그 팀의 유스(그 팀이 유스팀이면 그 팀 자신 + 그 아래 유스팀, 1군이면 그 아래 유스팀
 # 전부) 출신만 — 예: 레알 마드리드 + 유스 = 레알 마드리드 유스(카스티야·C·유스) 출신. 팀 필터 자체(지금 소속/경력)는 그대로.
+def _vy_join_sql(with_virtual):
+    """[2026-12-18 신설, 신민용 리포트: "군대팀 + 경력 포함 + 2000년인데 1명만 뜬다", "레알 마드리드 유스팀은 U-18·C·카스티야"]
+    현역 선수 검색의 소속 조인. 리그 밖 가상 유스(U-15·U-18·U-21 — teams.league_id 없음, 세계 약 7.7만 명)에 지금 있는 선수는
+    예전엔 리그 조인에 걸려 선수 검색에 한 명도 안 나왔다 — 제대 뒤 U-21로 돌아간 선수(군대팀 경력 검색), 지금 U-18에 있는
+    레알 마드리드 유스 선수(유스 필터) 등. 팀을 골랐거나 "유스"를 켰을 때만 그 선수들도 넣는다(LEFT JOIN — 리그·나라 칸은 비고,
+    _label_virtual_youth_rows가 팀 칸을 "모구단 U-18"로 바꾼다). 아무 팀도 안 고른 기본 검색은 예전 그대로(성인 팀 선수만)."""
+    if with_virtual:
+        return ("JOIN teams t ON p.team_id = t.id "
+                "LEFT JOIN leagues l ON t.league_id = l.id "
+                "LEFT JOIN countries cn ON l.country_id = cn.id ")
+    return ("JOIN teams t ON p.team_id = t.id "
+            "JOIN leagues l ON t.league_id = l.id "
+            "JOIN countries cn ON l.country_id = cn.id ")
+
+
+def _label_virtual_youth_rows(conn, rows):
+    """리그 밖 가상 유스 소속 행 → team_name "모구단 U-18/U-21"(나이 기준, _youth_stage_name), league_name "유스". 읽기 전용."""
+    vt = [r.get("team_id") for r in rows if r.get("team_id") and r.get("league_id") is None]
+    if not vt:
+        return
+    labels = _youth_team_labels(conn, vt)
+    aff = _youth_aff_parent(list(labels))
+    for r in rows:
+        lab = labels.get(r.get("team_id")) if r.get("league_id") is None else None
+        if lab:
+            r["team_name"] = _youth_stage_name(lab[0], r.get("age"), aff.get(r.get("team_id"), False))
+            r["league_name"] = "유스"
+
+
 def _youth_team_set_sql(conn, team_id=None):
-    """유스 출신 판정에 쓸 유스팀 id 목록 SQL(정수 목록 또는 서브쿼리)."""
+    """유스 출신 판정에 쓸 유스팀 id 목록 SQL(정수 목록 또는 서브쿼리).
+    [2026-12-18 신민용 요청: "레알 마드리드 유스팀은 U-18, C, 카스티야 — 성인 리그를 뛰는 유스팀도 유스팀"] 유스팀 하나(U-18·C·
+    카스티야 중 무엇이든)를 골라도 그 모구단의 유스 단계 전부(가상 유스 + 산하팀 B·C)를 유스팀으로 본다 — 1군을 고른 것과 같다."""
     if not team_id:
         return "SELECT id FROM teams WHERE parent_team_id IS NOT NULL"
     par = {}
     for tid, pid in conn.execute("SELECT id, parent_team_id FROM teams WHERE parent_team_id IS NOT NULL").fetchall():
         par[tid] = pid
     team_id = int(team_id)
-    ys = {team_id} if team_id in par else set()
+    for _ in range(4):           # 유스팀이면 맨 위 모구단으로 올라간다
+        if team_id in par and par[team_id]:
+            team_id = int(par[team_id])
+        else:
+            break
+    ys = set()
     frontier = {team_id}
     for _ in range(4):   # 유스 사슬은 많아야 몇 단계
         nxt = {t for t, p in par.items() if p in frontier} - ys
@@ -802,8 +838,10 @@ def search_retired_ai_players(name_query=None, continent=None, nat_country_id=No
                                 name_mode="all", custom_named_only=False,
                                 min_career_years=None, max_career_years=None,
                                 foreign_only=False, managing_only=False,
-                                min_ovr=None, max_ovr=None, youth_only=False):
-    """[2026-11-27] youth_only=True면 유스 출신만(_youth_origin_sql — 마지막 소속팀 또는 이적 기록, team_id가 있으면 그 팀 유스).
+                                min_ovr=None, max_ovr=None, youth_only=False, only_ids=None):
+    """[2026-12-18] only_ids(집합)가 있으면 그 선수만 — 팀 기준 경력 포함 + 연도(search_ai_players의 그 해 그 팀 선수)를
+    LIMIT 앞에서 거르려고. 예전엔 LIMIT(전성기 OVR 상위 200명) 뒤에 따로 걸러, 그 해 선수가 상위 200명 밖이면 빠졌다.
+    [2026-11-27] youth_only=True면 유스 출신만(_youth_origin_sql — 마지막 소속팀 또는 이적 기록, team_id가 있으면 그 팀 유스).
     [2026-10 신설, 신민용 요청] managing_only=True면 지금 감독으로 일하는(클럽 또는
     대표팀 현직 — managers.status 'club'/'nation', 은퇴 안 함) 은퇴 선수만 남긴다.
     상세 화면의 "소속팀: 🧑‍💼 감독 — …" 표시와 같은 기준이다.
@@ -918,6 +956,11 @@ def search_retired_ai_players(name_query=None, continent=None, nat_country_id=No
             q += " AND cust.custom_name IS NOT NULL AND cust.custom_name != ''"
         if youth_only and team_id:   # [2026-11-27] 그 팀 유스 출신만(팀 없이는 아래 _fetch_youth_filtered)
             q += _youth_origin_sql(conn, team_id, "r.last_team_id", "r.id")
+        if only_ids is not None:     # [2026-12-18] 그 해 그 팀 선수(팀 기준 경력 포함 + 연도)
+            if not only_ids:
+                conn.close()
+                return []
+            q += f" AND r.id IN ({','.join(str(int(x)) for x in only_ids)})"
         if managing_only:
             q += (" AND r.id IN (SELECT from_player_id FROM managers"
                   " WHERE from_player_id IS NOT NULL AND retired=0"
@@ -1147,10 +1190,11 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
             name_mode=name_mode, custom_named_only=custom_named_only,
             min_career_years=min_career_years, max_career_years=max_career_years,
             foreign_only=foreign_only, managing_only=managing_only,
-            min_ovr=min_ovr, max_ovr=max_ovr, youth_only=youth_only)
+            min_ovr=min_ovr, max_ovr=max_ovr, youth_only=youth_only, only_ids=_ty_ids)
         conn.close()
-        if _ty_ids is not None:
-            rows = [r for r in rows if (r.get("id") if isinstance(r, dict) else r["id"]) in _ty_ids]
+        # [2026-12-18 버그수정, 신민용 리포트: "군대팀 + 경력 포함 + 2000년 → 은퇴로 가니 1명도 안 뜬다"] 예전엔 여기서
+        # r.get("id")로 걸렀는데 은퇴 검색 결과의 키는 "player_id"라 늘 0명이었다(그리고 LIMIT 뒤라 상위 200명 밖은 빠짐).
+        # 이제 위 only_ids로 쿼리 안에서 거른다.
         return rows
 
     grade_country_ids = None
@@ -1204,9 +1248,7 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
          "cn.id as country_id, cn.name as country, cn.flag as flag, "
          "cn.grade as cgrade, cust.custom_name as custom_name "
          "FROM ai_players p "
-         "JOIN teams t ON p.team_id = t.id "
-         "JOIN leagues l ON t.league_id = l.id "
-         "JOIN countries cn ON l.country_id = cn.id "
+         + _vy_join_sql(bool(team_id) or youth_only) +
          "LEFT JOIN countries nc ON nc.name = p.nationality "
          "LEFT JOIN ai_player_custom_names cust ON cust.player_id = p.id "
          "WHERE 1=1")
@@ -1408,9 +1450,10 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
     else:
         params.append(_want)
         rows = [dict(r) for r in conn.execute(q + " LIMIT ?", params).fetchall()]
+    _label_virtual_youth_rows(conn, rows)   # [2026-12-18] 리그 밖 유스(U-18·U-21) 소속 — 팀 칸 "모구단 U-18", 리그 칸 "유스"
     conn.close()
     for r in rows:
-        r["grade"] = get_league_grade(r["country"], r["cgrade"])
+        r["grade"] = get_league_grade(r["country"], r["cgrade"]) if r.get("country") else None
 
     if name_query:
         # 위 SQL LIKE로 팀명/국적/리그명/국가명/실명은 이미 정확히 걸러졌다
@@ -2354,8 +2397,54 @@ def get_ai_player_career_history(player_id, current_team_id, retirement_year=Non
     # hist.ai_player_season_stats_by_comp에서 조회한다.
     stat_by_year = get_ai_player_season_stats(player_id)
     comp_by_year = get_ai_player_season_stats_by_comp(player_id)
+    # [2026-12-18 버그수정, 신민용 리포트: "전역 뒤 유스팀(U-21)에 있던 해에 골·도움 기록이 있다"] 리그 밖 가상 유스는 경기를
+    # 치르지 않아 시즌 기록(43주 스냅샷 — 가상 유스 소속은 애초에 빠진다)이 생길 수 없다. 그런데도 유스 줄(_is_youth)에 기록이
+    # 붙었다면 그 해 기록은 다른 팀(성인 팀) 것이다 — 기록에 남은 팀(43주 그 해 실제 소속)이 이적 기록으로 잡은 연도 줄과
+    # 어긋난 경우다. 이제 유스 줄에는 기록을 붙이지 않고, 그 기록의 팀이 성인 팀이면 그 해 줄을 그 팀 줄(팀 성적 + 기록)로
+    # 바꾼다. 어긋난 경우는 원인 추적용으로 콘솔에 한 줄 남긴다(값은 읽기만, 저장 데이터·게임 결과 무관).
+    _vt_ids = set()
+    try:
+        _vt_rows = [s_["team_id"] for s_ in stat_by_year.values() if s_.get("team_id")]
+        if _vt_rows:
+            _c_vt = get_conn()
+            _vt_ids = {r_[0] for r_ in _c_vt.execute(
+                f"SELECT id FROM teams WHERE classification_status='VIRTUAL_YOUTH' AND id IN "
+                f"({','.join(str(int(t_)) for t_ in set(_vt_rows))})").fetchall()}
+            _c_vt.close()
+    except Exception:
+        _vt_ids = set()
+    for _i, e in enumerate(out):
+        if not e.get("_is_youth") or e.get("_is_half"):
+            continue
+        srow = stat_by_year.get(e["year"])
+        if not srow:
+            continue
+        _st_tid = srow.get("team_id")
+        if _st_tid and _st_tid not in _vt_ids:
+            try:
+                _th = get_team_history(_st_tid, year_range=(e["year"], e["year"] + 1))
+                _te = next((x for x in _th.get("years", []) if x.get("year") == e["year"]), None)
+                _c_nm = get_conn()
+                _nmr = _c_nm.execute("SELECT name FROM teams WHERE id=?", (_st_tid,)).fetchone()
+                _c_nm.close()
+            except Exception:
+                _te, _nmr = None, None
+            if _te is not None and _nmr:
+                _ne = dict(_te)
+                _ne["_team_id_for_salary"] = _st_tid
+                _ne["_main_team_name"] = _nmr[0]
+                _ne["_main_team_id"] = _st_tid
+                _ne["_youth_fixed_from"] = e.get("_youth_team_name")
+                _assign_salary_fields(_ne, _st_tid, e["year"], is_loan_default=bool(_ne.get("is_loan")))
+                out[_i] = _ne
+                print(f"[CAREER] 유스 줄 기록 불일치 — 선수 {player_id} {e['year']}년: 이적 기록상 "
+                      f"{e.get('_youth_team_name')}, 시즌 기록 팀 {_nmr[0]}({_st_tid}) → 그 팀 줄로 표시")
+                continue
+        e["_youth_no_stats"] = True
     for e in out:
         srow = stat_by_year.get(e["year"])
+        if e.get("_youth_no_stats"):
+            srow = None
         comp_stats = {}
         if srow:
             e["_stat_matches"] = srow["matches"]
@@ -2367,7 +2456,8 @@ def get_ai_player_career_history(player_id, current_team_id, retirement_year=Non
                                      "clean_sheets": srow.get("clean_sheets"),
                                      "saves": srow.get("saves"),
                                      "goals_conceded": srow.get("goals_conceded")}
-        comp_stats.update(comp_by_year.get(e["year"], {}))
+        if not e.get("_youth_no_stats"):
+            comp_stats.update(comp_by_year.get(e["year"], {}))
         if comp_stats:
             e["_comp_stats"] = comp_stats
 
@@ -12586,8 +12676,94 @@ MANAGER_END_REASON_KO = {
 }
 MANAGER_STATUS_KO = {"club": "클럽", "nation": "대표팀", "free": "무직", "retired": "은퇴",
                      "u23": "U-23 대표팀",   # [2026-10] U-23 올림픽 감독
-                     "assistant": "코치"}   # [2026-12-16] 지도자 검색의 현직 수석코치
+                     "assistant": "코치",   # [2026-12-16] 지도자 검색의 현직 수석코치
+                     "youth": "유스"}  # [2026-12-18] 지도자 검색의 현직 유스 감독 — 좌측 상태 칸이 좁아 "유스"만
 ASSISTANT_STATUSES = ("assistant", "asst_free", "asst_retired")   # assistant_coach.STATUSES와 같은 값
+YOUTH_STATUSES = ("youth", "youth_free", "youth_retired")         # youth_coach.STATUSES와 같은 값
+COACH_STATUSES = ASSISTANT_STATUSES + YOUTH_STATUSES
+
+
+def _youth_tenures(conn, cur_year, manager_id=None):
+    """[2026-12-18 유스 감독] 유스 감독 재임(youth_coach_links) → [dict(manager_id, team_id, title, parent, first, last,
+    current)]. 연도 규칙은 수석과 같다 — 연도 전환 때 부임하면 다음 해부터, 시작 세계에 배치된 유스 감독(youth_seed)의
+    첫 재임만 그 해부터. 직함이 오르면 줄이 나뉜다(같은 해 연도 전환이라 다음 해부터 새 직함)."""
+    try:
+        from database import get_game_start_year
+        gsy = int(get_game_start_year())
+    except Exception:
+        gsy = None
+    sql = ("SELECT l.manager_id, l.team_id, l.title, l.start_year, l.end_year, COALESCE(m.youth_seed, 0), "
+           "t.parent_team_id, l.id FROM youth_coach_links l JOIN managers m ON m.id = l.manager_id "
+           "LEFT JOIN teams t ON t.id = l.team_id ")
+    try:
+        rows = conn.execute(sql + ("WHERE l.manager_id = ? " if manager_id else "")
+                            + "ORDER BY l.manager_id, l.start_year, l.id",
+                            (int(manager_id),) if manager_id else ()).fetchall()
+    except Exception:
+        return []           # 유스 감독 표가 없는 구세이브
+    out, prev = [], None
+    for mid, tid, title, sy, ey, seed, par, _lid in rows:
+        seeded = bool(seed) and mid != prev and sy == gsy
+        prev = mid
+        out.append({"manager_id": mid, "kind": "youth", "team_id": tid, "title": title or "",
+                    "parent": par, "first": sy if seeded else sy + 1,
+                    "last": cur_year if ey is None else ey, "current": ey is None, "end_year": ey})
+    return out
+
+
+def get_team_youth_coaches_for_year(team_id, year, conn=None):
+    """[2026-12-18 신민용 요청: "수석코치 UI를 유스 감독에도 — 첼시 U-18 감독"] 그 구단(모구단)의 Y년 유스 감독 요약 목록
+    (U-21 → U-18 → U-15 순, 한 자리 팀은 그 해 직함 하나). 각 요약은 수석 요약과 같은 모양(role='assistant',
+    ability = 코치 능력)에 coach_kind='youth' · title · seat을 얹는다. 없으면 빈 목록."""
+    _own = conn is None
+    conn = conn or get_conn()
+    try:
+        try:
+            vys = [int(r[0]) for r in conn.execute(
+                "SELECT id FROM teams WHERE parent_team_id = ? AND classification_status = 'VIRTUAL_YOUTH'",
+                (int(team_id),))]
+            if not vys:
+                return []
+            from database import get_game_start_year
+            gsy = int(get_game_start_year())
+            rows = conn.execute(
+                f"""SELECT l.id, l.manager_id, l.seat, l.title, l.start_year, l.end_year, l.end_reason,
+                           COALESCE(m.youth_seed, 0) AS seed,
+                           (SELECT MIN(l2.id) FROM youth_coach_links l2 WHERE l2.manager_id = l.manager_id) AS first_id
+                    FROM youth_coach_links l JOIN managers m ON m.id = l.manager_id
+                    WHERE l.team_id IN ({",".join(str(v) for v in vys)})""").fetchall()
+        except Exception:
+            return []
+        y = int(year)
+        best = {}
+        for r in rows:
+            first = r["start_year"] if (r["seed"] and r["id"] == r["first_id"] and r["start_year"] == gsy) \
+                else r["start_year"] + 1
+            last = r["end_year"] if r["end_year"] is not None else 10 ** 6
+            if not (first <= y <= last):
+                continue
+            k = r["seat"]
+            if k not in best or (r["start_year"], r["id"]) > (best[k]["start_year"], best[k]["id"]):
+                best[k] = r
+        out = []
+        cn = _team_country_name(conn, team_id)
+        order = {"U21": 0, "U18": 1, "U15": 2, "ONE": 0}
+        for k, r in sorted(best.items(), key=lambda kv: order.get(kv[0], 9)):
+            b = _assistant_brief(conn, r["manager_id"], cn, y,
+                                 {"start_year": r["start_year"], "end_year": r["end_year"],
+                                  "end_reason": r["end_reason"]}, "youth")
+            if b:
+                b.update(coach_kind="youth", title=r["title"] or "", seat=k)
+                out.append(b)
+        return out
+    finally:
+        if _own:
+            conn.close()
+
+
+def youth_row_place(r):
+    """유스 감독 줄 자리 이름 — "첼시 U-18 감독"(모구단 이름 + 직함)."""
+    return f"{r.get('team_name') or '-'} {r.get('title') or ''} 감독".replace("  ", " ")
 
 
 def _assistant_tenures(conn, cur_year, manager_id=None):
@@ -12690,18 +12866,23 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
             }.get(status, "")
             # [2026-12 수석코치 1단계] 감독 검색엔 감독만 — 수석코치(은퇴 수석 포함)는 뺀다.
             _st_where = ((_st_where + " AND ") if _st_where else "WHERE ") + \
-                "COALESCE(m.status,'') NOT IN ('assistant','asst_free','asst_retired')"
+                "COALESCE(m.status,'') NOT IN ('assistant','asst_free','asst_retired','youth','youth_free','youth_retired')"   # [2026-12-18] 유스 감독도 뺀다
             _ab_sql = "COALESCE(m.manager_ability, 0)"
-            if role in ("coach", "all"):
+            if role in ("coach", "youth", "all"):
                 # [2026-12-16 신민용 요청] 지도자 검색 — 수석코치도 찾는다(능력 = 코치 능력).
+                # [2026-12-18 신민용 요청: "구분에 유스"] 코치 = 수석코치만 · 유스 = 유스 감독만 · 전체 = 둘 다.
+                _act = {"coach": ("assistant",), "youth": ("youth",)}.get(role, ("assistant", "youth"))
+                _fre = {"coach": ("asst_free",), "youth": ("youth_free",)}.get(role, ("asst_free", "youth_free"))
+                _ret = {"coach": ("asst_retired",), "youth": ("youth_retired",)}.get(role, ("asst_retired", "youth_retired"))
+                _in = lambda xs: "(" + ",".join("'" + x + "'" for x in xs) + ")"
                 _co_where = {
-                    "active": "COALESCE(m.retired, 0) = 0 AND m.status = 'assistant'",
-                    "free": "COALESCE(m.retired, 0) = 0 AND m.status = 'asst_free'",
-                    "retired": "m.status = 'asst_retired'",
-                }.get(status, "m.status IN ('assistant','asst_free','asst_retired')")
-                _st_where = ("WHERE " + _co_where if role == "coach" else
+                    "active": f"COALESCE(m.retired, 0) = 0 AND m.status IN {_in(_act)}",
+                    "free": f"COALESCE(m.retired, 0) = 0 AND m.status IN {_in(_fre)}",
+                    "retired": f"m.status IN {_in(_ret)}",
+                }.get(status, f"m.status IN {_in(_act + _fre + _ret)}")
+                _st_where = ("WHERE " + _co_where if role in ("coach", "youth") else
                              f"WHERE (({_st_where[len('WHERE '):]}) OR ({_co_where}))")
-                _ab_sql = ("CASE WHEN m.status IN ('assistant','asst_free','asst_retired') "
+                _ab_sql = ("CASE WHEN m.status IN ('assistant','asst_free','asst_retired','youth','youth_free','youth_retired') "
                            "THEN COALESCE(m.assistant_ability, 0) ELSE COALESCE(m.manager_ability, 0) END")
             _mgr_sql = (
                 """SELECT m.id, m.name, m.nationality, m.birth_year, m.retired, m.status,
@@ -12756,11 +12937,26 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
 
         # [2026-12-16] 수석코치 — 지금 자리 · 대표팀 경력(감독과 같은 모양의 별도 표. 감독이 된 사람은 감독 기록으로만 판정).
         a_club_now, a_nat_now, a_u23_now, a_nat_ever, a_ten = {}, {}, {}, set(), []
-        if role in ("coach", "all"):
+        y_ten, y_now = [], {}   # [2026-12-18] 유스 감독 재임 · 지금 자리 {manager_id: (모구단 이름, 직함, 나라)}
+        y_club_now = {}         # [2026-12-18] 유스 감독 지금 모구단 정보(소속 필터용)
+        if role in ("coach", "youth", "all"):
             a_ten = _assistant_tenures(conn, cur_year)
+            y_ten = _youth_tenures(conn, cur_year)
+            _ycur = [t for t in y_ten if t["current"]]
+            if _ycur:
+                _pinfo = {r[0]: (r[1], r[2]) for r in conn.execute(
+                    "SELECT t.id, t.name, cn.name FROM teams t LEFT JOIN countries cn ON cn.id = t.country_id")}
+                for t in _ycur:
+                    _p = _pinfo.get(t["parent"]) or _pinfo.get(t["team_id"]) or ("-", "")
+                    y_now[t["manager_id"]] = (_p[0], t["title"], _p[1] or "")
             _tinfo = {r["tid"]: dict(r) for r in conn.execute(
                 """SELECT t.id AS tid, t.name AS tname, l.id AS lid, l.name AS lname, l.tier,
                           l.country_id AS cid FROM teams t JOIN leagues l ON l.id = t.league_id""").fetchall()}
+            # [2026-12-18 신민용 요청: "소속에 레알 마드리드 하면 유스팀 감독들도 떠야지"] 유스 감독의 소속 필터는
+            # 모구단 기준 — 지금 맡은 유스팀의 모구단(리그·나라도 모구단 것).
+            for t in _ycur:
+                if t["parent"] in _tinfo:
+                    y_club_now[t["manager_id"]] = _tinfo[t["parent"]]
             for t in a_ten:
                 if t["kind"] != "club":
                     a_nat_ever.add(t["manager_id"])
@@ -12809,6 +13005,19 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
                         else (_ti["cid"] == club_country_id)):
                     a_career_hit.setdefault(t["manager_id"], _ti["cid"])
 
+        # [2026-12-18] 유스 감독 경력 기준 소속 필터 — 모구단으로 판정(연도를 주면 그 해 재임만).
+        y_career_hit = None if career_hit is None else {}
+        if y_career_hit is not None:
+            for t in y_ten:
+                _ti = _tinfo.get(t["parent"])
+                if not _ti or t["first"] > t["last"]:
+                    continue
+                if team_year and not (t["first"] <= team_year <= t["last"]):
+                    continue
+                if ((_ti["tid"] == team_id) if team_id else (_ti["lid"] == league_id) if league_id
+                        else (_ti["cid"] == club_country_id)):
+                    y_career_hit.setdefault(t["manager_id"], _ti["cid"])
+
         # 대표팀 필터
         nat_hit = None
         a_nat_hit = {t["manager_id"] for t in a_ten
@@ -12856,7 +13065,8 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
         _yrs = (_manager_years_managed(conn, cur_year)
                 if (min_seasons is not None or max_seasons is not None) else None)
         # [2026-12-16] 수석 — 수석으로 일한 연도(경력 필터·은퇴 수석 기간에만 쓴다)
-        _a_years = _assistant_year_sets(a_ten) if (_yrs is not None or status in ("retired", "all")) else {}
+        _a_years = (_assistant_year_sets(a_ten + y_ten)
+                    if (_yrs is not None or status in ("retired", "all")) else {})
         _ret_years = None          # [2026-10 1번] 은퇴 감독 감독 기간 — 처음 필요할 때 계산
         # [2026-10 선출 감독] 선수 출신은 선수 이름이 원본 — 선수 지정 이름을 한 번에.
         from constants import ai_player_code
@@ -12883,11 +13093,11 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
 
         for m in _iter_mgrs():
             mid = m["id"]
-            is_coach = (m["status"] or "") in ASSISTANT_STATUSES
+            is_coach = (m["status"] or "") in COACH_STATUSES
             st = "retired" if m["retired"] else (m["status"] or "")
-            if is_coach and st == "asst_free":
+            if is_coach and st in ("asst_free", "youth_free"):
                 st = "free"
-            if status == "active" and st not in ("club", "nation", "u23", "assistant"):
+            if status == "active" and st not in ("club", "nation", "u23", "assistant", "youth"):
                 continue
             if status == "free" and st != "free":
                 continue
@@ -12929,17 +13139,20 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
             club = (a_club_now if is_coach else club_now).get(mid)
             nat_cid_now = (a_nat_now if is_coach else nat_now).get(mid)
             u23_cid_now = (a_u23_now if is_coach else u23_now).get(mid)
-            _chit = a_career_hit if is_coach else career_hit
+            # [2026-12-18] 유스 감독은 모구단 기준으로 소속 필터(표시는 아래 "○○ U-18 감독" 그대로)
+            _is_youth = (m["status"] or "") in YOUTH_STATUSES
+            _club_f = y_club_now.get(mid) if _is_youth else club
+            _chit = y_career_hit if _is_youth else (a_career_hit if is_coach else career_hit)
             # 클럽 필터
             if _chit is not None:
                 if mid not in _chit:
                     continue
             elif team_mode != "career" or not (team_id or league_id or club_country_id):
-                if team_id and (not club or club["tid"] != team_id):
+                if team_id and (not _club_f or _club_f["tid"] != team_id):
                     continue
-                if league_id and (not club or club["lid"] != league_id):
+                if league_id and (not _club_f or _club_f["lid"] != league_id):
                     continue
-                if club_country_id and (not club or club["cid"] != club_country_id):
+                if club_country_id and (not _club_f or _club_f["cid"] != club_country_id):
                     continue
             if nat_hit is not None and mid not in (a_nat_hit if is_coach else nat_hit):
                 continue
@@ -12956,10 +13169,17 @@ def search_managers(name_query=None, name_mode="all", continent=None, nat_countr
                 job_cname = countries.get(u23_cid_now, {}).get("name", "")
                 job_text = f"🏅 {job_cname} U-23 대표팀"
                 tier = None
+            elif is_coach and mid in y_now:
+                # [2026-12-18] 현직 유스 감독 — "첼시 U-18 감독"
+                job_text = f"{y_now[mid][0]} {y_now[mid][1]} 감독"
+                job_cname, tier = y_now[mid][2], None
             else:
                 job_cname, tier = "", None
                 job_text = "은퇴" if st == "retired" else "무직"
-                if is_coach:
+                if _is_youth:
+                    # [2026-12-18] 무직·은퇴 유스 감독 — "(코치)"가 아니라 "(유스)"
+                    job_text = f"{job_text} (유스)"
+                elif is_coach:
                     # [2026-12-16] 수석은 상태 칸이 "무직"·"은퇴"라 감독과 안 갈린다 — 소속 칸에 코치임을 적는다.
                     job_text = (f"코치 {manager_career_span_text(_a_years.get(mid))}"
                                 if st == "retired" and _a_years.get(mid) else f"{job_text} (코치)")
@@ -13129,7 +13349,28 @@ def _manager_current_job(conn, manager_id, retired):
         _ast = (_sr[0] or "") if _sr else ""
     except Exception:
         _ast = ""
-    if _ast in ASSISTANT_STATUSES:
+    if _ast in YOUTH_STATUSES:
+        # [2026-12-18 유스 감독] 지금 신분이 유스 감독(무직·은퇴 포함)
+        _ten = _youth_tenures(conn, get_current_game_year(), manager_id)
+        _now = next((t for t in _ten if t["current"]), None)
+        cur_team_name = cur_team_country = ""
+        if _ast == "youth" and _now is not None:
+            _c = conn.execute("SELECT t.name, cn.name FROM teams t LEFT JOIN countries cn ON cn.id = t.country_id "
+                              "WHERE t.id = ?", (_now["parent"] or _now["team_id"],)).fetchone()
+            if _c:
+                current = f"{_c[0]} {_now['title']} 감독 ({_c[1] or '-'})"
+                cur_team = f"🌱 {_c[0]} {_now['title']} 감독"
+                cur_team_name, cur_team_country = f"{_c[0]} {_now['title']}", _c[1] or ""
+            cur_kind = "assistant"
+        elif _ast == "youth_free":
+            current = "무직 (유스 감독)"
+            cur_team = f"무직 ({int(_sr[1])}년~)" if _sr[1] else "무직"
+            cur_kind = "free"
+        else:
+            _sp = manager_career_span_text(_assistant_year_sets(_ten).get(int(manager_id)))
+            current = "은퇴" + (f" · 유스 감독 {_sp}" if _sp != "은퇴" else " (유스 감독)")
+            cur_team, cur_kind = (f"유스 감독 {_sp}" if _sp != "은퇴" else "은퇴"), "retired"
+    elif _ast in ASSISTANT_STATUSES:
         _ten = _assistant_tenures(conn, get_current_game_year(), manager_id)
         _now = next((t for t in _ten if t["current"]), None)
         cur_team_name = cur_team_country = ""
@@ -13265,6 +13506,28 @@ def _manager_assistant_rows(conn, manager_id, home_nat, cur_year):
     except Exception:
         is_seed = False
     first_link = ten[0]["id"]
+    _hist_cache, _tour_cache = {}, {}
+
+    def _team_year(tid, y):
+        """[2026-12-18 신민용 요청: "수석 시절 리그/대회 칸에 그 당시 팀 커리어"] 그 해 그 팀 기록(감독 줄과 같은 값)."""
+        if tid not in _hist_cache:
+            try:
+                _hist_cache[tid] = {e["year"]: e for e in get_team_history(tid).get("years", [])}
+            except Exception:
+                _hist_cache[tid] = {}
+        return _hist_cache[tid].get(y, {})
+
+    def _nat_year(cn, kind_, y):
+        """그 해 그 나라(성인 대표팀 / U-23) 대회 결과 [(대회명, 결과, "")]."""
+        if cn not in _tour_cache:
+            try:
+                _tour_cache[cn] = get_country_tournament_results(cn)
+            except Exception:
+                _tour_cache[cn] = []
+        oly = ("oly_qual", "olympic")
+        return [(x.get("name") or "-", x.get("result") or "-", "") for x in _tour_cache[cn]
+                if int(x.get("year") or 0) == y and (((x.get("kind") or "") in oly) == (kind_ == "u23"))]
+
     for a in ten:
         kind = a["job_kind"] or "club"
         # 시작 세계에 배치된 수석의 첫 재임만 그 해부터(그해를 처음부터 맡음) — 같은 해 연도 전환 때 옮긴 재임은 다음 해부터.
@@ -13301,7 +13564,15 @@ def _manager_assistant_rows(conn, manager_id, home_nat, cur_year):
                 served = (m or {}).get("display_name")
             except Exception:
                 served = None
+            _e = _team_year(a["team_id"], y) if kind == "club" else {}
             out.append({
+                "league": _e.get("league"), "league_record": _e.get("league_record"),
+                "cup": _e.get("cup"), "cup_record": _e.get("cup_record"),
+                "carabao": _e.get("carabao"), "carabao_record": _e.get("carabao_record"),
+                "cl": _e.get("cl"), "cl_record": _e.get("cl_record"), "cl_kind": _e.get("cl_kind"),
+                "cwc": _e.get("cwc"), "cwc_record": _e.get("cwc_record"),
+                "league_champion": bool(_e.get("league_champion")),
+                "tournaments": (_nat_year(a["cname"], kind, y) if (kind != "club" and a["cname"]) else []),
                 "kind": "assistant", "asst_kind": kind, "year": y,
                 "team_id": a["team_id"] if kind == "club" else None,
                 "team_name": a["tname"] if kind == "club" else None,
@@ -13313,6 +13584,50 @@ def _manager_assistant_rows(conn, manager_id, home_nat, cur_year):
                 "ended_this_year": a["end_year"] is not None and y == a["end_year"],
             })
     return out
+
+
+def _manager_youth_rows(conn, manager_id, home_nat, cur_year):
+    """[2026-12-18 유스 감독] 유스 감독 재임 → 감독 상세 연도별 줄(kind="youth"). 연도 규칙은 _youth_tenures.
+    줄 키: year · team_id(가상 유스팀) · team_name(모구단 이름) · team_country · title · note."""
+    out = []
+    ten = _youth_tenures(conn, cur_year, manager_id)
+    if not ten:
+        return out
+    info = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT t.id, t.name, cn.name FROM teams t LEFT JOIN countries cn ON cn.id = t.country_id "
+        "WHERE t.id IN (%s)" % ",".join(str(int(x)) for x in
+                                         {t["parent"] or t["team_id"] for t in ten if (t["parent"] or t["team_id"])}))} \
+        if any((t["parent"] or t["team_id"]) for t in ten) else {}
+    try:
+        reasons = {r[0]: (r[1] or "") for r in conn.execute(
+            "SELECT id, end_reason FROM youth_coach_links WHERE manager_id = ?", (manager_id,))}
+        lids = [r[0] for r in conn.execute(
+            "SELECT id FROM youth_coach_links WHERE manager_id = ? ORDER BY start_year, id", (manager_id,))]
+    except Exception:
+        reasons, lids = {}, []
+    for t, lid in zip(ten, lids):
+        if t["first"] > t["last"]:
+            continue
+        tname, tcn = info.get(t["parent"] or t["team_id"], ("-", ""))
+        why = reasons.get(lid, "")
+        end_txt = ("재임 중" if t["current"] else _YOUTH_END_REASON_KO.get(why, why or "종료"))
+        for y in range(t["first"], t["last"] + 1):
+            notes = []
+            if y == t["first"]:
+                notes.append(f"{t['title']} 감독 부임")
+            if y == t["last"]:
+                notes.append(end_txt)
+            out.append({
+                "kind": "youth", "year": y, "team_id": t["team_id"], "team_name": tname,
+                "team_country": tcn or "", "title": t["title"], "note": " · ".join(notes),
+                "is_foreign": bool(tcn) and home_nat != _mgr_home_country(tcn),
+                "ended_this_year": (not t["current"]) and y == t["last"],
+            })
+    return out
+
+
+_YOUTH_END_REASON_KO = {"title_up": "직함 승급", "promoted": "윗단계 승급", "left": "떠남",
+                        "retired": "은퇴", "closed": "유스팀 폐쇄"}
 
 
 def assistant_row_place(r):
@@ -13575,6 +13890,7 @@ def get_manager_career(manager_id):
         rows += _manager_u23_rows(conn, manager_id, home_nat, cur_year)
         # [2026-12 수석코치, 신민용 요청: "감독이 되면 기록에 어디 수석코치였는지도 표시"] 수석 시절 줄.
         rows += _manager_assistant_rows(conn, manager_id, home_nat, cur_year)
+        rows += _manager_youth_rows(conn, manager_id, home_nat, cur_year)   # [2026-12-18] 유스 감독 시절 줄
         # 재임 기록과 연도가 안 맞는 대회(정상 흐름에선 없음)도 버리지 않고 그 해 줄로.
         for (cn_, y_), _t in _tours.items():
             if (cn_, y_) in _used:
@@ -13608,7 +13924,7 @@ def get_manager_career(manager_id):
         _cy = get_current_game_year()
         for r in rows:
             r["formation"] = ""
-            if r["kind"] == "assistant":      # [2026-12] 수석 시절 — 포메이션은 그 해 감독 몫
+            if r["kind"] in ("assistant", "youth"):      # [2026-12] 수석·유스 감독 시절 — 1군 포메이션 아님
                 r["formations"] = []
                 continue
             if r["kind"] != "club":
@@ -13648,16 +13964,20 @@ def get_manager_career(manager_id):
         # 지금 맡은 곳(복사 텍스트 머리말용) — search_managers의 job_text와 같은 기준.
         # [2026-10] 상세 위쪽 표(소속팀 | 소속팀 국가)도 같이 — _manager_current_job.
         brief.update(_manager_current_job(conn, manager_id, brief.get("retired")))
-        if brief.get("status") in ASSISTANT_STATUSES:
+        if brief.get("status") in COACH_STATUSES:
             # [2026-12-16] 지금 신분이 수석코치면 능력 = 코치 능력(감독 능력은 감독이 되기 전까지 숨김) — 명단 팝업과 같다.
             _ab = _assistant_brief(conn, manager_id, None, None, None, "club") or {}
             brief.pop("potential", None)
             brief.update(role="assistant", ability=_ab.get("ability") or 0,
-                         is_explayer=bool(brief.get("from_player_id")))
+                         is_explayer=bool(brief.get("from_player_id")),
+                         coach_kind="youth" if brief.get("status") in YOUTH_STATUSES else "assistant")
         _asst_rows = [r for r in rows if r["kind"] == "assistant"]
+        _youth_rows = [r for r in rows if r["kind"] == "youth"]
         summary = {
             "assistant_seasons": len({r["year"] for r in _asst_rows}),   # [2026-12-16] 수석코치로 일한 해 · 자리 수
             "assistant_places": len({(r["asst_kind"], r["team_id"], r["country"]) for r in _asst_rows}),
+            "youth_seasons": len({r["year"] for r in _youth_rows}),        # [2026-12-18] 유스 감독으로 일한 해 · 구단 수
+            "youth_places": len({r["team_id"] for r in _youth_rows}),
             "seasons": len(club_rows),
             "clubs": len({r["team_id"] for r in club_rows}),
             "league_titles": sum(1 for r in club_rows if r["league_champion"]),
@@ -13711,8 +14031,16 @@ def get_world_population_stats(conn=None):
                           SUM(CASE WHEN COALESCE(retired,0)=0 AND status='free' THEN 1 ELSE 0 END)
                    FROM managers
                    WHERE COALESCE(status,'') NOT IN ('assistant','asst_free','asst_retired')""").fetchone()
+            # [2026-12-18 신민용 요청] 유스 감독은 위 감독 수에 같이 센다(무직 유스 감독 = 무직, 은퇴 = 은퇴).
             m_total, m_retired, m_free = (r[0] or 0), (r[1] or 0), (r[2] or 0)
             m_active = m_total - m_retired - m_free
+            try:
+                ry = conn.execute(
+                    """SELECT SUM(status='youth'), SUM(status='youth_free'), SUM(status='youth_retired')
+                       FROM managers WHERE status IN ('youth','youth_free','youth_retired')""").fetchone()
+                y_active, y_free, y_retired = (ry[0] or 0), (ry[1] or 0), (ry[2] or 0)
+            except Exception:
+                y_active = y_free = y_retired = 0
             ra = conn.execute(
                 """SELECT SUM(status='assistant'), SUM(status='asst_free'), SUM(status='asst_retired')
                    FROM managers WHERE status IN ('assistant','asst_free','asst_retired')""").fetchone()
@@ -13735,6 +14063,8 @@ def get_world_population_stats(conn=None):
             "players_retired": p_retired, "players_virtual_youth": p_virtual,
             "managers_total": m_total, "managers_active": m_active,
             "managers_free": m_free, "managers_retired": m_retired,
+            "youth_coaches_active": y_active, "youth_coaches_free": y_free,   # [2026-12-18] 감독 수에 포함된 유스 감독
+            "youth_coaches_retired": y_retired,
             "player_managers": overlap,
             "assistants_total": a_total, "assistants_active": a_active,
             "assistants_free": a_free, "assistants_retired": a_retired,

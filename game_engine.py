@@ -6664,6 +6664,10 @@ def _chain_me_result(p, sim, is_home, field):
             ev.append((m, "🧤 결정적 선방!"))
         elif kind == "conceded":
             ev.append((m, "🥅 실점 (PK)" if k == "pk" else "🥅 실점"))
+        elif kind == "own_goal":
+            ev.append((m, "🔴 자책골..."))
+        elif kind == "og_forced":
+            ev.append((m, "🔴 내 슈팅이 수비 맞고 상대 자책골!"))
         elif kind == "yellow":
             n_y_seen += 1
             if n_y_seen == 1:
@@ -8414,10 +8418,12 @@ def _derive_match_stats(is_home, hs, as_, goals, assists, saves, pos, detail, en
         my_poss = max(30, min(70, my_eng.get("poss", 50)))
         opp_poss = 100 - my_poss
         my_shots = max(detail.get("shots", 0), my_eng.get("shots", 0))
-        my_shots_on = max(detail.get("shots_on", 0), my_score, my_eng.get("shots_on", 0))
+        # 자책골은 유효슈팅이 아니라서 "유효슈팅 ≥ 득점" 하한에서 뺀다(chain_engine.own_goal)
+        _my_og, _opp_og = my_eng.get("own_goals_for", 0), opp_eng.get("own_goals_for", 0)
+        my_shots_on = max(detail.get("shots_on", 0), my_score - _my_og, my_eng.get("shots_on", 0))
         my_shots = max(my_shots, my_shots_on)
         opp_shots = max(opp_score, opp_eng.get("shots", 0))
-        opp_shots_on = max(opp_score, opp_eng.get("shots_on", 0))
+        opp_shots_on = max(opp_score - _opp_og, opp_eng.get("shots_on", 0))
         opp_shots = max(opp_shots, opp_shots_on)
         my_corners = my_eng.get("corners", 0)
         opp_corners = opp_eng.get("corners", 0)
@@ -8636,6 +8642,10 @@ def _save_match_detail(p, week, comp_name, is_home, home_name, away_name,
         "team_stats": team_stats,
         "team_stats_detail": ({"home": engine_detail.get("home"), "away": engine_detail.get("away")}
                               if engine_detail else None),
+        # [2026-12-18 경기 상세 1단계] 전반·후반(연장)별 점유·패스 — 세부 통계를 안 넘기는 대회(컵·대륙·국가대표)용.
+        # 엔진 기록이 없으면 None(화면은 "-"). match_recorder.py 참고.
+        "half_stats": ({sd: ((engine_stats or {}).get(sd) or {}).get("halves") for sd in ("home", "away")}
+                       if engine_stats and not engine_detail else None),
         # [2026-09 신설, 신민용 확정 설계] 연장/교체 정보.
         #   score_90        : [홈, 원정] 정규시간 스코어 — 연장 결과로 절대
         #                     덮어쓰지 않는다. 연장 안 갔으면 최종과 동일.
@@ -8789,6 +8799,21 @@ def _goal_minutes_from_events(events):
     return out
 
 
+def _goal_namer(player_ratings, side):
+    """골 기록 → 화면 이름(없으면 None). 자책골은 상대 팀 선수라 그쪽 명단에서 찾아 "이름 자책골"로(2026-12-18)."""
+    def _m(sd):
+        return {r["id"]: r["name"] for r in (player_ratings.get(sd) or [])
+                if r and r.get("id") is not None and r.get("name")}
+    own, other = _m(side), _m("away" if side == "home" else "home")
+
+    def name(r):
+        if r.get("own_goal"):
+            n = other.get(r.get("scorer_id"))
+            return f"{n} 자책골" if n else "자책골"
+        return own.get(r.get("scorer_id"))
+    return name
+
+
 def _concede_scorers(engine_plog, player_ratings, is_home):
     """[2026-10 신설] 상대 팀 골의 (실제 분, 득점자 이름) 목록 — tactical_engine possession_log의
     상대 "goal" 레코드(scorer_id)와 상대 팀 player_ratings(id→표시명)를 대조한다. 분은
@@ -8797,12 +8822,13 @@ def _concede_scorers(engine_plog, player_ratings, is_home):
         if not engine_plog or not player_ratings:
             return None
         opp = "away" if is_home else "home"
-        id_to_name = {r["id"]: r["name"] for r in (player_ratings.get(opp) or [])
-                      if r and r.get("id") is not None and r.get("name")}
+        _nm = _goal_namer(player_ratings, opp)
         from match_sim.tactical_engine import timeline_minute
         recs = sorted((r for r in engine_plog if r.get("team") == opp and r.get("outcome") == "goal"),
                       key=lambda r: r.get("min", 0))
-        return [(timeline_minute(r.get("min")), id_to_name.get(r.get("scorer_id"))) for r in recs] or None
+        # 내가 넣은 자책골은 "🥅 실점" 줄이 아니라 내 "🔴 자책골" 줄로 따로 있다
+        recs = [r for r in recs if not (r.get("own_goal") and r.get("scorer_id") == _SIA_MY_PLAYER_ID)]
+        return [(timeline_minute(r.get("min")), _nm(r)) for r in recs] or None
     except Exception:
         return None
 
@@ -8824,6 +8850,7 @@ def _team_goal_scorers(engine_plog, player_ratings, is_home, my_events_so_far, n
                      if r and r.get("id") is not None and r.get("name")}
         if not id_to_name:
             return None
+        _nm = _goal_namer(player_ratings, side)
         used = _goal_minutes_from_events(my_events_so_far)
         # [G1] 체인 엔진 경기는 내 골·도움이 plog에 내 id(-1)로 직접 찍힌다 — 그 골은 id로 빼고,
         # 분 기준 제외는 하지 않는다(같은 분 동료 골이 잘못 빠지는 것 방지). 옛 엔진 기록엔 -1이 없다.
@@ -8846,7 +8873,7 @@ def _team_goal_scorers(engine_plog, player_ratings, is_home, my_events_so_far, n
             if m in used:
                 used.remove(m)   # 이미 내 골 이벤트로 소모된 분 — 한 번만 제외
                 continue
-            out.append((timeline_minute(r.get("min")), id_to_name.get(r.get("scorer_id"))))
+            out.append((timeline_minute(r.get("min")), _nm(r)))
         if len(out) < need:
             return None           # 앞뒤가 안 맞으면 손대지 않는다(폴백)
         return sorted(out, key=lambda x: x[0])[:need]
@@ -8882,6 +8909,7 @@ def _match_scorer_summary(engine_plog, player_ratings, hn, an,
                          if r and r.get("id") is not None and r.get("name")}
             if not id_to_name:
                 return []
+            _nm = _goal_namer(player_ratings, side)
             goal_evs = sorted(
                 (r for r in engine_plog if r.get("team") == side and r.get("outcome") == "goal"),
                 key=lambda r: r.get("min", 0))
@@ -8896,7 +8924,7 @@ def _match_scorer_summary(engine_plog, player_ratings, hn, an,
                     mine_left.remove(m)
                     name = my_name
                 else:
-                    name = id_to_name.get(r.get("scorer_id"))
+                    name = _nm(r)
                 if name:
                     out.append("%d' %s" % (m, name))
             return out
@@ -13881,6 +13909,7 @@ _MY_TEAM_POS_ORDER = {p_: i for i, p_ in enumerate(
 def get_my_team_season_table():
     """[2026-12 신설, 신민용 요청: 메인 화면 "우리팀" 버튼] 지금 소속팀 선수단의 이번 시즌 리그 기록.
     이름 | 국적 | 포지션 | 출전(출전/팀 리그 경기(선발 N)) | 골 | 어시 | 선방률(키퍼).
+    [2026-12-18] + 자책골·차단 세부(태클 성공·가로채기·슈팅 차단·걷어내기·공중볼 승리)·파울·옐로·레드 — 같은 기록줄에서.
 
     근거 데이터: 내 리그 경기의 경기 상세(match_details — 경기 엔진이 낸 22명 개인 기록, player_ratings)를 그대로
     센다. AI 선수의 리그 기록은 시즌 중엔 이 실측밖에 없다(시즌 기록은 43주차에 만든다). 내가 출전정지·부상으로
@@ -13927,7 +13956,10 @@ def get_my_team_season_table():
     import real_stats as _rs
     acc = {}
     recorded = 0
-    me = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0}
+    # [2026-12-18 신민용 요청] 우리팀 창 표시 전용 칸 — 경기 상세 선수 기록줄 그대로 센다(없는 예전 기록은 0)
+    _show = ("own_goals", "tackles_ok", "interceptions", "blocks", "clearances", "aerials_won", "fouls",
+             "yellow_cards", "red_cards")
+    me = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0, **dict.fromkeys(_show, 0)}
     my_matches = 0
     for r in mrows:
         my_side = "home" if r["is_home"] else "away"
@@ -13953,6 +13985,9 @@ def get_my_team_season_table():
             me["goals"] += r["goals"] or 0
             me["assists"] += r["assists"] or 0
             me["saves"] += r["saves"] or 0
+            if _mine:
+                for _k in _show:
+                    me[_k] += int(_mine.get(_k) or 0)
             if p.get("position") == "GK":
                 me["conceded"] += ga
         if not lst:
@@ -13968,12 +14003,15 @@ def get_my_team_season_table():
             mins = e.get("minutes")
             if mins is not None and mins <= 0:
                 continue
-            a = acc.setdefault(pid, {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0})
+            a = acc.setdefault(pid, {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0,
+                                     **dict.fromkeys(_show, 0)})
             a["apps"] += 1
             if e.get("started", True):
                 a["starts"] += 1
             a["goals"] += int(e.get("goals") or 0)
             a["assists"] += int(e.get("assists") or 0)
+            for _k in _show:
+                a[_k] += int(e.get(_k) or 0)
             if i == gk_i:
                 a["saves"] += int(e.get("saves") or 0)
                 a["conceded"] += int(ga)
@@ -13984,7 +14022,7 @@ def get_my_team_season_table():
     except Exception:
         custom = {}
     from constants import ai_player_code
-    _z = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0}
+    _z = {"apps": 0, "starts": 0, "goals": 0, "assists": 0, "saves": 0, "conceded": 0, **dict.fromkeys(_show, 0)}
     out_rows = []
     _my_pos = p.get("position") or ""
     out_rows.append(dict(me, name=p.get("name") or "나", nationality=p.get("nationality") or "",

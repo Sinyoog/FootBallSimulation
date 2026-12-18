@@ -10,6 +10,7 @@ from PyQt6.QtGui import QColor
 
 from game_engine import get_league_standings, get_player, get_state
 from database import get_conn
+from ui.form_cells import FORM_HEAD, FORM_TIP, form_label, results_from_scores   # [2026-12-18] 최근 5경기
 
 STYLE = """
 QDialog { background:#1e1e1e; color:#ccc; }
@@ -600,6 +601,27 @@ class StandingsWindow(QDialog):
         conn.close()
         return colors
 
+    def _recent_league_games(self):
+        """[2026-12-18] 이번 시즌 이 리그의 치른 경기 [(홈, 원정, 홈 점수, 원정 점수)] — 날짜 순(같은 날은 기록 순).
+        순위표(get_league_standings)와 같은 시즌·같은 리그·같은 원본(match_results)만 읽는다."""
+        try:
+            st = get_state()
+            season = st["current_season"] if st else None
+            if season is None:
+                return []
+            conn = get_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT home_team_id, away_team_id, home_score, away_score FROM match_results "
+                    "WHERE league_id=? AND season=? AND home_score>=0 AND away_score>=0 "
+                    "ORDER BY COALESCE(day, week * 7), id", (self.league_id, season)).fetchall()
+            finally:
+                conn.close()
+            return [tuple(r) for r in rows]
+        except Exception as _e:
+            print(f"[STANDINGS] 최근 5경기 조회 실패(빈 칸으로 표시): {_e}")
+            return []
+
     def _fill_table(self):
         # [2026-08 계측 추가, 신민용 리포트: "순위표 버튼도 혹시 모르고"]
         # 구조가 단순해서 크게 안 느릴 걸로 예상되지만 확인 차원에서 추가.
@@ -613,9 +635,12 @@ class StandingsWindow(QDialog):
         rows = get_league_standings(self.league_id)
         _st_t1 = _time_st.perf_counter()
         zone_colors = self._compute_zone_colors(rows)
-        cols = ["순위","팀명","승","무","패","득점","실점","득실","승점"]
+        # [2026-12-18 신민용 요청: "순위표 우측 끝에 최근 5경기"] 마지막 칸 — ui.form_cells(게임 모드 순위표와 같은 표시)
+        cols = ["순위","팀명","승","무","패","득점","실점","득실","승점", FORM_HEAD]
         tbl  = QTableWidget(len(rows), len(cols))
         tbl.setHorizontalHeaderLabels(cols)
+        tbl.horizontalHeaderItem(len(cols) - 1).setToolTip(FORM_TIP)
+        _games = self._recent_league_games()
         tbl.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         tbl.verticalHeader().setVisible(False)
         # 팀명만 늘어나고 나머지는 내용에 맞게 고정
@@ -654,6 +679,7 @@ class StandingsWindow(QDialog):
                     item.setBackground(QColor("#1a3a1a"))
                     item.setForeground(QColor("#00ff66"))
                 tbl.setItem(i, j, item)
+            tbl.setCellWidget(i, len(cols) - 1, form_label(results_from_scores(r["id"], _games)))
 
         self._tbl = tbl
         self._tbl_holder.addWidget(tbl)

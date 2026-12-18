@@ -813,6 +813,21 @@ _ASST_ROW_QSS = ("background:#1d3138;color:#dff4f7;border:1px solid #3f8f9e;"
                  "border-radius:4px;padding:5px 8px;font-size:11px;font-weight:bold;")
 
 
+# [2026-12-18] 유스 감독 줄 — 수석 줄과 같은 모양, 연두 계열(1군 스태프와 구분).
+_YOUTH_ROW_QSS = ("background:#1f3320;color:#e2f4e2;border:1px solid #4f8f52;"
+                  "border-radius:4px;padding:5px 8px;font-size:11px;font-weight:bold;")
+
+
+def youth_coach_tooltip(y):
+    """유스 감독 줄 툴팁 — "첼시 U-18 감독 · 선수 출신 · 성향: …"."""
+    a = y or {}
+    parts = [f"{a.get('club_name') or ''} {a.get('title') or ''} 감독".strip(),
+             "선수 출신" if a.get("is_explayer") else "비선출"]
+    if a.get("style_line"):
+        parts.append("성향: " + a["style_line"])
+    return " · ".join(parts)
+
+
 def assistant_tooltip(asst):
     """수석 줄 툴팁 — "수석코치 · 선수 출신 · 성향: 공격적 · 점유 · 전방압박 · 성과주의"."""
     a = asst or {}
@@ -1131,7 +1146,7 @@ def _olympic_reserve_cut_label(tournament_id, country):
 
 def _build_squad_roster_panel(starters, bench, on_click=None, height=460,
                               manager=None, on_manager_click=None, year=None, slot_ovr=False,
-                              assistant=None, on_assistant_click=None):
+                              assistant=None, on_assistant_click=None, youth=None):
     """[2026-08 재작업, 신민용 리포트: "좌측에 포메이션을 저렇게 박으면
     우측에 후보 선수들의 이름을 나열해야지 — 주전들은 초록색으로, 후보들은
     아래에 색이 없는 원래 상태로 나열"] 예전엔 후보만 피치 아래에 칩으로
@@ -1335,6 +1350,32 @@ def _build_squad_roster_panel(starters, bench, on_click=None, height=460,
             "padding:4px 2px 2px 2px;border-bottom:1px solid #2a2a2a;")
         _sv.insertWidget(_at, _ahdr)
         _sv.insertWidget(_at + 1, _arow)
+    if youth:
+        # [2026-12-18 신민용 요청: "수석코치 UI를 유스팀 감독에 — 첼시 U-18 감독"] 감독 → 수석코치 → 유스 감독 → 주전.
+        # 같은 줄 모양(이름 | 코치 능력 | 국적)·같은 클릭(간단 변경 팝업 — 유스 감독 모드). 연두 계열로 구분.
+        _sv = _starter_col.layout()
+        _at = (2 if manager else 0) + (2 if assistant else 0)
+        for _y in youth:
+            _yrow = QLabel()
+            install_manager_row(_yrow, _y, 11)
+            _yrow.setMinimumHeight(27)
+            _yqss = _YOUTH_ROW_QSS.replace("padding:5px 8px;", "padding:0px;") + (
+                "border:1px solid #FF7F00;" if _y.get("is_foreign") else "")
+            _yrow.setStyleSheet(_yqss)
+            _yrow._base_qss = _yqss
+            _yrow.setToolTip(youth_coach_tooltip(_y))
+            _yrow.setProperty(_SQUAD_LABEL_ASST_PROP, _y.get("id"))
+            _yrow._staff_brief = dict(_y)
+            if on_assistant_click and _y.get("id"):
+                _yrow.setCursor(Qt.CursorShape.PointingHandCursor)
+                _yrow.mousePressEvent = (lambda _e, _a=_y: on_assistant_click(_a))
+            _yhdr = QLabel(f"{_y.get('club_name') or ''} {_y.get('title') or ''} 감독".strip())
+            _yhdr.setStyleSheet(
+                "color:#7ecb7e;font-size:13px;font-weight:bold;"
+                "padding:4px 2px 2px 2px;border-bottom:1px solid #2a2a2a;")
+            _sv.insertWidget(_at, _yhdr)
+            _sv.insertWidget(_at + 1, _yrow)
+            _at += 2
     cols_lay.addWidget(_starter_col, 1)
     cols_lay.addWidget(_build_column(bench, False, "후보"), 1)
 
@@ -2627,6 +2668,7 @@ class QuickPlayerEditPopup(QDialog):
         self._info_tbl = None
         self._name_row_idx = self._nat_row_idx = None
         self._name_value_item = self._nat_value_item = None
+        self._ovr_pid = self._ovr_row_idx = None
 
     def closeEvent(self, event):
         """[2026-09 신설] 팝업이 닫히면 포메이션 카드(_StaticPitchView)에
@@ -2670,6 +2712,19 @@ class QuickPlayerEditPopup(QDialog):
         # 국적 편집 전용이라 그대로 None 처리).
         if self._stat_pid is not None and get_ai_player_intl_caps(self._stat_pid):
             self._stat_pid = None
+        # [2026-12-18 신민용 요청: "간단 변경에서도 OVR 수정 가능하게"] 선수 검색 상세의 OVR 헤더와 같은 규칙 —
+        # 쉬움 난이도, 현역 AI 선수만(은퇴 선수는 rescale_ai_player_to_target_ovr 대상이 아님).
+        # 고치는 값은 "지금 OVR"이라 따로 "OVR(지금)" 줄을 두고 그 줄을 누르게 한다 — OVR(당시)는 그 해 시즌 시작
+        # 기록(wb.get_players_year_ovr)이라 올해 화면이어도 고친 값으로 바뀌지 않는다.
+        self._ovr_pid = self._ovr_row_idx = None
+        _now_ovr = None
+        if _pid_ok and is_easy_mode() and not is_hard_mode() and not pl.get("is_retired"):
+            _c = get_conn()
+            _r = _c.execute("SELECT ovr FROM ai_players WHERE id=?", (self._pid,)).fetchone()
+            _c.close()
+            if _r is not None:
+                self._ovr_pid = self._pid
+                _now_ovr = int(_r[0])
 
         # 국적은 값이 비어 있어도(드묾) 행을 넣는다 — 이 창의 존재 이유가
         # "여기서 바로 바꾸는 것"이라, 비었다고 행을 빼버리면 채워 넣을
@@ -2704,6 +2759,8 @@ class QuickPlayerEditPopup(QDialog):
             else:
                 _txt = str(_ctx_ovr) if _ctx_ovr else "-"
             info_rows.append(("OVR(당시)", _txt))
+            if self._ovr_pid is not None:
+                info_rows.append(("OVR(지금)", str(_now_ovr)))
         # [2026-10 신설, 신민용 요청] 국가대표 대회 화면에서 연 경우만 — 그 대회 소집 당시 소속팀과 그 팀 리그.
         _cc = pl.get("ctx_club")
         if _cc is not None:
@@ -2757,6 +2814,8 @@ class QuickPlayerEditPopup(QDialog):
             else:
                 label_item.setForeground(QColor("#888"))
                 value_item.setForeground(QColor("#ccc"))
+                if label == "OVR(지금)":
+                    value_item.setForeground(QColor("#ffcc00"))
                 if label == "포지션(주포)":
                     label_item.setToolTip("지금 이 선수의 주포지션(ai_players.position)")
                 elif label == "포지션(부포)":
@@ -2792,6 +2851,12 @@ class QuickPlayerEditPopup(QDialog):
                         (f"{_cy}년 시즌 시작 OVR — 지금 OVR이 아니라 그 해 기록입니다"
                          "(선수 검색 연도별 기록의 OVR과 같은 값)") if _cy else
                         "이 화면은 연도 정보가 없어 그 당시 OVR을 알 수 없습니다")
+            if label == "OVR(지금)":
+                self._ovr_row_idx = i
+                lf = label_item.font(); lf.setBold(True); label_item.setFont(lf)
+                label_item.setForeground(QColor("#4da6ff"))
+                label_item.setToolTip("클릭하면 이 선수의 지금 OVR을 조정할 수 있습니다 (쉬움 난이도 전용) — "
+                                      "OVR(당시)는 그 해 시즌 시작 기록이라 그대로 남습니다")
             # [2026-10] 편집 불가 칸으로 — Qt 표는 현재 칸이 "편집 가능"이면 입력기(IME)를 다시 켠다
             # (아래 WA_InputMethodEnabled 끄기가 첫 클릭에 되살아나 한글 상태 WASD가 다시 막혔다).
             for _it in (label_item, value_item):
@@ -2982,6 +3047,23 @@ class QuickPlayerEditPopup(QDialog):
             return
         if row == self._nat_row_idx and self._stat_pid is not None:
             self._do_nationality_edit()
+            return
+        if row == self._ovr_row_idx and self._ovr_pid is not None:
+            self._do_ovr_edit()
+
+    def _do_ovr_edit(self):
+        """[2026-12-18] 지금 OVR 조정 — 창·DB 반영·포메이션/선수 검색/게임 모드 반영은 공용 open_ovr_edit_dialog가
+        처리하고, 여기선 이 창 내용(OVR(지금) 줄)만 다시 그린다."""
+        pid = self._ovr_pid
+        _c = get_conn()
+        _r = _c.execute("SELECT ovr FROM ai_players WHERE id=?", (pid,)).fetchone()
+        _c.close()
+        if _r is None:
+            return
+        if open_ovr_edit_dialog(self, pid, int(_r[0])) is None:
+            return
+        pl = dict(self._pl)
+        self.load_player(pl)
 
     def _do_rename(self):
         pid = self._rename_pid
@@ -3010,6 +3092,17 @@ class QuickPlayerEditPopup(QDialog):
             self._nat_value_item.setText(new_nat or "-")
 
 
+def _manager_edit_to_game_mode(manager_id):
+    """[2026-12-18] 감독·수석코치 이름·국적을 바꾼 직후 — 열려 있는 게임 모드 창에 반영(연 적이 없으면 건너뜀)."""
+    import sys
+    gm = sys.modules.get("ui.game_mode_window")
+    if gm is not None:
+        try:
+            gm.apply_manager_live(manager_id)
+        except Exception as e:
+            print("[게임 모드] 감독 변경 반영 실패(건너뜀):", e, flush=True)
+
+
 def open_manager_rename_dialog(parent, manager):
     """[2026-10 신설 — 감독 표시 ①단계] 감독 이름 변경 창. 선수용
     open_ai_rename_dialog와 같은 모양·동작(비우면 MG 코드로 되돌림).
@@ -3020,7 +3113,8 @@ def open_manager_rename_dialog(parent, manager):
     # 돌아가고, 저장하면 선수 시절 이름도 같이 바뀐다(database.set_manager_custom_name).
     code = manager.get("name_fallback") or mg_code
     # [2026-12-14] 수석코치(role='assistant')도 같은 창 — 이름 저장 위치가 같다(managers 표의 사람).
-    _who = "수석코치" if manager.get("role") == "assistant" else "감독"
+    _who = (("유스 감독" if manager.get("coach_kind") == "youth" else "수석코치")
+            if manager.get("role") == "assistant" else "감독")   # [2026-12-18] 유스 감독도 같은 창
     dlg = QDialog(parent)
     dlg.setWindowTitle(f"{_who} 이름 변경")
     dlg.setStyleSheet("QDialog{background:#1e1e1e;color:#ccc;}")
@@ -3061,6 +3155,7 @@ def open_manager_rename_dialog(parent, manager):
     if not _accepted:
         return None
     set_manager_custom_name(mid, _new_text)
+    _manager_edit_to_game_mode(mid)
     return _new_text or code
 
 
@@ -3086,7 +3181,7 @@ def open_manager_nationality_dialog(parent, manager):
                                 "국가대표로 출전한 적이 있는 선수 출신 감독은 국적을 바꿀 수 없습니다.")
         return None
     dlg = QDialog(parent)
-    dlg.setWindowTitle(f"{'수석코치' if manager.get('role') == 'assistant' else '감독'} 국적 변경 — 쉬움 난이도")
+    dlg.setWindowTitle(f"{(('유스 감독' if manager.get('coach_kind') == 'youth' else '수석코치') if manager.get('role') == 'assistant' else '감독')} 국적 변경 — 쉬움 난이도")
     dlg.setStyleSheet("QDialog{background:#1e1e1e;color:#ccc;}")
     dlg.setMinimumWidth(300)
     v = QVBoxLayout(dlg)
@@ -3146,6 +3241,7 @@ def open_manager_nationality_dialog(parent, manager):
         return None
     if not set_manager_nationality(mid, _new_nat):
         return None
+    _manager_edit_to_game_mode(mid)
     return _new_nat
 
 
@@ -3187,7 +3283,8 @@ class QuickManagerEditPopup(QDialog):
         변경은 감독과 같다(수석도 managers 표의 사람 — 같은 manager_custom_names / 국적 칸)."""
         self._mgr = dict(mgr)
         asst = mgr.get("role") == "assistant"
-        self.setWindowTitle(f"{'수석코치' if asst else '감독'}  {mgr.get('display_name') or ''}")
+        _cw = "유스 감독" if mgr.get("coach_kind") == "youth" else "수석코치"   # [2026-12-18]
+        self.setWindowTitle(f"{_cw if asst else '감독'}  {mgr.get('display_name') or ''}")
         if self._tbl is not None:
             self._tbl.hide()
             self._tbl.deleteLater()
@@ -3205,7 +3302,10 @@ class QuickManagerEditPopup(QDialog):
         ]
         if asst:
             # [2026-12-14] 수석코치 — 직책·출신(선출/비선출), 능력 = 코치 능력(감독 능력은 감독이 되기 전까지 숨김)
-            rows.append(("직책", "수석코치 · " + ("선수 출신" if mgr.get("is_explayer") else "비선출")))
+            # [2026-12-18] 유스 감독은 팀 카드에서 넘겨준 구단·직함까지 — "FK 사라예보 U-18 감독 · 선수 출신"
+            _job = (f"{mgr.get('club_name') or ''} {mgr.get('title')} 감독".strip()
+                    if mgr.get("coach_kind") == "youth" and mgr.get("title") else _cw)
+            rows.append(("직책", f"{_job} · " + ("선수 출신" if mgr.get("is_explayer") else "비선출")))
         rows += [
             # [2026-10 6번 1단계] 능력치는 지금 값(팀 OVR 눈금). 어려움 난이도는 숨김.
             ("코치 능력" if asst else "능력",
@@ -3234,7 +3334,7 @@ class QuickManagerEditPopup(QDialog):
                 vi.setForeground(QColor("#c9b6ff"))
                 lf = li.font(); lf.setBold(True); li.setFont(lf)
                 li.setForeground(QColor("#4da6ff"))
-                li.setToolTip(f"클릭하면 이 {'수석코치' if asst else '감독'}의 이름을 직접 지을 수 있습니다")
+                li.setToolTip(f"클릭하면 이 {_cw if asst else '감독'}의 이름을 직접 지을 수 있습니다")
             elif label == "국적":
                 self._nat_row = i
                 if mgr.get("is_foreign"):
@@ -4098,6 +4198,84 @@ class WorldBrowserWindow(QDialog):
         popup.activateWindow()
         self._set_quick_manager_highlight(manager.get("id"))
 
+    def _assistant_year_grid(self, r):
+        """[2026-12-18 신민용 요청] 수석 시절 줄 펼침 — "모신 감독 | MG0HZD" 그리드. 값 칸을 누르고 Ctrl+C(또는
+        우클릭 → 복사)하면 그 값만 복사된다(_enable_plain_copy). 줄은 앞으로 더 늘릴 수 있다."""
+        items = [("모신 감독", r.get("served") or "-")]
+        wrap = QWidget()
+        wrap.setStyleSheet("background:#2b2b33;")
+        lay = QVBoxLayout(wrap)
+        lay.setContentsMargins(14, 6, 14, 6)
+        g = QTableWidget(len(items), 2)
+        g.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        g.horizontalHeader().setVisible(False)
+        g.verticalHeader().setVisible(False)
+        g.verticalHeader().setDefaultSectionSize(24)
+        g.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        g.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        g.setStyleSheet("QTableWidget{background:#1e1e24;color:#eee;gridline-color:#44444c;"
+                        "border:1px solid #44444c;font-size:12px;}"
+                        "QTableWidget::item:selected{background:#3b4a7a;color:#fff;}")
+        for _i, (k_, v_) in enumerate(items):
+            ki, vi = QTableWidgetItem(k_), QTableWidgetItem(v_)
+            ki.setForeground(QColor("#9fb7bd"))
+            ki.setData(_CLEAN_TEXT_ROLE, k_)
+            vi.setForeground(QColor("#ffffff"))
+            vi.setData(_CLEAN_TEXT_ROLE, "" if v_ == "-" else v_)
+            vi.setToolTip("클릭 후 Ctrl+C(또는 우클릭 → 복사)로 이 값만 복사할 수 있습니다")
+            g.setItem(_i, 0, ki)
+            g.setItem(_i, 1, vi)
+        g.setColumnWidth(0, 110)
+        g.setColumnWidth(1, 220)
+        _enable_plain_copy(g)
+        g.setFixedSize(110 + 220 + 4, 24 * len(items) + 4)
+        lay.addWidget(g, 0, Qt.AlignmentFlag.AlignLeft)
+        _h = 24 * len(items) + 4 + 12
+        wrap._wb_measure = (lambda w, _h=_h: _h)
+        return wrap
+
+    def _on_copy_manager_all_clicked(self):
+        """[2026-12-18] 기록 복사 — 지도자 커리어(대회별 전적 포함) + 선수 시절 기록(선수 검색 "기록 복사"와 같은 내용)."""
+        mid = getattr(self, "_mgr_detail_id", None)
+        if not mid:
+            return
+        data = wb.get_manager_career(mid)
+        b = data.get("brief") or {}
+        if not b:
+            return
+        text = self._format_manager_history_text(data, True)
+        pid = b.get("from_player_id")
+        if pid:
+            try:
+                self._ensure_mgr_player_section()
+                d = getattr(self, "_mgr_ptb_d", None)
+                if d:
+                    _ptxt = self._format_player_history_text(
+                        getattr(self, "_mgr_ptb_name", None) or ai_player_code(pid), d,
+                        getattr(self, "_mgr_ptb_hist", None), getattr(self, "_mgr_ptb_copy_rows", None) or [],
+                        wb.get_player_intl_records(pid), include_stats=True,
+                        career_totals=wb.get_player_career_totals(pid))
+                    text += "\n\n" + "=" * 16 + " 선수 시절 " + "=" * 16 + "\n" + _ptxt
+            except Exception as _e:
+                print("[지도자 검색] 선수 시절 기록 복사 실패(지도자 기록만 복사):", _e, flush=True)
+        self._copy_text_with_feedback(text, self.manager_full_copy_btn, "📋 기록 복사")
+
+    def _youth_for_card(self, tid, year):
+        """[2026-12-18] 팀 카드 유스 감독 줄 — 그 해 유스 감독 요약에 모구단 이름을 얹는다(줄 머리 "첼시 U-18 감독")."""
+        try:
+            ys = wb.get_team_youth_coaches_for_year(tid, year)
+            if ys:
+                _c = wb.get_conn()
+                try:
+                    _r = _c.execute("SELECT name FROM teams WHERE id=?", (tid,)).fetchone()
+                finally:
+                    _c.close()
+                for y in ys:
+                    y["club_name"] = (_r[0] if _r else "") or ""
+            return ys
+        except Exception:
+            return []
+
     def _on_assistant_click(self, assistant):
         """[2026-12-14 신설, 신민용 요청: "코치도 클릭하면 감독처럼 세부정보가 뜨고 이름 등도 변경"] 명단 패널
         수석코치 줄 클릭 — 감독 줄(_on_manager_click)과 같은 간단 변경 팝업을 수석 모드로(능력 = 코치 능력).
@@ -4110,7 +4288,8 @@ class WorldBrowserWindow(QDialog):
         _fresh = wb.get_assistant_brief(assistant["id"], assistant.get("ctx_country") or None,
                                         assistant.get("ctx_year"), assistant.get("job_kind") or "club")
         if _fresh:
-            for _k in ("tenure_start", "tenure_end", "end_reason", "job_kind"):
+            for _k in ("tenure_start", "tenure_end", "end_reason", "job_kind",
+                       "coach_kind", "title", "seat", "club_name"):     # [2026-12-18] 유스 감독 표시값도
                 if _k in assistant:
                     _fresh[_k] = assistant[_k]
             assistant = _fresh
@@ -4334,7 +4513,9 @@ class WorldBrowserWindow(QDialog):
             f"{f(st['managers_total'])} − 선수 출신 코치·감독 {f(st['player_managers'])}(같은 사람이라 한 번만 셈)\n"
             "선수 현역에는 군 복무 중인 선수와 내 선수가 포함됩니다.\n"
             "코치 현역 = 클럽·대표팀 수석코치로 일하는 사람(감독이 되면 감독 쪽으로 옮겨 셉니다)\n"
-            "감독 현역 = 클럽·대표팀을 맡고 있는 감독")
+            "감독 현역 = 클럽·대표팀을 맡고 있는 감독 + 유스 감독"
+            f"(유스 감독 현역 {f(st.get('youth_coaches_active', 0))} · 무직 {f(st.get('youth_coaches_free', 0))}"
+            f" · 은퇴 {f(st.get('youth_coaches_retired', 0))} 포함)")
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -7147,7 +7328,8 @@ class WorldBrowserWindow(QDialog):
                                            manager=_mgr, on_manager_click=self._on_manager_click, year=year,
                                            slot_ovr=True,
                                            assistant=wb.get_team_assistant_for_year(tid, year),
-                                           on_assistant_click=self._on_assistant_click)
+                                           on_assistant_click=self._on_assistant_click,
+                                           youth=self._youth_for_card(tid, year))
         content_row.addWidget(roster, 1)
         # [2026-09 신설] 피치(좌)/명단(중) 오른쪽 끝(표의 마지막 컬럼
         # "국내슈퍼컵" 아래)에 재정 패널을 붙인다. 명단이 stretch=1로
@@ -8780,9 +8962,9 @@ class WorldBrowserWindow(QDialog):
         # [2026-12-16 신민용 요청: "관리 성향과 선출 사이에 전체 | 감독 | 코치, 기본은 전체"] 지금 신분 기준 — 감독이 된
         # 수석은 감독, 무직·은퇴 수석은 코치(wb.search_managers role).
         self.mgr_role_combo = QComboBox()
-        for _rk, _rt in (("all", _ALL), ("manager", "감독"), ("coach", "코치")):
+        for _rk, _rt in (("all", _ALL), ("manager", "감독"), ("coach", "코치"), ("youth", "유스")):
             self.mgr_role_combo.addItem(_rt, _rk)
-        self.mgr_role_combo.setToolTip("감독만 / 수석코치만 (지금 신분 기준 — 감독이 된 수석은 감독)\n"
+        self.mgr_role_combo.setToolTip("감독만 / 수석코치만 / 유스 감독만 (지금 신분 기준 — 감독이 된 수석은 감독)\n"
                                        "코치는 클럽·대표팀·외국인·경력 필터를 수석코치로 일한 기록으로 판정합니다")
         self.mgr_role_combo.currentIndexChanged.connect(_deb)
         filt2.addWidget(_lbl("구분"))
@@ -8881,9 +9063,11 @@ class WorldBrowserWindow(QDialog):
             lambda: self._on_copy_manager_clicked(False, self.manager_copy_btn, "📋 요약 복사"))
         self.manager_full_copy_btn = QPushButton("📋 기록 복사")
         self.manager_full_copy_btn.setEnabled(False)
-        self.manager_full_copy_btn.setToolTip("요약 복사 내용에 더해 대회별 승무패 전적까지 함께 복사합니다")
-        self.manager_full_copy_btn.clicked.connect(
-            lambda: self._on_copy_manager_clicked(True, self.manager_full_copy_btn, "📋 기록 복사"))
+        # [2026-12-18 신민용 요청: "감독·코치 커리어만 복사 / 선수 시절까지 다 복사 — 2개로"] 요약 복사 = 지도자(감독·
+        # 수석·유스 감독) 커리어만, 기록 복사 = 지도자 커리어(대회별 전적 포함) + 선수 시절 기록(선수 검색 "기록 복사"와 같은 내용).
+        self.manager_full_copy_btn.setToolTip("지도자 커리어(대회별 승무패 전적 포함)에 더해 선수 시절 기록까지 함께 복사합니다\n"
+                                              "(선수 출신이 아니면 지도자 커리어만)")
+        self.manager_full_copy_btn.clicked.connect(self._on_copy_manager_all_clicked)
         mgr_title_row.addStretch(1)
         mgr_title_row.addWidget(self.manager_copy_btn)
         mgr_title_row.addWidget(self.manager_full_copy_btn)
@@ -8956,8 +9140,8 @@ class WorldBrowserWindow(QDialog):
         # 팀 / 대표팀 칸(1번): 선수 연도별 기록의 소속팀처럼 클릭 → Ctrl+C·우클릭 복사(팀명만).
         self.manager_year_tbl.setItemDelegateForColumn(0, _ExpandedYearDelegate(self.manager_year_tbl))
         self.manager_year_tbl.setItemDelegateForColumn(1, _TeamCountryWrapDelegate(self.manager_year_tbl))
-        # [2026-12-16 신민용 요청] 수석 시절 줄의 "감독: ○○" 칸(2번)도 — 복사는 감독 이름만.
-        _enable_team_col_copy(self.manager_year_tbl, (1, 2))
+        # [2026-12-18] 수석 시절 감독 이름은 연도를 눌러 펼친 그리드에서 복사 — 2번 칸(리그)은 이제 팀 성적이라 뺀다.
+        _enable_team_col_copy(self.manager_year_tbl, (1,))
         self.manager_year_tbl.hide()
         bl.addWidget(self.manager_year_tbl)
         # [2026-10 선출 감독] 아래: 선수 시절 기록 — 선수 검색 탭과 같은 표(같은 생성
@@ -9212,6 +9396,7 @@ class WorldBrowserWindow(QDialog):
 
     def _manager_row_spec(self, m):
         _st_color = {"club": "#00cc44", "nation": "#ffcc00", "free": "#ff8844", "assistant": "#7fd3df",
+                     "youth": "#9fd89f",
                      "retired": "#888888"}.get(m.get("status"), "#888888")
         return [
             {"text": m["display_name"], "width": self._NAME_COL_W,
@@ -9246,8 +9431,9 @@ class WorldBrowserWindow(QDialog):
         if not b:
             return
         target = ("retired" if b.get("retired") else
-                  "free" if (b.get("status") or "") in ("free", "asst_free") else "active")
-        role = "coach" if (b.get("status") or "") in wb.ASSISTANT_STATUSES else "manager"
+                  "free" if (b.get("status") or "") in ("free", "asst_free", "youth_free") else "active")
+        role = ("coach" if (b.get("status") or "") in wb.ASSISTANT_STATUSES else
+                "youth" if (b.get("status") or "") in wb.YOUTH_STATUSES else "manager")
         if self.mgr_role_combo.currentData() not in ("all", role):      # [2026-12-16] 구분 필터도
             self.mgr_role_combo.setCurrentIndex(self.mgr_role_combo.findData(role))
         cur = self.mgr_status_combo.currentData()
@@ -9305,7 +9491,15 @@ class WorldBrowserWindow(QDialog):
                      f"{b.get('style_buildup_ko') or '-'} · 수비 라인 {b.get('style_press_ko') or '-'}"
                      f" · 관리 성향 {_mt}")
         if snapshot_year is None and _coach:
-            lines.append(f"통산: 수석코치 {s.get('assistant_seasons', 0)}시즌 · {s.get('assistant_places', 0)}곳")
+            # [2026-12-18] 유스 감독 경력이 있으면 같이(지금 신분이 유스 감독이면 유스 먼저)
+            _cparts = []
+            if s.get("assistant_seasons"):
+                _cparts.append(f"수석코치 {s.get('assistant_seasons', 0)}시즌 · {s.get('assistant_places', 0)}곳")
+            if s.get("youth_seasons"):
+                _cparts.append(f"유스 감독 {s.get('youth_seasons', 0)}시즌 · {s.get('youth_places', 0)}곳")
+            if b.get("coach_kind") == "youth":
+                _cparts.reverse()
+            lines.append("통산: " + (" / ".join(_cparts) or "-"))
         elif snapshot_year is None:
             lines.append(f"통산: 클럽 {s.get('seasons', 0)}시즌 · {s.get('clubs', 0)}팀 · "
                          f"대표팀 {s.get('nation_seasons', 0)}시즌 · 리그 우승 "
@@ -9325,11 +9519,27 @@ class WorldBrowserWindow(QDialog):
         for r in data.get("rows") or []:
             y = r["year"]
             age = f" ({y - by}세)" if by else ""
+            if r["kind"] == "youth":
+                # [2026-12-18 유스 감독] 유스 감독 시절 줄 — 자리(모구단 + 직함) · 비고만.
+                parts = [f"{y}년{age}", wb.youth_row_place(r) + (" (외국)" if r.get("is_foreign") else "")]
+                if r.get("note"):
+                    parts.append(r["note"])
+                lines.append(" | ".join(parts))
+                continue
             if r["kind"] == "assistant":
                 # [2026-12 수석코치] 수석 시절 줄 — 자리 · 모신 감독 · 비고만.
                 parts = [f"{y}년{age}", wb.assistant_row_place(r)
-                         + (" (외국)" if r.get("is_foreign") else ""),
-                         f"감독: {r.get('served') or '-'}"]
+                         + (" (외국)" if r.get("is_foreign") else "")]
+                # [2026-12-18] 그 해 팀 커리어(화면 리그/대회 칸과 같은 값) · 모신 감독
+                if (r.get("asst_kind") or "club") == "club":
+                    for _lab, _k in (("리그", "league"), ("국내컵", "cup"), ("카라바오컵", "carabao"),
+                                     ("클럽대항전", "cl"), ("클럽월드컵", "cwc")):
+                        if r.get(_k):
+                            parts.append(f"{_lab}: {r[_k]}" + (f" ({r[_k + '_record']})"
+                                                              if r.get(_k + "_record") else ""))
+                elif r.get("tournaments"):
+                    parts.append(" / ".join(f"{t_} [{res_}]" for t_, res_, _o in r["tournaments"]))
+                parts.append(f"감독: {r.get('served') or '-'}")
                 if r.get("note"):
                     parts.append(r["note"])
                 lines.append(" | ".join(parts))
@@ -9614,7 +9824,24 @@ class WorldBrowserWindow(QDialog):
             # [2026-11-13 신민용 요청] 팀 / 대표팀 칸은 위젯 대신 일반 표 칸(_TeamCountryWrapDelegate가 예전과
             # 같은 두 줄 모양으로 그림) — 클릭 후 Ctrl+C·우클릭으로 팀명만 복사된다.
             yt.removeCellWidget(i, 1)
-            if r["kind"] == "assistant":
+            if r["kind"] == "youth":
+                # [2026-12-18 유스 감독] 유스 감독 시절 줄 — 자리(연두, 외국이면 주황) | - | - | - | 비고. 펼침 없음.
+                _tc = "#FF7F00" if r.get("is_foreign") else "#9fd89f"
+                _place = wb.youth_row_place(r)
+                _tit = self._team_name_item("🌱 " + _place, color=_tc, bold=True, clean=_place)
+                if r.get("team_country"):
+                    _tit.setData(_TeamCountryDelegate._COUNTRY_ROLE, r["team_country"])
+                yt.setItem(i, 1, _tit)
+                yt.removeCellWidget(i, 2)
+                _yit = self._team_name_item("-", color="#555", clean="")
+                _yit.setFlags(_yit.flags() & ~Qt.ItemFlag.ItemIsSelectable)
+                yt.setItem(i, 2, _yit)
+                yt.setCellWidget(i, 3, self._two_line_cell("-", "#555"))
+                yt.setCellWidget(i, 4, self._two_line_cell("-", "#555"))
+                yi.setText(str(r["year"]) + (f" ({r['year'] - _by}세)" if _by else ""))
+                yi.setData(Qt.ItemDataRole.UserRole, None)
+                yi.setToolTip("유스 감독 시절")
+            elif r["kind"] == "assistant":
                 # [2026-12 수석코치, 신민용 요청: "감독이 되면 어디 수석코치였는지도 표시"] 수석 시절 줄 —
                 # 자리(청록, 외국이면 주황) | 모신 감독 | - | - | 비고. 펼침(전술) 없음 — 그 해 전술은 감독 몫.
                 _tc = "#FF7F00" if r.get("is_foreign") else "#7fd3df"
@@ -9623,22 +9850,30 @@ class WorldBrowserWindow(QDialog):
                 if r.get("team_country"):
                     _tit.setData(_TeamCountryDelegate._COUNTRY_ROLE, r["team_country"])
                 yt.setItem(i, 1, _tit)
-                # [2026-12-16 신민용 요청: "'감독: MG10Y5' 칸을 누르고 복붙하면 MG10Y5만"] 위젯 대신 일반 표 칸 —
-                # 클릭 후 Ctrl+C(또는 우클릭 → 복사)로 감독 이름만 복사된다(_CLEAN_TEXT_ROLE).
+                # [2026-12-18 신민용 요청: "수석 시절 리그/대회 칸엔 그 당시 팀 커리어, 감독 이름은 연도를 눌러 아래에"]
+                # 클럽 수석 = 그 해 그 팀 리그·국내컵(+카라바오)·클럽 대항전(+클럽월드컵) — 감독 줄과 같은 칸 그림.
+                # 대표팀·U-23 수석 = 그 해 그 나라 대회 결과. 그 해 감독 이름은 연도를 눌러 펼친 그리드에서 복사.
                 yt.removeCellWidget(i, 2)
-                _served = r.get("served") or ""
-                _git = self._team_name_item(f"감독: {_served or '-'}", color="#9fb7bd", clean=_served)
-                if _served:
-                    _git.setToolTip(f"감독: {_served}\n클릭 후 Ctrl+C(또는 우클릭 → 복사)로 감독 이름을 복사할 수 있습니다")
+                yt.setItem(i, 2, None)
+                if (r.get("asst_kind") or "club") == "club":
+                    lg = r.get("league") or ("시즌 진행 전" if r["year"] >= wb.get_current_game_year() else "-")
+                    yt.setCellWidget(i, 2, self._two_line_cell(_mgr_league_display(lg),
+                                                               wb.league_text_color(lg, r.get("league_champion")),
+                                                               r.get("league_record")))
+                    yt.setCellWidget(i, 3, self._cup_carabao_cell(r.get("cup"), r.get("cup_record"),
+                                                                  r.get("carabao"), r.get("carabao_record")))
+                    _cl_txt = " / ".join(x for x in (r.get("cl"), r.get("cwc")) if x) or "-"
+                    yt.setCellWidget(i, 4, self._two_line_cell(
+                        _cl_txt, _CL_KIND_COLOR.get(r.get("cl_kind"), "#555") if r.get("cl") else
+                        ("#4dd0e1" if r.get("cwc") else "#555"), r.get("cl_record")))
                 else:
-                    _git.setToolTip("")
-                    _git.setFlags(_git.flags() & ~Qt.ItemFlag.ItemIsSelectable)
-                yt.setItem(i, 2, _git)
-                yt.setCellWidget(i, 3, self._two_line_cell("-", "#555"))
-                yt.setCellWidget(i, 4, self._two_line_cell("-", "#555"))
-                yi.setText(str(r["year"]) + (f" ({r['year'] - _by}세)" if _by else ""))
-                yi.setData(Qt.ItemDataRole.UserRole, None)
-                yi.setToolTip("수석코치 시절")
+                    _tl = r.get("tournaments") or []
+                    _tt = "\n".join(f"{t_} [{res_}]" for t_, res_, _o in _tl) or (
+                        "올해 대회 전" if r["year"] >= wb.get_current_game_year() else "대회 없음")
+                    yt.setCellWidget(i, 2, self._two_line_cell(_tt, "#ddd" if _tl else "#888"))
+                    yt.setCellWidget(i, 3, self._two_line_cell("-", "#555"))
+                    yt.setCellWidget(i, 4, self._two_line_cell("-", "#555"))
+                yi.setToolTip("수석코치 시절 — 클릭하면 그 해 모신 감독을 펼치거나 접습니다")
             elif r["kind"] == "club":
                 _tc = "#FF7F00" if r.get("is_foreign") else "#eee"
                 _tit = self._team_name_item(r["team_name"], color=_tc, bold=True,
@@ -9711,6 +9946,13 @@ class WorldBrowserWindow(QDialog):
             # 나중에 일어난 일이 위(아래가 먼저 일어난 일). 데이터(note — 복사 텍스트도 씀)는 그대로.
             _note_disp = "\n".join(reversed([x for x in note.split(" · ") if x])) if note else ""
             yt.setCellWidget(i, 5, self._two_line_cell(_note_disp or "-", _nc if note else "#555"))
+            if _key in _exp and r["kind"] == "assistant":
+                # [2026-12-18] 수석 시절 펼침 — 그리드(항목 | 값). 칸을 누르고 Ctrl+C·우클릭 복사로 값만(감독 이름) 복사.
+                # 나중에 그 해 수석 기록을 더 넣을 수 있게 줄 단위 표로 둔다.
+                _ti += 1
+                yt.setSpan(_ti, 0, 1, 6)
+                yt.setCellWidget(_ti, 0, self._assistant_year_grid(r))
+                continue
             if _key in _exp:
                 _ti += 1
                 yt.setSpan(_ti, 0, 1, 6)
@@ -9775,7 +10017,11 @@ class WorldBrowserWindow(QDialog):
                 yt.setCellWidget(_ti, 0, _wrap)
         s = data.get("summary") or {}
         self.manager_year_title.setText(
-            f"📅 연도별 경력  —  수석코치 {s.get('assistant_seasons', 0)}시즌 · {s.get('assistant_places', 0)}곳"
+            ("📅 연도별 경력  —  " + " / ".join(
+                ([f"유스 감독 {s.get('youth_seasons', 0)}시즌 · {s.get('youth_places', 0)}곳"]
+                 if s.get("youth_seasons") else [])
+                + ([f"수석코치 {s.get('assistant_seasons', 0)}시즌 · {s.get('assistant_places', 0)}곳"]
+                   if (s.get("assistant_seasons") or not s.get("youth_seasons")) else [])))
             if _is_coach else
             f"📅 연도별 경력  —  클럽 {s.get('seasons', 0)}시즌 · {s.get('clubs', 0)}팀 · "
             f"대표팀 {s.get('nation_seasons', 0)}시즌 · "
@@ -11192,7 +11438,9 @@ class WorldBrowserWindow(QDialog):
             grade_color = _GRADE_COLORS.get(pl.get("grade"), "#888888")
             # [2026-09 버그수정, 신민용 리포트] 리그명은 빼고 "팀명(N부)"만 —
             # 팀 검색 목록의 "부수만 표시" 변경과 같은 이유·같은 패턴.
-            team_text = (f"{pl['team_name']}({pl['tier']}부)"
+            # [2026-12-18] 리그 밖 유스(U-18·U-21 — 팀을 골랐거나 "유스"를 켰을 때 나온다)는 부수 대신 "(유스)"
+            team_text = ((f"{pl['team_name']}({pl['tier']}부)" if pl.get("tier") is not None
+                          else f"{pl['team_name']}(유스)")
                          if pl.get("team_id") else "소속팀 없음")
         # [2026-08 신설, 신민용 요청: "국대를 한 번이라도 뽑힌 선수들은
         # 은퇴든 현역이든 이름(식별코드)가 파란색으로 뜨게"] wb.search_

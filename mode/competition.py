@@ -281,7 +281,8 @@ class Team:
         self.formation = entry["formation"]
         self.style = entry.get("style")
         self.ovr11 = entry.get("ovr11") or 0.0
-        self.no_ban = entry.get("kind") == "best"      # 후보 없는 베스트 11 팀 — 경고 누적·출전정지 없음
+        # 후보 없는 팀(베스트 11, 후보를 안 넣은 나만의 팀) — 경고 누적·출전정지 없음
+        self.no_ban = entry.get("kind") == "best" or (entry.get("kind") == "custom" and not entry["bench"])
         self.prem = 1.0
         self.players = {}
         base = -(1000 + idx * 1000)
@@ -440,7 +441,8 @@ CYCLE_LABEL = {1: "1회전", 2: "홈·원정 1번씩", 4: "홈·원정 2번씩"}
 class Competition:
     def __init__(self, mode, entries, options=None, seed=None, form=True):
         """form: True = 지금 규칙. 예전에 저장된 대회를 그때 결과 그대로 되살릴 때만 다른 값을 넘긴다 —
-        False = 부진 기용(2026-12-18) 전, "v3" = 국가대표 팀에도 클럽 기준을 쓰던 첫 판."""
+        False = 부진 기용(2026-12-18) 전, "v3" = 국가대표 팀에도 클럽 기준을 쓰던 첫 판, "v4" = 경기 규칙 2판
+        (2026-12-18 좌우·자책골·부상/하프타임 교체·PK) 전. True가 아니면 모두 예전 경기 규칙으로 돈다."""
         if mode not in MODE_PRESETS:
             raise ValueError(f"알 수 없는 모드: {mode}")
         keys = [e["key"] for e in entries]
@@ -496,7 +498,7 @@ class Competition:
         self.card_events = []      # [(경기 번호, 선수 id, 종류, 내용)] — 정지 발생·소멸·소화 기록(화면용)
         self._card_phase = None
         self.form_on = bool(form)
-        self.form_v = 4 if form is True else (3 if form else 2)      # 저장 판 번호(ui/game_mode_window card_v)
+        self.form_v = 5 if form is True else ({"v4": 4, "v3": 3}.get(form, 3) if form else 2)      # 저장 판 번호(ui/game_mode_window card_v)
         self.form_hist = {}        # 팀 idx → 최근 경기별 {선수 id: 폼 차이}(mode/form.match_diffs)
         self.done = False
         self._cur_round = []
@@ -617,7 +619,8 @@ class Competition:
         fa = self._form_swaps(ta, out_a, seed)
         sim, pso = play(gm_match.side_view(th, out_h, fh), gm_match.side_view(ta, out_a, fa), seed, home_adv=adv,
                         extra_time=extra_time, agg_home=agg[0], agg_away=agg[1],
-                        home_prem=th.prem, away_prem=ta.prem, shootout_if_level=shootout)
+                        home_prem=th.prem, away_prem=ta.prem, shootout_if_level=shootout,
+                        legacy=self.form_v < 5)
         rec = {"no": len(self.matches) + 1, "stage": stage, "group": group, "round": round_no, "leg": leg,
                "home": h, "away": a, "seed": seed, "home_adv": adv, "neutral": neutral,
                "extra_time": extra_time, "shootout": shootout, "agg": tuple(agg),
@@ -748,7 +751,8 @@ class Competition:
                         "age": p.get("age"), "ovr": p.get("ovr"), "nationality": p.get("nationality", ""),
                         "src_id": p.get("src_id"), "apps": 0, "starts": 0, "minutes": 0, "goals": 0,
                         "assists": 0, "rating_sum": 0.0, "saves": 0, "clean_sheets": 0, "conceded": 0,
-                        "def_cs": 0, "gk_apps": 0, "yellow": 0, "red": 0, "saves_all": 0, "conceded_all": 0}
+                        "def_cs": 0, "gk_apps": 0, "yellow": 0, "red": 0, "saves_all": 0, "conceded_all": 0,
+                        **dict.fromkeys(gm_match.SHOW_KEYS, 0)}
                 s["apps"] += 1
                 s["starts"] += 1 if ln["started"] else 0
                 s["minutes"] += ln["minutes"]
@@ -757,6 +761,8 @@ class Competition:
                 s["rating_sum"] += ln["rating"]
                 s["yellow"] += ln["yellow"]
                 s["red"] += ln["red"]
+                for _k in gm_match.SHOW_KEYS:          # [2026-12-18] 명단 창 표시 전용
+                    s[_k] += ln[_k]
                 if ln["is_gk"]:
                     # [2026-12-13] 명단 창 "선방" 칸 — 뛴 시간과 상관없이 GK로 뛴 경기의 선방 전부(아래 saves는 개인상용,
                     # 60분 이상 뛴 경기만)
@@ -834,6 +840,18 @@ class Competition:
         저장해 두지 않고 치른 경기에서 다시 센다. 난수를 쓰지 않아 대회 결과에는 영향이 없다."""
         return self.rank(list(range(len(self.teams))),
                          [m for m in self.matches if m["round"] and m["round"] <= rno])
+
+    def recent_form(self, rno=None, n=5):
+        """[2026-12-18 신민용 요청: "순위표 우측 끝에 최근 5경기"] 순위표 경기(라운드 번호가 있는 리그·리그 스테이지·조별리그
+        경기)만으로 팀마다 최근 n경기 결과 {팀 idx: ["승"/"무"/"패", ...]} — 오래된 것부터. rno가 있으면 그 라운드까지.
+        치른 경기에서 다시 세기만 한다(난수·결과 무관)."""
+        out = {}
+        for m in sorted(self.matches, key=lambda m: m["no"]):
+            if not m.get("round") or (rno is not None and m["round"] > rno):
+                continue
+            for t, f, g in ((m["home"], m["hs"], m["as"]), (m["away"], m["as"], m["hs"])):
+                out.setdefault(t, []).append("승" if f > g else ("무" if f == g else "패"))
+        return {t: v[-n:] for t, v in out.items()}
 
     def group_table_at(self, gi, rno):
         """조별리그 gi번째 조의 rno차전까지 순위표."""
@@ -1309,6 +1327,7 @@ class Competition:
         young = [r for r in rows if (r.get("age") or 99) <= 21 and r["share"] >= (0.3 if need else 0.0)]
         a["young"] = sorted(young, key=lambda r: (-r["score"], -r["minutes"], r["name"]))[:5]
         a["best_xi"] = self._best_xi(elig)
+        a["best_xi_formation"] = self._xi_formation or "4-3-3"
         self.awards = a
 
     _DF_POS = ("CB", "LB", "RB", "LWB", "RWB")
@@ -1319,9 +1338,51 @@ class Competition:
                     "MF": ("CAM", "LW", "RW"), "LW": ("LM", "RW", "CAM", "ST"), "RW": ("RM", "LW", "CAM", "ST"),
                     "ST": ("CF", "LW", "RW", "CAM"), "GK": ()}
 
+    # [2026-12-18 신민용 요청: "게임 모드 베스트 11이 무조건 4-3-3으로 뜨는 거 아니지?"] 예전엔 4-3-3 고정이었다.
+    # 이제 본 게임 대회 베스트 11과 같은 가변 포메이션 선정(game_engine._select_best_xi — 9개 포메이션 중 자리 값 합계가
+    # 가장 큰 것, 제자리가 아니면 POSITION_COMPAT 인접 자리만·감점, 그룹 인원 GK 1/DF 3~5/MF 2~6/FW 1~3)을 쓴다.
+    # 자리 값 = 본 게임처럼 자리 종류(GK·CB·풀백·중앙 MF·측면 MF·공격형 MF·윙어·공격수)별 상위 후보 점수 평균·표준편차로
+    # 정규화한 값(best_xi_award.slot_value) — 평점이 높게 나오는 공격 자리 쪽으로 포메이션이 쏠리지 않게.
+    # 선수 점수(평균 평점 + 팀 성적 가산)와 후보(절반 이상 출전)는 그대로. 채울 수 있는 포메이션이 없으면(짧은 대회·후보 부족)
+    # 예전 4-3-3 그룹 방식으로 돌아간다. 대회 결과·난수와 무관한 표시용 계산이다.
+    _XI_CLASS_TOP = 10
+    _XI_SD_FLOOR = 0.15      # 평점 단위(본 게임 0.5는 OVR 단위) — 후보가 비슷한 종류에서 차이가 과장되지 않게
+
     def _best_xi(self, elig):
-        """4-3-3 베스트 11 — 등록 포지션 기준, 점수(평균 평점 + 팀 성적 가산) 순. 그 포지션이 없으면 가까운 포지션."""
+        """베스트 11 — [(dict(행, xi_slot=자리)), ...] GK → DF → MF → FW 순. self._xi_formation에 포메이션을 남긴다."""
         pool = sorted(elig, key=lambda r: (-r["score"], -r["minutes"], r["name"]))
+        self._xi_formation = None
+        try:
+            import best_xi_award as _BX
+            from game_engine import _select_best_xi
+            by, byg = {}, {}
+            for r in pool:
+                k = _BX.pclass(r["position"])
+                if k:
+                    by.setdefault(k, []).append(r["score"])
+                    byg.setdefault(_BX.group(r["position"]), []).append(r["score"])
+
+            def _ms(v):
+                top = sorted(v, reverse=True)[:self._XI_CLASS_TOP]
+                mu = sum(top) / len(top)
+                sd = (sum((t - mu) ** 2 for t in top) / len(top)) ** 0.5
+                return mu, max(sd, self._XI_SD_FLOOR)
+            stg = {g: _ms(v) for g, v in byg.items()}
+            stats = {k: (_ms(v) if len(v) >= 3 else stg[_BX._GROUP[k]]) for k, v in by.items()}
+            cands = [r for r in pool if _BX.group(r["position"])]
+            form, picks = _select_best_xi(
+                cands, lambda r: r["score"], pos_of=lambda r: r["position"],
+                slot_value=lambda r, s, p: _BX.slot_value(r["score"], p, s, stats))
+        except Exception as _e:
+            print(f"[GAME-MODE] 베스트 11 포메이션 선정 실패(4-3-3 사용): {_e}")
+            form, picks = None, []
+        if form:
+            self._xi_formation = form
+            return [dict(r, xi_slot=slot) for slot, r in picks]
+        return self._best_xi_433(pool)
+
+    def _best_xi_433(self, pool):
+        """예전 4-3-3 그룹 방식 — 가변 포메이션으로 11자리를 못 채울 때만."""
         used = set()
         xi = []
         for slot, poss, cnt in self._XI_GROUPS:
@@ -1348,4 +1409,4 @@ class Competition:
                     gm_match.side_view(ta, rec.get("out_away"), rec.get("form_away") or ()),
                     rec["seed"], home_adv=rec["home_adv"], extra_time=rec["extra_time"],
                     agg_home=rec["agg"][0], agg_away=rec["agg"][1], home_prem=th.prem, away_prem=ta.prem,
-                    shootout_if_level=rec["shootout"])
+                    shootout_if_level=rec["shootout"], legacy=self.form_v < 5)

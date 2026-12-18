@@ -22,7 +22,7 @@ import random
 
 from constants import FORMATION_SLOTS
 from match_sim import chain_engine as _ce
-from match_sim.chain_engine import _ChainMatch
+from match_sim.match_recorder import LegacyRecordingMatch, RecordingMatch   # [2026-12-18] 엔진 그대로 + 경기 상세용 기록
 
 BENCH_SIZE = 7
 
@@ -101,15 +101,16 @@ def _ban_view(team, out_ids=()):
 
 
 def play(home, away, seed, *, home_adv=0.0, extra_time=False, agg_home=0, agg_away=0,
-         home_prem=1.0, away_prem=1.0, shootout_if_level=False):
+         home_prem=1.0, away_prem=1.0, shootout_if_level=False, legacy=False):
     """home/away: 대회 참가팀(competition.Team — lineup·bench·formation·style 보유, 선수 id는 대회 안에서 고유).
     extra_time: 동점(2차전이면 합산 동점)일 때 연장. shootout_if_level: 연장 뒤에도 동점이면 승부차기.
+    legacy: [2026-12-18] 예전 경기 규칙(chain_engine rules 1) — 그 전에 저장된 대회를 같은 결과로 되살릴 때.
     반환: (sim, pso) — pso는 shootout.run 결과 또는 None."""
     saved = random.getstate()
     try:
         hf = home.formation if home.formation in FORMATION_SLOTS else "4-4-2"
         af = away.formation if away.formation in FORMATION_SLOTS else "4-4-2"
-        m = _ChainMatch(
+        m = (LegacyRecordingMatch if legacy else RecordingMatch)(
             list(home.lineup), list(away.lineup), 0.0, 0.0, None, None, float(home_adv), int(seed), hf, af,
             bench_of(home), bench_of(away), bool(extra_time), int(agg_home), int(agg_away),
             home.style, away.style, None, 0.0, 0.0, 0.0, 0.0, 0.0, float(home_prem), float(away_prem), 1.0,
@@ -128,6 +129,10 @@ def play(home, away, seed, *, home_adv=0.0, extra_time=False, agg_home=0, agg_aw
         return sim, pso
     finally:
         random.setstate(saved)
+
+
+# [2026-12-18] 명단 창에만 보이는 선수 기록(자책골·차단 세부·파울) — 집계·표시 전용, 경기·폼·개인상 판단에 안 쓴다
+SHOW_KEYS = ("own_goals", "tackles_ok", "interceptions", "blocks", "clearances", "aerials_won", "fouls")
 
 
 def player_lines(sim, side):
@@ -149,18 +154,20 @@ def player_lines(sim, side):
                     "saves": e.get("saves", 0) or 0, "is_gk": bool(e.get("is_gk")),
                     "conceded": conc.get(e["id"], 0),
                     "yellow": e.get("yellow_cards", 0) or 0, "red": e.get("red_cards", 0) or 0,
-                    "started": bool(e.get("started"))})
+                    "started": bool(e.get("started")),
+                    # [2026-12-18 신민용 요청] 명단 창 표시 전용 — 엔진 기록줄 그대로(없는 예전 기록은 0)
+                    **{k: e.get(k, 0) or 0 for k in SHOW_KEYS}})
     return out
 
 
 def goal_events(sim):
-    """[(표시 분, "home"/"away", 득점자 id, 도움 id, 종류)] — 경기 목록 요약용."""
+    """[(표시 분, "home"/"away", 득점자 id, 도움 id, 종류 — "pk"·"og"(자책골: 득점자 = 상대 팀 선수) 등)] — 경기 목록 요약용."""
     from match_sim.tactical_engine import timeline_minute
     out = []
     for r in sim.get("possession_log") or []:
         if r.get("outcome") == "goal":
             out.append((timeline_minute(r.get("min", 0)), r.get("team"), r.get("scorer_id"),
-                        r.get("assist_id"), r.get("kind") or ""))
+                        r.get("assist_id"), "og" if r.get("own_goal") else (r.get("kind") or "")))
     return out
 
 
@@ -173,6 +180,9 @@ def entry_staff_info(entry):
     if entry.get("kind") == "best":
         return entry_staff_info(entry["champion"]) if entry.get("champion") else out
     try:
+        if entry.get("kind") == "custom":            # [2026-12-18] 나만의 팀 — 고른 감독, 수석코치 없음
+            from mode.custom_team import staff_info
+            return staff_info(entry)
         import world_browser as wb
         if entry.get("kind") == "club":
             out["manager"] = wb.get_team_manager_for_year(entry["team_id"], entry["year"])
@@ -189,7 +199,8 @@ def entry_staff(entry):
     """참가팀(roster entry)의 그 해 감독·수석코치 이름 — {"manager", "assistant"}(모르면 "")."""
     info = entry_staff_info(entry)
     return {"manager": (info["manager"] or {}).get("display_name") or "",
-            "assistant": (info["assistant"] or {}).get("display_name") or ""}
+            "assistant": (info["assistant"] or {}).get("display_name") or "",
+            "no_assistant": entry.get("kind") == "custom"}
 
 
 def entry_nat_clubs(entry):
@@ -259,6 +270,9 @@ def detail_data(comp, match_no):
     payload["staff"] = {"home": entry_staff(th.entry), "away": entry_staff(ta.entry)}
     # [2026-12-13] 경기 기록 복사 — 국가대표 쪽은 선수마다 소속팀·리그(몇 부)·OVR(클럽 쪽은 None = 표시 안 함)
     payload["nat_clubs"] = {"home": entry_nat_clubs(th.entry), "away": entry_nat_clubs(ta.entry)}
+    # [2026-12-18] 베스트 11·나만의 팀 — 선수마다 그 해 소속팀(경기 기록 복사 "이름 (당시 팀 · 국적)")
+    from mode.roster import then_clubs as _then_clubs
+    payload["then_clubs"] = {"home": _then_clubs(th.entry), "away": _then_clubs(ta.entry)}
     # [2026-12-18] 부진으로 선발에서 뺀 선수 — 경기 상세 화면·경기 기록 복사
     notes = []
     for t, sw in ((th, rec.get("form_home")), (ta, rec.get("form_away"))):

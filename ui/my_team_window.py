@@ -17,11 +17,31 @@ QHeaderView::section { background:#252525; color:#888; border:none; padding:4px;
 QTableWidget::item:selected { background:#2a6a2a; }
 """
 
-_COLS = ["이름", "국적", "포지션", "출전", "골", "어시", "선방률"]
+# [2026-12-18 신민용 요청] 자책골·차단·파울·카드(옐로·레드 합계) 추가 — 새 칸은 0이면 빈칸
+_COLS = ["이름", "국적", "포지션", "출전", "골", "어시", "자책골", "차단", "파울", "카드", "선방률"]
+_BLOCK_COL = _COLS.index("차단")
 # [2026-12-05 변경, 신민용 요청] 창 크기 규칙: 처음 열 때 창 크기는 이 기본값이고, 표 칸들은 창 너비에 맞춰 늘어난다.
 # 이름 등 글자가 길어 칸이 모자랄 때만 창이 글자 폭에 맞춰 넓어진다(그보다 좁게 줄일 수도 없다).
 _BASE_W, _BASE_H = 640, 520
 _CELL_PAD = 12      # 칸마다 글자 양옆 여유(px)
+
+
+def block_text(st):
+    """[2026-12-18] 차단 칸 (글자, 툴팁) — 글자 = 태클 성공 + 가로채기 + 슈팅 차단(0이면 빈칸), 툴팁 = 세부 + 걷어내기·공중볼.
+    st: 선수 기록 dict(키가 없는 예전 기록은 0). 게임 모드 명단 창도 같은 함수를 쓴다."""
+    g = lambda k: int(st.get(k) or 0)
+    n = g("tackles_ok") + g("interceptions") + g("blocks")
+    tip = ""
+    if n or g("clearances") or g("aerials_won"):
+        tip = (f"태클 성공 {g('tackles_ok')} · 가로채기 {g('interceptions')} · 슈팅 차단 {g('blocks')}\n"
+               f"(차단에 안 넣음) 걷어내기 {g('clearances')} · 공중볼 경합 승리 {g('aerials_won')}")
+    return (str(n) if n else ""), tip
+
+
+def card_text(st, yk="yellow", rk="red"):
+    """[2026-12-18] 카드 합계 "🟨3 🟥1"(없으면 빈칸)."""
+    y, r = int(st.get(yk) or 0), int(st.get(rk) or 0)
+    return " ".join(x for x in ((f"🟨{y}" if y else ""), (f"🟥{r}" if r else "")) if x)
 
 
 class MyTeamWindow(QDialog):
@@ -92,7 +112,8 @@ class MyTeamWindow(QDialog):
             # 국적은 나라 이름만(국기 이모지는 윈도에서 "KR"처럼 글자로 보인다)
             vals = (r["name"], r.get("nationality") or "", r["position"],
                     format_apps_with_starts(r["apps"], total, r["starts"]),
-                    str(r["goals"]), str(r["assists"]), sv)
+                    str(r["goals"]), str(r["assists"]), str(r.get("own_goals") or "") or "", block_text(r)[0],
+                    str(r.get("fouls") or "") or "", card_text(r, "yellow_cards", "red_cards"), sv)
             for j, v in enumerate(vals):
                 it = QTableWidgetItem(v)
                 if j >= 2:
@@ -102,8 +123,12 @@ class MyTeamWindow(QDialog):
                     it.setForeground(QColor("#00ff66"))
                 elif r["apps"] == 0:
                     it.setForeground(QColor("#777"))
+                if j == _BLOCK_COL:
+                    it.setToolTip(block_text(r)[1])
                 t.setItem(i, j, it)
-        note = "이번 시즌 리그 경기 기준 · 출전 = 출전/팀 리그 경기(선발 N) · 선방률 = 선방/(선방+실점)"
+        note = ("이번 시즌 리그 경기 기준 · 출전 = 출전/팀 리그 경기(선발 N) · 선방률 = 선방/(선방+실점)\n"
+                "차단 = 태클 성공 + 가로채기 + 슈팅 차단(칸에 마우스를 올리면 세부·걷어내기·공중볼) · "
+                "자책골은 골에 들어가지 않습니다")
         if _sw > 1:
             note += (f"\n※ 시즌 중 이 팀에 합류해서 {_sw}주부터 센 기록입니다(합류 전 경기는 선수별 경기 기록이 "
                      f"없습니다).")

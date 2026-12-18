@@ -190,7 +190,10 @@ def _events(sim, focus_side):
         o, t = r.get("outcome"), r.get("team")
         m = timeline_minute(r.get("min", 0))
         if o == "goal":
-            nm = names.get((t, r.get("scorer_id")), "")
+            _og = bool(r.get("own_goal"))         # 자책골 — 넣은 선수는 상대 팀 명단에 있다
+            nm = names.get((("away" if t == "home" else "home") if _og else t, r.get("scorer_id")), "")
+            if _og:
+                nm = f"{nm} 자책골".strip()
             pk = " (PK)" if r.get("kind") == "pk" else ""
             if t == focus_side:
                 ev.append((m, f"⚽ 골{pk} ({nm})" if nm else f"⚽ 골{pk}"))

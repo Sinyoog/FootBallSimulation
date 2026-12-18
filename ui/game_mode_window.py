@@ -5,6 +5,8 @@
 이 파일은 화면만.
 
 흐름(신민용 확정)
+  0) [2026-12-18] 맨 앞 "팀 만들기" — 연도가 다른 선수들로 나만의 팀을 만들어 저장한다(ui/game_team_maker.py). 저장한 팀은
+     모든 모드의 "+ 팀 추가 → 내 팀"에서 넣는다.
   1) 위쪽에서 모드를 고른다: 1대1 친선전 | 리그 | 컵 | 챔피언스리그 | 월드컵
   2) "+ 팀 추가" → 팀명 또는 국가명과 연도를 입력 → 그 해 기록이 있으면 아래에 뜬다 → 추가하면 오른쪽
      "참가 팀" 목록에 들어간다(전 세계 팀을 미리 펼쳐 보여주지 않아 가볍다).
@@ -40,20 +42,57 @@ import copy
 import weakref
 
 from mode import competition as C
+from mode import custom_team as T
 from mode import roster as R
 from mode import store as S
 
 # [2026-12-12 신민용 요청: "게임 모드를 띄워 둔 채 다른 곳에서 이름을 바꾸면 나갔다 들어와야 바뀐다"]
 # 열린 게임 모드 창 목록 — formation_widget.apply_custom_name_live(이름 변경의 공통 끝점)가 apply_name_live를 부른다.
+# [2026-12-18] 국적은 apply_nationality_edit_live → apply_nationality_live, 감독·코치 이름·국적은
+# world_browser_window의 감독 변경 창 → apply_manager_live.
 _LIVE_WINDOWS = weakref.WeakSet()
 
 
 def apply_name_live(player_id, new_name):
     """이름이 바뀐 선수(원본 id)를 열려 있는 게임 모드 창 전부에 바로 반영 — 참가 팀 명단·검색 결과·
     진행 중/끝난 대회의 선수·기록·개인상까지. DB 조회 없이 들고 있는 dict만 고친다."""
+    _apply_live("name", player_id, new_name)
+
+
+def apply_nationality_live(player_id, new_nationality):
+    """[2026-12-18] 국적 변경 — 이름과 같은 방식."""
+    _apply_live("nationality", player_id, new_nationality)
+
+
+def _apply_live(key, player_id, value):
     for w in list(_LIVE_WINDOWS):
         try:
-            w._apply_name(player_id, new_name)
+            w._apply_field(key, player_id, value)
+        except RuntimeError:
+            _LIVE_WINDOWS.discard(w)
+
+
+def apply_manager_live(manager_id):
+    """[2026-12-18] 감독·코치의 이름·국적이 바뀐 직후 — 명단의 감독·코치 줄과 나만의 팀 감독 이름을 다시 읽게 하고,
+    선수 출신이면 선수 시절 기록(같은 사람)도 고친다."""
+    if not len(_LIVE_WINDOWS):
+        return
+    from database import get_manager_player_id, get_manager_name_info, get_conn
+    pid = get_manager_player_id(manager_id)
+    if pid:
+        d = get_manager_name_info([manager_id]).get(manager_id) or {}
+        conn = get_conn()
+        try:
+            r = conn.execute("SELECT nationality FROM managers WHERE id=?", (manager_id,)).fetchone()
+        finally:
+            conn.close()
+        if d:
+            apply_name_live(pid, d["custom"] or d["fallback"])
+        if r:
+            apply_nationality_live(pid, r[0] or "")
+    for w in list(_LIVE_WINDOWS):
+        try:
+            w._queue_people_redraw()
         except RuntimeError:
             _LIVE_WINDOWS.discard(w)
 
@@ -96,8 +135,29 @@ _C_STAFF = QColor("#8fc1ff")   # [2026-12-13] 명단 창 감독·코치 줄
 # 대회 중(이 팀이 대회에 있을 때): 뒤에 선발·교체·골·도움·선방·카드 칸을 더 보인다(라운드마다 갱신).
 # [2026-12-14 신민용 요청] "선발 | 교체" → "경기 | 선발"(출전 수 | 그중 선발), "선방" → "선방률"(우리팀 기록과 같은
 # 표기: 선방 ÷ (선방 + 실점) — "75% (6/8)"). [2026-12-18 신민용 요청] 선발과 골 사이 "평점" = 이 대회 평균 평점(0.1 단위).
-_ROSTER_HEADS = ["구분", "자리", "선수", "포지션(당시)", "OVR", "나이", "국적", "경기", "선발", "평점", "골", "도움", "선방률", "카드"]
-_ROSTER_BASE_COLS = 7
+# [2026-12-18 신민용 요청] 자책골·차단·파울·카드(대회 전체 옐로·레드 합계) 추가, 예전 "카드"(지금 징계 상태)는 "징계"로.
+# [2026-12-18 신민용 요청] "당시 팀" — 베스트 11·나만의 팀(선수마다 팀이 다른 팀)에서만 보인다.
+_ROSTER_HEADS = ["구분", "자리", "선수", "포지션(당시)", "OVR", "나이", "국적", "당시 팀", "경기", "선발", "평점", "골", "도움",
+                 "자책골", "차단", "파울", "카드", "징계", "선방률"]
+_ROSTER_SUSP_COL = _ROSTER_HEADS.index("징계")
+_ROSTER_TEAM_COL = _ROSTER_HEADS.index("당시 팀")
+_ROSTER_OVR_COL = _ROSTER_HEADS.index("OVR")
+_ROSTER_BASE_COLS = 8
+# [2026-12-18 신민용 요청] 후보 정렬 — GK → 수비(LB·RB·CB) → 미드(측면 LM·RM → CDM·CM·CAM) → 공격(LW·RW·CF·ST), 같은 자리는 OVR 순
+_BENCH_ORDER = {p: i for i, p in enumerate(("GK", "LB", "LWB", "RB", "RWB", "CB", "LM", "RM", "CDM", "CM", "CAM",
+                                            "LW", "RW", "CF", "ST"))}
+
+
+def _next_ban_at(rule, acc):
+    """[2026-12-18] 다음 출전정지가 걸리는 누적 장수(없으면 None) — card_rules.suspends_at과 같은 규칙."""
+    first, step = int(rule.get("first") or 0), int(rule.get("step") or 0)
+    if not first:
+        return None
+    if acc < first:
+        return first
+    if not step:
+        return None
+    return first + ((acc - first) // step + 1) * step
 
 
 def _item(text, align=Qt.AlignmentFlag.AlignCenter, color=None, data=None):
@@ -141,6 +201,21 @@ def _fit_height(t, min_rows=1):
     t.setFixedHeight(h)
 
 
+from ui.my_team_window import block_text, card_text   # [2026-12-18] 메인 우리팀 창과 같은 표시
+from ui.form_cells import FORM_HEAD, FORM_TIP, form_label   # [2026-12-18] 순위표 최근 5경기
+
+
+_BLOCK_COL = "__block__"     # [2026-12-18] 개인상 표의 "차단" 칸 표시(block_item)
+
+
+def block_item(st):
+    txt, tip = block_text(st)
+    it = _item(txt)
+    if tip:
+        it.setToolTip(tip)
+    return it
+
+
 def _fill(t, rows):
     """rows: [[QTableWidgetItem 또는 문자열, ...]]"""
     t.setRowCount(len(rows))
@@ -176,6 +251,11 @@ class GameModeWindow(QDialog):
         self._loading = False      # 저장 상태 불러오는 중(저장 금지)
         self._world_no = S.world_no        # 이 창이 열린 세계 — 새 게임이 시작되면 더는 저장하지 않는다
         self._presets = S.load_presets()   # [2026-12-18] 이름 붙여 저장한 팀 구성 {모드: [...]}
+        self._teams = S.load_teams()       # [2026-12-18] 나만의 팀 목록(모든 모드 공용, 팀 만들기 화면과 같은 리스트 객체)
+        try:
+            R.refresh_people(self._teams)
+        except Exception as e:
+            print(f"[게임 모드] 이름 다시 맞추기 실패(건너뜀): {e}", flush=True)
         _LIVE_WINDOWS.add(self)
 
         root = QVBoxLayout(self)
@@ -184,6 +264,12 @@ class GameModeWindow(QDialog):
         self._mode_group = QButtonGroup(self)
         self._mode_group.setExclusive(True)
         self._mode_btns = {}
+        self.maker_btn = QPushButton("🛠 팀 만들기")
+        self.maker_btn.setObjectName("modeBtn")
+        self.maker_btn.setCheckable(True)
+        self.maker_btn.clicked.connect(self._on_maker)
+        self._mode_group.addButton(self.maker_btn)
+        mrow.addWidget(self.maker_btn)
         for key, label in _MODES:
             b = QPushButton(label)
             b.setObjectName("modeBtn")
@@ -199,8 +285,13 @@ class GameModeWindow(QDialog):
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_setup_page())
         self.stack.addWidget(self._build_run_page())
+        from ui.game_team_maker import TeamMaker
+        self.maker = TeamMaker(self._teams, self._world_no)
+        self.maker.teams_changed.connect(self._fill_mine_combo)
+        self.stack.addWidget(self.maker)
         body.addWidget(self.stack, 1)
-        body.addWidget(self._build_team_panel())
+        self.team_panel = self._build_team_panel()
+        body.addWidget(self.team_panel)
         root.addLayout(body, 1)
 
         close = QPushButton("닫기")
@@ -277,7 +368,7 @@ class GameModeWindow(QDialog):
         self.best_year.setPlaceholderText("연도")
         self.best_year.setValidator(QIntValidator(1900, 2999, self))
         self.best_year.setFixedWidth(80)
-        tgo = QPushButton("⭐ 베스트 추가")
+        tgo = QPushButton("⭐ 베스트 찾기")
         tgo.clicked.connect(self._on_best)
         self.best_edit.returnPressed.connect(self._on_best)
         self.best_year.returnPressed.connect(self._on_best)
@@ -295,7 +386,7 @@ class GameModeWindow(QDialog):
         self.bulk_year.setPlaceholderText("연도")
         self.bulk_year.setValidator(QIntValidator(1900, 2999, self))
         self.bulk_year.setFixedWidth(80)
-        bgo = QPushButton("➕ 전체 추가")
+        bgo = QPushButton("🔎 전체 찾기")
         bgo.clicked.connect(self._on_bulk)
         self.bulk_edit.returnPressed.connect(self._on_bulk)
         self.bulk_year.returnPressed.connect(self._on_bulk)
@@ -303,6 +394,17 @@ class GameModeWindow(QDialog):
         brow.addWidget(self.bulk_year)
         brow.addWidget(bgo)
         af.addLayout(brow)
+        # [2026-12-18 신설, 신민용 요청: "팀 만들기에서 저장한 팀을 나중에 팀 넣기에서"] 나만의 팀(사본이 들어간다)
+        crow = QHBoxLayout()
+        crow.addWidget(self._row_tag("내 팀"))
+        self.mine_cb = QComboBox()
+        cgo = QPushButton("🛠 내 팀 추가")
+        cgo.clicked.connect(self._on_mine)
+        self.mine_btn = cgo
+        crow.addWidget(self.mine_cb, 1)
+        crow.addWidget(cgo)
+        af.addLayout(crow)
+        self._fill_mine_combo()
         self.search_hint = QLabel("이름을 정확히 입력하고 연도를 넣어 찾기 — 연도를 비우면 있는 연도를 알려 줍니다")
         self.search_hint.setObjectName("sub")
         self.search_hint.setWordWrap(True)
@@ -318,6 +420,12 @@ class GameModeWindow(QDialog):
         self.result_tbl.cellClicked.connect(self._on_result_cell)
         self.result_tbl.cellDoubleClicked.connect(lambda r, _c: self._add_result(r))
         af.addWidget(self.result_tbl)
+        # [2026-12-18 신민용 요청: "베스트·전체도 엔터 누르면 바로 들어가지 말고 아래에 한 번 뜨게"] 전체 찾기 결과를 한 번에 넣는 버튼
+        self.bulk_add_btn = QPushButton("➕ 찾은 팀 모두 추가")
+        self.bulk_add_btn.setAutoDefault(False)
+        self.bulk_add_btn.clicked.connect(self._on_bulk_add_all)
+        self.bulk_add_btn.setVisible(False)
+        af.addWidget(self.bulk_add_btn, 0, Qt.AlignmentFlag.AlignRight)
         self.add_frame.setVisible(False)
         lay.addWidget(self.add_frame)
         lay.addStretch(1)
@@ -342,6 +450,16 @@ class GameModeWindow(QDialog):
                          "font-weight:bold;padding:3px 0;")
         return lb
 
+    def _on_maker(self):
+        """[2026-12-18] 팀 만들기 화면 — 지금 모드의 참가 팀·대회는 그대로 두고 화면만 바꾼다."""
+        if self._running_all:
+            self._mode_btns[self.mode].setChecked(True)
+            return
+        self._save_state()
+        self.maker_btn.setChecked(True)
+        self.team_panel.setVisible(False)
+        self.stack.setCurrentWidget(self.maker)
+
     def _on_mode(self, key):
         """모드 전환 — 그 모드의 참가 팀·진행 중인 대회·설정을 그대로 다시 보여 준다(다른 모드 것은 건드리지 않음)."""
         if self._running_all:
@@ -352,6 +470,7 @@ class GameModeWindow(QDialog):
             self._comp_by_mode[self.mode] = self.comp
         self.mode = key
         self._mode_btns[key].setChecked(True)
+        self.team_panel.setVisible(True)
         self.entries = self._entries_by_mode[key]
         self.comp = self._comp_by_mode[key]
         self._rebuild_options()
@@ -532,6 +651,7 @@ class GameModeWindow(QDialog):
         self.result_tbl.setRowCount(0)
         self._results = []
         self._clear_suggest()
+        self.bulk_add_btn.setVisible(False)
         if not name:
             self.search_hint.setText("팀명 또는 국가명을 입력해 주세요")
             return
@@ -570,7 +690,7 @@ class GameModeWindow(QDialog):
                 name += f"  ({tag})"
             done = e["key"] in added
             grey = _C_GREY if done else None
-            ovr = f"{e['ovr11']}" + (f"  (복원 {e['approx']})" if e.get("approx") else "")
+            ovr = ("-" if self._hard_mode() else f"{e['ovr11']}") + (f"  (복원 {e['approx']})" if e.get("approx") else "")
             rows.append([_item(e["year"], color=grey),
                          _item(name, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, color=grey),
                          _item(c.get("country", ""),
@@ -604,6 +724,46 @@ class GameModeWindow(QDialog):
         self._refresh_team_panel()
         self._save_state()
 
+    def _fill_mine_combo(self):
+        cb, keep = self.mine_cb, self.mine_cb.currentData()
+        cb.clear()
+        for t in self._teams:
+            cb.addItem(f"{t['name']}  ·  {t['formation']}  ·  " + (("주전 11/11" if self._hard_mode() else f"선발 OVR {T.ovr11(t)}")
+                                                                  if T.complete(t) else
+                                                                  f"미완성 — 주전 {T.n_starters(t)}/11명"), t["id"])
+        cb.setPlaceholderText("저장한 팀 없음 — 맨 위 '팀 만들기'에서 만들어 주세요")
+        cb.setCurrentIndex(max(0, cb.findData(keep)) if self._teams else -1)
+        cb.setEnabled(bool(self._teams))
+        self.mine_btn.setEnabled(bool(self._teams))
+
+    def _on_mine(self):
+        """[2026-12-18] 나만의 팀 넣기 — 저장된 모습의 사본. 같은 팀이 이미 있으면 고친 내용으로 바꾼다(대회 시작 전에만
+        이 화면이 보인다)."""
+        t = next((x for x in self._teams if x["id"] == self.mine_cb.currentData()), None)
+        if t is None:
+            return
+        if not T.complete(t):
+            self.search_hint.setText(f"{t['name']}: 주전이 {T.n_starters(t)}명입니다 — 11명을 채워야 넣을 수 있습니다")
+            return
+        e = T.to_entry(t)
+        i = next((k for k, x in enumerate(self.entries) if x.get("custom_id") == t["id"]), None)
+        if i is not None and self.entries[i]["key"] == e["key"]:
+            self.search_hint.setText(f"{e['label']} — 이미 참가 팀에 있습니다")
+            return
+        if i is not None:
+            self.entries[i] = e
+            msg = f"{e['label']} — 고친 내용으로 바꿨습니다"
+        elif len(self.entries) >= C.max_teams(self.mode):
+            self.search_hint.setText(f"참가 팀이 가득 찼습니다({C.max_teams(self.mode)}팀)")
+            return
+        else:
+            self.entries.append(e)
+            msg = f"{e['label']} 추가 — 참가 팀 {len(self.entries)}"
+        self.search_hint.setText(msg)
+        self._refresh_setup()
+        self._refresh_team_panel()
+        self._save_state()
+
     def _on_best(self):
         """[2026-12-18] 베스트 추가 — 그 해 그 리그·대회 베스트 11 팀을 만들어 바로 참가 팀에 넣는다. 이름이 같은 리그가
         여러 나라에 있으면 아래 그리드에서 고른다."""
@@ -622,14 +782,12 @@ class GameModeWindow(QDialog):
         hints = list(res["hints"])
         if res["name"]:
             self.best_edit.setText(res["name"])
+        self.bulk_add_btn.setVisible(False)
         if items:
             self._results = items
             self._fill_results()
-            if len(items) == 1:
-                self._add_result(0)
-                hints.insert(0, f"{self.search_hint.text()}  ·  {items[0]['tag']}")
-            else:
-                hints.insert(0, f"이름이 같은 리그 {len(items)}개 — '+ 추가'를 눌러 고르세요")
+            hints.insert(0, (f"{items[0]['tag']} — '+ 추가'를 누르면 참가 팀에 넣습니다" if len(items) == 1 else
+                             f"이름이 같은 리그 {len(items)}개 — '+ 추가'를 눌러 고르세요"))
         self.search_hint.setText("\n".join(hints) if hints else "결과가 없습니다")
         for nm in res["suggest"]:
             b = QPushButton(nm)
@@ -656,32 +814,12 @@ class GameModeWindow(QDialog):
             return
         items = list(res["items"])
         msgs = []
+        self._bulk_title = res.get("title") or name
         if items:
-            have = {x["key"] for x in self.entries}
-            limit = C.max_teams(self.mode)
-            added = dup = full = 0
-            for c in items:
-                e = c["entry"]
-                if e["key"] in have:
-                    dup += 1
-                    continue
-                if len(self.entries) >= limit:
-                    full += 1
-                    continue
-                self.entries.append(e)
-                have.add(e["key"])
-                added += 1
-            msg = f"{res['title']} {len(items)}팀 중 {added}팀 추가 — 참가 팀 {len(self.entries)}"
-            if dup:
-                msg += f" · 이미 있던 {dup}팀 건너뜀"
-            if full:
-                msg += f" · 최대 {limit}팀이라 {full}팀은 못 넣음"
-            msgs.append(msg)
             self._results = items
             self._fill_results()
-            self._refresh_setup()
-            self._refresh_team_panel()
-            self._save_state()
+            msgs.append(f"{self._bulk_title} {len(items)}팀 — '➕ 찾은 팀 모두 추가'로 한 번에, 또는 '+ 추가'로 골라 넣으세요")
+        self.bulk_add_btn.setVisible(bool(items))
         msgs += res["hints"]
         self.search_hint.setText("\n".join(msgs) if msgs else "결과가 없습니다")
         for nm in res["suggest"]:
@@ -691,6 +829,36 @@ class GameModeWindow(QDialog):
             self.suggest_row.addWidget(b)
         if res["suggest"]:
             self.suggest_row.addStretch(1)
+
+    def _on_bulk_add_all(self):
+        """전체 찾기 결과를 한 번에 넣는다 — 이미 있는 팀은 건너뛰고, 모드 최대 팀 수를 넘으면 거기까지만."""
+        items = list(self._results)
+        if not items:
+            return
+        have = {x["key"] for x in self.entries}
+        limit = C.max_teams(self.mode)
+        added = dup = full = 0
+        for c in items:
+            e = c["entry"]
+            if e["key"] in have:
+                dup += 1
+                continue
+            if len(self.entries) >= limit:
+                full += 1
+                continue
+            self.entries.append(e)
+            have.add(e["key"])
+            added += 1
+        msg = f"{getattr(self, '_bulk_title', '')} {len(items)}팀 중 {added}팀 추가 — 참가 팀 {len(self.entries)}"
+        if dup:
+            msg += f" · 이미 있던 {dup}팀 건너뜀"
+        if full:
+            msg += f" · 최대 {limit}팀이라 {full}팀은 못 넣음"
+        self.search_hint.setText(msg)
+        self._fill_results()
+        self._refresh_setup()
+        self._refresh_team_panel()
+        self._save_state()
 
     def _clear_suggest(self):
         while self.suggest_row.count():
@@ -831,7 +999,7 @@ class GameModeWindow(QDialog):
             return
         ents = copy.deepcopy(p["entries"])
         try:
-            R.refresh_names(ents)            # 저장한 뒤 바꾼 선수 이름 반영
+            R.refresh_people(ents)           # 저장한 뒤 바꾼 선수 이름·국적 반영
         except Exception as e:
             print(f"[게임 모드] 이름 다시 맞추기 실패(건너뜀): {e}", flush=True)
         self.entries[:] = ents               # 같은 리스트 객체(모드별 보관분)
@@ -876,9 +1044,15 @@ class GameModeWindow(QDialog):
         self.clear_btn.setEnabled(comp is None and bool(self.entries))
         self._fill_preset_combo()
         rows = []
+        hard = self._hard_mode()
         if comp is None:
-            order = [(i, e, str(i + 1)) for i, e in enumerate(self.entries)]
-            self._team_rows = list(range(len(self.entries)))
+            # [2026-12-18 신민용 요청] 대회 전엔 선발 OVR 높은 순(표시만 — 참가 팀 목록 순서·대회 추첨은 그대로).
+            # 어려움 모드는 OVR 정렬이 강약을 알려 주므로 넣은 순서 그대로.
+            idx = list(range(len(self.entries)))
+            if not hard:
+                idx.sort(key=lambda i: (-(self.entries[i].get("ovr11") or 0), i))
+            order = [(i, self.entries[i], str(n + 1)) for n, i in enumerate(idx)]
+            self._team_rows = idx
         else:
             ent_idx = {e["key"]: k for k, e in enumerate(self.entries)}
             order = [(t, comp.teams[t].entry, lab) for t, lab in comp.team_order()]
@@ -917,8 +1091,9 @@ class GameModeWindow(QDialog):
                     color, mark = _C_GREY, "탈락"
             rows.append([_item(num, color=color), _item(name, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                                      color=color),
-                         _item(e["ovr11"], color=color), _item(mark, color=color if comp else _C_OUT)])
+                         _item("-" if hard else e["ovr11"], color=color), _item(mark, color=color if comp else _C_OUT)])
         _fill(self.team_tbl, rows)
+        self.team_tbl.setColumnHidden(2, hard)
 
     def _third_round(self):
         comp = self.comp
@@ -1002,7 +1177,7 @@ class GameModeWindow(QDialog):
         rd["entry"] = e
         rd["dlg"].setWindowTitle(f"{e['label']} 명단")
         st = e.get("style") or {}
-        rd["info"].setText(f"{e['label']}  ·  {e['formation']}  ·  선발 OVR {e['ovr11']}"
+        rd["info"].setText(f"{e['label']}  ·  {e['formation']}" + ("" if self._hard_mode() else f"  ·  선발 OVR {e['ovr11']}")
                            + (f"  ·  감독 {st.get('style_attack', '')}/{st.get('style_buildup', '')}/"
                               f"{st.get('style_press', '')}" if st else "")
                            + (f"  ·  능력치 복원 {e['approx']}명" if e.get("approx") else ""))
@@ -1021,25 +1196,32 @@ class GameModeWindow(QDialog):
         for c in range(_ROSTER_BASE_COLS, len(_ROSTER_HEADS)):
             t.setColumnHidden(c, not in_comp)
         if in_comp and t.columnCount() == len(_ROSTER_HEADS):
-            t.setColumnHidden(len(_ROSTER_HEADS) - 1, self.comp.card_rule is None)
+            t.setColumnHidden(_ROSTER_SUSP_COL, self.comp.card_rule is None)
+        clubs = self._roster_then_clubs(e)
+        t.setColumnHidden(_ROSTER_TEAM_COL, clubs is None)
+        t.setColumnHidden(_ROSTER_OVR_COL, self._hard_mode())     # [2026-12-18] 어려움 — 선수 OVR 안 보임
         rows = []
         mgr, asst = self._roster_staff(e)
         hard = self._hard_mode()
-        refs = [("staff", mgr), ("staff", asst)]     # [2026-12-14] 줄 → 클릭 대상(_on_roster_cell)
-        for role, b in (("감독", mgr), ("코치", asst)):
+        staff = (("감독", mgr), ("코치", asst))[:1 if e.get("kind") == "custom" else 2]   # 나만의 팀은 수석코치 없음
+        refs = [("staff", b) for _r, b in staff]     # [2026-12-14] 줄 → 클릭 대상(_on_roster_cell)
+
+        def _nm(p):                                  # 나만의 팀은 선수마다 연도가 다르다
+            return (f"{p['year']} " if p.get("year") else "") + p["name"] + ("" if p.get("exact") else " *")
+        for role, b in staff:
             ab = (b or {}).get("ability")
             rows.append(["", _item(role, color=_C_STAFF),
                          _item((b or {}).get("display_name") or "-",
                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, color=_C_STAFF),
                          "", "-" if (hard or not ab) else ab, (b or {}).get("age") or "",
-                         (b or {}).get("nationality") or ""] + [""] * (len(_ROSTER_HEADS) - _ROSTER_BASE_COLS))
+                         (b or {}).get("nationality") or "", ""] + [""] * (len(_ROSTER_HEADS) - _ROSTER_BASE_COLS))
         then = self._roster_then_pos(e)
 
-        def _stat_cells(k, p):
+        def _stat_cells(k, p):     # [2026-12-18] 순서: 경기 선발 평점 골 도움 자책골 차단 파울 카드 징계 선방률
             st = stats[k] if (in_comp and k < len(stats)) else None
             cd = cards[k] if k < len(cards) else ""
             if not st or not st.get("apps"):
-                return ["", "", "", "", "", "", cd]
+                return ["", "", "", "", "", "", "", "", "", "", cd, ""]
             gk = p.get("position") == "GK" or st.get("gk_apps") or st.get("saves_all")
             sv_txt = ""
             if gk:
@@ -1053,27 +1235,31 @@ class GameModeWindow(QDialog):
                 rt.setToolTip(f"최근 폼 부진: 팀 선발 평균보다 {abs(fs['gap']):.1f} 낮음\n"
                               + (f"다음 경기 선발 제외 확률 {fs['prob'] * 100:.0f}%" if fs["prob"] else
                                  "대신 뛸 후보가 없어 그대로 기용"))
-            return [st["apps"], st.get("starts", 0), rt, st.get("goals") or "", st.get("assists") or "", sv_txt, cd]
+            return [st["apps"], st.get("starts", 0), rt, st.get("goals") or "", st.get("assists") or "",
+                    st.get("own_goals") or "", block_item(st), st.get("fouls") or "", card_text(st), cd, sv_txt]
 
+        def _club(p):
+            return _item((clubs or {}).get(p.get("src_id"), ""), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         k = 0
         for p in e["lineup"]:
             if p:
-                rows.append(["선발", p.get("slot", ""), p["name"] + ("" if p.get("exact") else " *"),
-                             p.get("slot") or p["position"], p["ovr"], p.get("age", ""), p.get("nationality", "")]
+                rows.append(["선발", p.get("slot", ""), _nm(p),
+                             p.get("slot") or p["position"], p["ovr"], p.get("age", ""), p.get("nationality", ""), _club(p)]
                             + _stat_cells(k, p))
                 refs.append(("player", p))
                 k += 1
-        for p in e["bench"]:
-            rows.append([_item("후보", color=_C_GREY), "", p["name"] + ("" if p.get("exact") else " *"),
-                         then.get(p.get("src_id")) or p["position"], p["ovr"], p.get("age", ""),
-                         p.get("nationality", "")] + _stat_cells(k, p))
+        # [2026-12-18 신민용 요청] 후보는 포지션 순(_BENCH_ORDER) → 같은 포지션은 OVR 높은 순. 대회 기록(k)은 원래 순서로 짝지어 둔다.
+        bench = [(k + j, p, then.get(p.get("src_id")) or p["position"]) for j, p in enumerate(e["bench"])]
+        bench.sort(key=lambda x: (_BENCH_ORDER.get(x[2], 99), -(x[1].get("ovr") or 0), x[0]))
+        for kk, p, pos in bench:
+            rows.append([_item("후보", color=_C_GREY), "", _nm(p), pos, p["ovr"], p.get("age", ""),
+                         p.get("nationality", ""), _club(p)] + _stat_cells(kk, p))
             refs.append(("player", p))
-            k += 1
         _fill(t, rows)
         t._row_refs = refs
         dlg = (self._roster_dlg or {}).get("dlg")
-        if in_comp and dlg is not None and t is (self._roster_dlg or {}).get("tbl") and dlg.width() < 910:
-            dlg.resize(910, dlg.height())
+        if in_comp and dlg is not None and t is (self._roster_dlg or {}).get("tbl") and dlg.width() < 1100:
+            dlg.resize(1100, dlg.height())
 
     # ── [2026-12-14] 명단 클릭 — 선수 이름 변경 · 감독/코치 간단 변경 팝업 ──
     def _on_roster_cell(self, row, col):
@@ -1225,6 +1411,17 @@ class GameModeWindow(QDialog):
             cache[e["key"]] = (info.get("manager"), info.get("assistant"))
         return cache[e["key"]]
 
+    def _roster_then_clubs(self, e):
+        """베스트 11·나만의 팀의 선수별 당시 팀(R.then_clubs) — 팀마다 한 번만. 그 밖의 팀은 None."""
+        cache = self.__dict__.setdefault("_thenclub_cache", {})
+        if e["key"] not in cache:
+            try:
+                cache[e["key"]] = R.then_clubs(e)
+            except Exception as ex:
+                print(f"[게임 모드] 당시 팀 실패: {ex}", flush=True)
+                cache[e["key"]] = None
+        return cache[e["key"]]
+
     def _roster_then_pos(self, e):
         """후보 당시 포지션 {실제 선수 id: 포지션} — 팀마다 한 번만 계산(R.bench_positions_then)."""
         cache = self.__dict__.setdefault("_thenpos_cache", {})
@@ -1250,24 +1447,34 @@ class GameModeWindow(QDialog):
         if comp.card_rule is not None:
             for p in players:
                 sp, ac = comp.susp.get(p["id"], 0), comp.yellows.get(p["id"], 0)
+                # [2026-12-18 신민용 리포트: "징계랑 카드가 같은 걸 보여 주는 것 같다"] 카드 = 대회 전체 받은 카드 합계,
+                # 징계 = 지금 상태 — 정지 남은 경기, 또는 (단계 경계에서 소멸하는) 지금 누적 경고와 다음 정지 장수.
+                nxt = _next_ban_at(comp.card_rule, ac) if ac else None
                 if sp:
-                    cards.append(_item(f"🟥 정지 {sp}경기", color=_C_LOSE))
+                    it = _item(f"정지 {sp}경기", color=_C_LOSE)
+                    it.setToolTip("남은 출전정지 경기")
+                    cards.append(it)
                 elif ac:
-                    cards.append(_item(f"🟨 누적 {ac}", color=QColor("#d8c860")))
+                    it = _item(f"누적 {ac}/{nxt}" if nxt else f"누적 {ac}",
+                               color=QColor("#ff9d3c") if nxt and nxt - ac == 1 else QColor("#d8c860"))
+                    it.setToolTip("지금 누적 경고 / 출전정지가 걸리는 장수 — 단계가 넘어가면 소멸할 수 있다"
+                                  + ("\n다음 경고를 받으면 출전정지" if nxt and nxt - ac == 1 else ""))
+                    cards.append(it)
                 else:
                     cards.append("")
         return stats, cards
 
-    # ── 이름 변경 실시간 반영 ──
-    def _apply_name(self, player_id, new_name):
+    # ── 이름·국적 변경 실시간 반영 ──
+    def _apply_field(self, key, player_id, value):
+        """key: "name" / "nationality"."""
         if player_id is None or player_id < 0:
             return
         hit = False
 
         def fix(d):
             nonlocal hit
-            if d and d.get("src_id") == player_id and d.get("name") != new_name:
-                d["name"] = new_name
+            if d and d.get("src_id") == player_id and d.get(key) != value:
+                d[key] = value
                 hit = True
         entries = [e for lst in self._entries_by_mode.values() for e in lst]
         entries += [c["entry"] for c in self._results]
@@ -1278,6 +1485,7 @@ class GameModeWindow(QDialog):
             seen.add(id(e))
             for p in list(e.get("lineup") or []) + list(e.get("bench") or []):
                 fix(p)
+        self.maker.apply_people(fix)
         for comp in set(filter(None, list(self._comp_by_mode.values()) + [self.comp])):
             for t in comp.teams:
                 for p in t.players.values():
@@ -1287,8 +1495,11 @@ class GameModeWindow(QDialog):
             for v in comp.awards.values():
                 for r in (v if isinstance(v, list) else []):
                     fix(r)
-        if not hit:
-            return
+        if hit or any(b and b.get("from_player_id") == player_id      # 은퇴 후 감독·코치가 된 선수
+                      for pair in self.__dict__.get("_staff_cache", {}).values() for b in pair):
+            self._queue_people_redraw()
+
+    def _queue_people_redraw(self):
         # [2026-12-12 신민용 리포트: "이름 변경 딜레이"] 일괄변경은 선수마다 이 함수를 부르는데, 예전엔 부를
         # 때마다 명단·진행 화면 전체를 다시 그렸다(78팀 컵 23명 = 11.6초). 데이터만 지금 고치고, 다시 그리기는
         # 저장이 끝난 직후 한 번만(이벤트 루프로 미룸).
@@ -1299,6 +1510,10 @@ class GameModeWindow(QDialog):
     def _flush_name_redraw(self):
         self._name_redraw_pending = False
         try:
+            self.__dict__.get("_staff_cache", {}).clear()      # 감독·코치 줄은 다음에 그릴 때 다시 조회
+            held = [e for lst in self._entries_by_mode.values() for e in lst] + self.maker.held_teams()
+            R.refresh_people([{"manager": e["manager"]} for e in held if e.get("manager")])     # 나만의 팀 감독 이름
+            self.maker.redraw_people()
             rd = self._roster_dlg
             if rd is not None and self._alive(rd["dlg"]) and rd["dlg"].isVisible() and rd["entry"] is not None:
                 self._fill_roster(rd["tbl"], rd["entry"])
@@ -1354,7 +1569,10 @@ class GameModeWindow(QDialog):
         self.table_note = QLabel("")
         self.table_note.setObjectName("sub")
         tl.addWidget(self.table_note)
-        self.stand_tbl = _table(["순위", "팀명", "경기", "승", "무", "패", "득점", "실점", "득실", "승점"], stretch_col=1)
+        # [2026-12-18 신민용 요청] 우측 끝 "최근 5경기"(ui.form_cells — 메인 순위표와 같은 표시)
+        self.stand_tbl = _table(["순위", "팀명", "경기", "승", "무", "패", "득점", "실점", "득실", "승점", FORM_HEAD],
+                                stretch_col=1)
+        self.stand_tbl.horizontalHeaderItem(10).setToolTip(FORM_TIP)
         tl.addWidget(self.stand_tbl)
         # 조별리그
         self.tab_groups = QWidget()
@@ -1618,6 +1836,9 @@ class GameModeWindow(QDialog):
         if self._running_all:
             ev.ignore()
             return
+        if self._world_no == S.world_no and not self.maker.confirm_leave():
+            ev.ignore()
+            return
         # [2026-12-12] 진행 중인 대회도 저장되므로 닫을 때 확인을 받지 않는다
         self._comp_by_mode[self.mode] = self.comp
         self._save_state()
@@ -1632,7 +1853,7 @@ class GameModeWindow(QDialog):
     # ═══════════════════════════ 저장·불러오기 ═══════════════════════════
     def _load_saved(self):
         """[2026-12-12] 저장 파일 → 모드별 참가 팀·설정, 진행 중 대회(시드·진행 횟수 — 그 모드를 처음 볼 때
-        되살린다). 선수 이름은 지금 이름으로 다시 맞춘다. 반환: 처음 보여 줄 모드."""
+        되살린다). 선수 이름·국적은 지금 값으로 다시 맞춘다. 반환: 처음 보여 줄 모드."""
         st = S.load_state()
         if not st:
             return "league"
@@ -1650,7 +1871,7 @@ class GameModeWindow(QDialog):
                 if isinstance(cs, dict) and cs.get("seed") is not None:
                     self._comp_saved[key] = cs
             try:
-                R.refresh_names(allents)
+                R.refresh_people(allents)
             except Exception as e:
                 print(f"[게임 모드] 이름 다시 맞추기 실패(건너뜀): {e}", flush=True)
         finally:
@@ -1683,8 +1904,8 @@ class GameModeWindow(QDialog):
             return
         # card_v 1 = 친선전만 퇴장 표시만 하던 때(2026-12-12) — 친선전이 아니면 결과가 같아 그대로 되살린다
         # card_v 2 = 부진 기용(2026-12-18) 전 — 예전 규칙(form=False)으로 되살려 결과가 그대로다. 3 = 국가대표도 클럽 기준이던 첫 판,
-        # 4 = 지금 규칙(국가대표는 아주 못할 때만).
-        if not (cs.get("card_v") in (2, 3, 4) or (cs.get("card_v") == 1 and key != "friendly")):
+        # 4 = 경기 규칙 2판(2026-12-18 — 좌우·자책골·부상/하프타임 교체·PK) 전, 5 = 지금 규칙(국가대표는 아주 못할 때만).
+        if not (cs.get("card_v") in (2, 3, 4, 5) or (cs.get("card_v") == 1 and key != "friendly")):
             # 카드 규칙(퇴장·출전정지) 도입 전에 저장된 대회 — 다시 돌리면 결과가 달라지므로 처음부터
             self.stack.setCurrentIndex(0)
             self._refresh_team_panel()
@@ -1700,7 +1921,7 @@ class GameModeWindow(QDialog):
             return
         try:
             comp = C.Competition(key, [by_key[k] for k in keys], cs.get("options") or {}, seed=int(cs["seed"]),
-                                 form={4: True, 3: "v3"}.get(cs.get("card_v"), False))
+                                 form={5: True, 4: "v4", 3: "v3"}.get(cs.get("card_v"), False))
         except Exception as e:
             self.stack.setCurrentIndex(0)
             self._refresh_team_panel()
@@ -1744,6 +1965,10 @@ class GameModeWindow(QDialog):
         모드 버튼)이 눌렸다. 창 단계에서는 엔터를 먹고 아무 것도 하지 않는다 — 찾기는 입력칸이 처리한다."""
         if ev.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             ev.accept()
+            return
+        if ev.key() == Qt.Key.Key_Escape:        # [2026-12-18] Esc도 닫기 버튼과 같게(저장 안 한 팀 확인)
+            ev.accept()
+            self.close()
             return
         super().keyPressEvent(ev)
 
@@ -1894,8 +2119,12 @@ class GameModeWindow(QDialog):
             rows.append([_item(pos, color=color),
                          _item(self._label(r["team"]), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                                color=color),
-                         r["p"], r["w"], r["d"], r["l"], r["gf"], r["ga"], f"{r['gd']:+d}", _item(r["pts"], color=color)])
+                         r["p"], r["w"], r["d"], r["l"], r["gf"], r["ga"], f"{r['gd']:+d}", _item(r["pts"], color=color), ""])
         _fill(self.stand_tbl, rows)
+        # [2026-12-18] 최근 5경기 — 고른 라운드까지(지난 라운드 순위를 볼 때는 그 시점의 최근 5경기)
+        form = comp.recent_form(past)
+        for i, r in enumerate((comp.table if past is None else comp.table_at(past)) or []):
+            self.stand_tbl.setCellWidget(i, 10, form_label(form.get(r["team"])))
         if plan:
             parts = []
             if plan["direct"]:
@@ -2046,15 +2275,17 @@ class GameModeWindow(QDialog):
         comp = self.comp
         keep = self.round_combo.currentIndex()
         at_end = keep == self.round_combo.count() - 1
+        # [2026-12-18 신민용 리포트: "팀을 골라 둔 채 라운드를 진행하면 '라운드별 보기'로 풀린다"] 라운드 목록을 다시
+        # 채울 때 선택 변경 신호가 _on_round_combo(→ 라운드별 보기로 되돌림)를 불렀다 — 고른 팀을 먼저 읽고, 신호를 막은 채 채운다.
+        tkeep = self.team_combo.currentData()
         self.round_combo.blockSignals(True)
         self.round_combo.clear()
         for label, nos in comp.round_log:
             self.round_combo.addItem(f"{label}  ({len(nos)}경기)")
-        self.round_combo.blockSignals(False)
         if self.round_combo.count():
             self.round_combo.setCurrentIndex(self.round_combo.count() - 1 if (at_end or keep < 0) else keep)
+        self.round_combo.blockSignals(False)
         # 팀 목록 — 고른 팀은 유지(대회가 바뀌면 처음으로)
-        tkeep = self.team_combo.currentData()
         self.team_combo.blockSignals(True)
         self.team_combo.clear()
         self.team_combo.addItem("— 라운드별 보기 —", None)
@@ -2213,8 +2444,10 @@ class GameModeWindow(QDialog):
                     ("🅰 도움왕", a.get("top_assists", [])[:5], ("도움", "assists"), ("골", "goals"), ("경기", "apps")),
                     ("🧤 골든글러브", a.get("golden_glove", []), ("클린시트", "clean_sheets"), ("실점", "conceded"),
                      ("평점", "rating")),
-                    ("🛡 올해의 수비수", a.get("defender", []), ("평점", "rating"), ("무실점", "def_cs"), ("골", "goals"),
-                     ("도움", "assists")),
+                    # [2026-12-18 신민용 요청] 무실점 다음에 차단(태클 성공+가로채기+슈팅 차단 — 명단 창 "차단"과 같은 값,
+                    # 마우스를 올리면 세부·걷어내기·공중볼). 상 선정 기준은 그대로(점수 → 무실점).
+                    ("🛡 올해의 수비수", a.get("defender", []), ("평점", "rating"), ("무실점", "def_cs"), ("차단", _BLOCK_COL),
+                     ("골", "goals"), ("도움", "assists")),
                     ("🌱 영플레이어 (21세 이하)", a.get("young", []), ("평점", "rating"), ("나이", "age"), ("골", "goals")))
         grid = QGridLayout()
         for i, (title, lst, *cols) in enumerate(sections):
@@ -2231,7 +2464,7 @@ class GameModeWindow(QDialog):
                 rows.append([_item(k, color=color),
                              _item(r["name"], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, color=color),
                              _item(r["team_label"], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter),
-                             r["position"]] + [r.get(c[1], "") for c in cols])
+                             r["position"]] + [(block_item(r) if c[1] == _BLOCK_COL else r.get(c[1], "")) for c in cols])
             _fill(t, rows)
             _fit_height(t)
             bl.addWidget(t)
@@ -2243,7 +2476,8 @@ class GameModeWindow(QDialog):
         box = QFrame()
         box.setObjectName("box")
         bl = QVBoxLayout(box)
-        lb = QLabel("⭐ 베스트 11 (4-3-3)")
+        # [2026-12-18] 포메이션은 대회 결과로 정해진다(mode.competition._best_xi) — 예전 저장분은 4-3-3
+        lb = QLabel(f"⭐ 베스트 11 ({a.get('best_xi_formation') or '4-3-3'})")
         lb.setObjectName("title")
         bl.addWidget(lb)
         t = _table(["자리", "선수", "팀", "주포", "평점", "골", "도움"], stretch_col=2)
@@ -2261,7 +2495,8 @@ class GameModeWindow(QDialog):
         self.awards_lay.addWidget(box)
         note = QLabel("MVP·올해의 수비수·베스트11 점수 = 평균 평점 + 팀 성적 가산(우승 +0.15 · 준우승 +0.08 · 4강 +0.04), "
                       "팀 경기 시간의 절반 이상 뛴 선수만. 올해의 수비수는 CB·LB·RB·LWB·RWB(무실점 = 60분 이상 뛴 "
-                      "팀 무실점 경기). 영플레이어는 그 해 21세 이하·30% 이상.")
+                      "팀 무실점 경기). 영플레이어는 그 해 21세 이하·30% 이상. "
+                      "베스트11 포메이션은 본 게임 대회 베스트11처럼 9개 중 그 대회 후보로 가장 잘 채워지는 것.")
         note.setObjectName("sub")
         note.setWordWrap(True)
         self.awards_lay.addWidget(note)
@@ -2281,10 +2516,10 @@ class GameModeWindow(QDialog):
         def _events(m):
             ev = []
             for mn, side, sid, aid, kind in m["goals"]:
-                tag = " (PK)" if kind == "pk" else ""
+                tag = {"pk": " (PK)", "og": " (자책골)"}.get(kind, "")
                 a = f"  (도움 {names.get(aid, '')})" if aid is not None else ""
                 team = self._label(m["home"] if side == "home" else m["away"])
-                ev.append((_min_key(mn), f"{mn}'   ⚽ {names.get(sid, '?')}{tag}{a}   · {team}"))
+                ev.append((_min_key(mn), f"{mn}'   {'🔴' if kind == 'og' else '⚽'} {names.get(sid, '?')}{tag}{a}   · {team}"))
             for mn, side, pid, kind in m["cards"]:
                 team = self._label(m["home"] if side == "home" else m["away"])
                 ev.append((_min_key(mn), f"{mn}'   {'🟨' if kind == 'yellow' else '🟥'} {names.get(pid, '?')}   · {team}"))

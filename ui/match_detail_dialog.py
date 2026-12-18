@@ -176,7 +176,6 @@ def _unified_timeline_events(data, payload, events):
     반환: [(분 코드, 문구, 색)] — 내 개인 사건 중 골·도움·실점·배너 줄을 뺀 나머지도 함께."""
     try:
         plog = payload.get("possession_log") or []
-        pr = payload.get("player_ratings") or {}
         goals = [r for r in plog if isinstance(r, dict) and r.get("outcome") == "goal"]
         hs, as_ = int(data.get("home_score") or 0), int(data.get("away_score") or 0)
         if sum(1 for r in goals if r.get("team") == "home") != hs or \
@@ -184,16 +183,8 @@ def _unified_timeline_events(data, payload, events):
             return None
         if goals and any(r.get("scorer_id") is None for r in goals):
             return None
-        names = {}
-        for side in ("home", "away"):
-            for e in (pr.get(side) or []):
-                if e and e.get("id") is not None and e.get("name"):
-                    names[e["id"]] = e["name"]
-        for sd in ((payload.get("subs") or {}).values()):
-            for s_ in (sd or []):
-                for k in ("out", "in"):
-                    if s_.get(f"{k}_id") is not None and s_.get(f"{k}_name"):
-                        names.setdefault(s_[f"{k}_id"], s_[f"{k}_name"])
+        from match_sim import match_events as _me
+        names = _me.name_map(payload)
         played = payload.get("played", True)
         if played and _MY_SIM_ID not in names:
             return None       # 예전 전술 엔진 기록 — 내 골이 내 슬롯 AI 이름으로 찍혀 있어 개인 사건으로
@@ -203,13 +194,29 @@ def _unified_timeline_events(data, payload, events):
                 names[_MY_SIM_ID] = (get_player() or {}).get("name") or "나"
             except Exception:
                 names[_MY_SIM_ID] = "나"
-        from match_sim.tactical_engine import timeline_minute
         my_side = "home" if data.get("is_home") else "away"
         tname = {"home": _plain_team_name(data.get("home_name", "")),
                  "away": _plain_team_name(data.get("away_name", ""))}
 
         def _nm(pid):
             return names.get(pid) or "?"
+
+        # [2026-12-18 신민용 요청] 카드·PK가 어떤 반칙에서 나왔는지 한 줄로 — 저장된 파울 기록을 이어 붙이기만 한다.
+        _rs = _me._order(plog)
+        _card_f, _pk_f = _me.links(_rs)
+        _why = _me.reasons(_rs)
+
+        def _foul_bits(f):
+            """" — 드리블 저지 → 당한 선수" 꼴(이유가 저장되지 않은 예전 경기는 당한 선수만)."""
+            vt = f" → {_nm(f['victim_id'])}" if f.get("victim_id") is not None else ""
+            return f"{_why.get(id(f)) or '파울'}{vt}" + (" · PK 허용" if f.get("pk") else "")
+
+        def _pk_from(r):
+            f = _pk_f.get(id(r))
+            if f is None:
+                return ""
+            return f" (반칙: {_nm(f.get('player_id'))} → {_nm(f.get('victim_id'))}" + \
+                (f", {_why[id(f)]}" if _why.get(id(f)) else "") + ")"
 
         out = []
         sc = {"home": 0, "away": 0}
@@ -218,23 +225,47 @@ def _unified_timeline_events(data, payload, events):
             side = r.get("team")
             sc[side] += 1
             sid = r.get("scorer_id")
-            per_scorer[sid] = per_scorer.get(sid, 0) + 1
+            if r.get("own_goal"):          # [2026-12-18] 자책골 — 넣은 선수는 상대 팀
+                _opp = "away" if side == "home" else "home"
+                txt = (f"🔴 자책골 — {_nm(sid)} ({tname[_opp]}) · {_nm(r.get('shooter_id'))} 슈팅이 맞고 들어감"
+                       f"  · {tname[side]} [{sc['home']}-{sc['away']}]")
+                _code = _me.minute_code(r)
+                out.append((_code, txt, "#ffcc00" if side == my_side else "#ff6666",
+                            float(_min_sortkey(_code)) if _code >= TIMELINE_ET1_BASE else float(r.get("min") or 0)))
+                continue
+            # 팀까지 같이 센다 — 게임 모드에서는 같은 선수(다른 연도)가 양 팀에 있을 수 있다
+            per_scorer[(side, sid)] = per_scorer.get((side, sid), 0) + 1
             kind, ctx = r.get("kind"), r.get("ctx")
             head = ("🎯 페널티킥 골" if kind == "pk" else "🎯 프리킥 골" if kind == "fk"
                     else "⚽ 헤더 골" if ctx in ("header", "corner_header") else "⚽ 골")
             ast = r.get("assist_id")
             ast_txt = f" (도움: {_nm(ast)})" if ast is not None else ""
-            txt = (f"{head} — {_nm(sid)}{ast_txt}{_goal_count_tag(per_scorer[sid])}"
+            txt = (f"{head} — {_nm(sid)}{ast_txt}{_pk_from(r)}{_goal_count_tag(per_scorer[(side, sid)])}"
                    f"  · {tname[side]} [{sc['home']}-{sc['away']}]")
             col = "#ffcc00" if side == my_side else "#ff6666"
-            out.append((timeline_minute(int(float(r.get("min") or 0))), txt, col, float(r.get("min") or 0)))
+            _code = _me.minute_code(r)
+            out.append((_code, txt, col, float(_min_sortkey(_code)) if _code >= TIMELINE_ET1_BASE
+                        else float(r.get("min") or 0)))
+        # PK 실축 — 내 실축은 개인 사건 줄에 이미 있다.
+        for r in _rs:
+            if r.get("kind") == "pk" and r.get("outcome") in ("save", "shot_off", "blocked") and \
+                    r.get("team") in tname and r.get("shooter_id") not in (None, _MY_SIM_ID):
+                how = "선방" if r["outcome"] == "save" else "실축"
+                gk = f" ({_nm(r['gk_id'])})" if r["outcome"] == "save" and r.get("gk_id") is not None else ""
+                out.append((_me.minute_code(r), f"😤 페널티킥 {how}{gk} — {_nm(r['shooter_id'])}{_pk_from(r)}"
+                            f"  · {tname[r['team']]}", "#cccccc", float(r.get("min") or 0)))
         # 카드 — 내 카드는 개인 사건 줄(누적·정지 안내 포함)에 이미 있으니 엔진 기록에서는 뺀다.
         ycount = {}
         reds = {(r.get("team"), r.get("player_id")) for r in plog
                 if isinstance(r, dict) and r.get("outcome") == "red" and r.get("reason") == "second_yellow"}
-        for r in sorted((r for r in plog if isinstance(r, dict) and r.get("outcome") in ("yellow", "red")),
-                        key=lambda r: float(r.get("min") or 0)):
+        my_card = {}          # 내 카드(경고/퇴장) → 반칙 설명 — 아래 내 개인 사건 줄 끝에 붙인다
+        for r in _rs:
+            if r.get("outcome") not in ("yellow", "red"):
+                continue
             pid = r.get("player_id")
+            _f = _card_f.get(id(r))
+            if pid == _MY_SIM_ID and _f is not None and played:
+                my_card.setdefault("🟨" if r["outcome"] == "yellow" else "🟥", f" · {_foul_bits(_f)}")
             if pid is None or pid == _MY_SIM_ID:
                 continue
             side = r.get("team")
@@ -248,19 +279,22 @@ def _unified_timeline_events(data, payload, events):
             else:
                 why = " (경고 2회)" if r.get("reason") == "second_yellow" else ""
                 txt, col = f"🟥 퇴장{why} — {_nm(pid)}  · {tname[side]}", "#ff6666"
-            out.append((timeline_minute(int(float(r.get("min") or 0))), txt, col, float(r.get("min") or 0)))
+            if _f is not None:
+                txt = txt.replace(f"  · {tname[side]}", f" ({_foul_bits(_f)})  · {tname[side]}")
+            out.append((_me.minute_code(r), txt, col, float(r.get("min") or 0)))
         # 내 개인 사건 — 골·도움·실점·다득점 배너·팀 득점 문구는 위 줄과 겹치므로 뺀다.
         from match_sim.match_flow import _classify_personal
         for ev in (events or []):
             if not (isinstance(ev, (list, tuple)) and len(ev) >= 2):
                 continue
             t = str(ev[1])
-            if _is_banner(t) or "🅰" in t or _classify_personal(t) in ("goal_for", "goal_against"):
+            if _is_banner(t) or "🅰" in t or "자책골" in t or _classify_personal(t) in ("goal_for", "goal_against"):
                 continue
             try:
                 mk = float(_min_sortkey(ev[0]))
             except Exception:
                 mk = 0.0
+            t += my_card.get(t[:1], "")
             out.append((ev[0], t, None, mk))
         return out
     except Exception as _e:
@@ -269,7 +303,94 @@ def _unified_timeline_events(data, payload, events):
 
 
 # ─────────────────────────────────────────
-# 경기 통계 패널 (점유율/슈팅/코너/파울/패스성공률)
+# [2026-12-18 신설, 신민용 요청: "맨 위에 현실 축구처럼 득점한 사람만 — 좌측 홈팀, 우측 원정팀, 선수 몇 분에 넣었는지"]
+# 스코어 바로 아래 득점자 요약(예: "G. 스카마카 7', 87'" / "에데르송 43' (페널티)"). 저장된 엔진 골 기록(possession_log)만
+# 읽는다 — 골 기록이 스코어와 안 맞거나 득점자를 모르는 예전 저장분은 아무것도 만들지 않는다(지어내지 않음).
+# 자책골은 골을 얻은 팀 쪽에 "이름 30' (자책골)"로. 같은 선수의 골은 한 줄에 분을 이어 쓴다(첫 골 순서).
+# ─────────────────────────────────────────
+def _scorer_lines(data, payload):
+    """→ (홈 줄 목록, 원정 줄 목록) 또는 None(골 기록을 쓸 수 없음)."""
+    try:
+        plog = payload.get("possession_log") or []
+        goals = [r for r in plog if isinstance(r, dict) and r.get("outcome") == "goal"]
+        hs, as_ = int(data.get("home_score") or 0), int(data.get("away_score") or 0)
+        if not goals or sum(1 for r in goals if r.get("team") == "home") != hs or \
+                sum(1 for r in goals if r.get("team") == "away") != as_:
+            return None
+        if any(r.get("scorer_id") is None or r.get("team") not in ("home", "away") for r in goals):
+            return None
+        from match_sim import match_events as _me
+        # 팀별 이름 — 게임 모드에서는 같은 선수(다른 연도)가 양 팀에 있을 수 있다
+        pr = payload.get("player_ratings") or {}
+        side_names = {"home": {}, "away": {}}
+        for sd in ("home", "away"):
+            for e in (pr.get(sd) or []):
+                if e and e.get("id") is not None and e.get("name"):
+                    side_names[sd][e["id"]] = e["name"]
+        allnames = _me.name_map(payload)
+        if _MY_SIM_ID not in allnames:
+            try:
+                from game_engine import get_player
+                allnames[_MY_SIM_ID] = (get_player() or {}).get("name") or "나"
+            except Exception:
+                allnames[_MY_SIM_ID] = "나"
+        groups = {"home": [], "away": []}
+        index = {}
+        for r in sorted(goals, key=lambda r: (float(_min_sortkey(_me.minute_code(r))), float(r.get("min") or 0))):
+            credit = r["team"]
+            og = bool(r.get("own_goal"))
+            owner = ("away" if credit == "home" else "home") if og else credit   # 공을 넣은 선수의 팀
+            sid = r["scorer_id"]
+            key = (credit, owner, sid, og)
+            if key not in index:
+                index[key] = {"id": sid, "owner": owner, "og": og, "mins": []}
+                groups[credit].append(index[key])
+            tag = " (자책골)" if og else (" (페널티)" if r.get("kind") == "pk" else "")
+            index[key]["mins"].append(f"{_fmt_min(_me.minute_code(r))}'{tag}")
+        out = {}
+        for credit in ("home", "away"):
+            lst = groups[credit]
+            full = [side_names[g["owner"]].get(g["id"]) or allnames.get(g["id"]) or "?" for g in lst]
+            try:
+                nats = _pn.lookup_nationalities([g["id"] for g in lst if g["id"] != _MY_SIM_ID])
+            except Exception:
+                nats = {}
+            shorts = _pn.short_names([(nm, nats.get(g["id"], "")) for nm, g in zip(full, lst)])
+            out[credit] = [f"{sh or nm} {', '.join(g['mins'])}" for sh, nm, g in zip(shorts, full, lst)]
+        return out["home"], out["away"]
+    except Exception as _e:
+        print(f"[MATCH-DETAIL] 득점자 요약 생성 실패(표시 안 함): {_e}")
+        return None
+
+
+def _scorer_block(lines):
+    """(홈 줄, 원정 줄) → 스코어 아래 위젯: 홈(가운데 쪽 정렬) | ⚽ | 원정."""
+    home, away = lines
+    w = QWidget()
+    h = QHBoxLayout(w)
+    h.setContentsMargins(8, 0, 8, 2)
+    h.setSpacing(10)
+    style = "color:#d0d0d0;font-size:12px;"
+    hl = QLabel("\n".join(home))
+    hl.setStyleSheet(style)
+    hl.setWordWrap(True)
+    hl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+    ball = QLabel("⚽")
+    ball.setStyleSheet("font-size:13px;")
+    ball.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+    al = QLabel("\n".join(away))
+    al.setStyleSheet(style)
+    al.setWordWrap(True)
+    al.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+    h.addWidget(hl, 1)
+    h.addWidget(ball, 0)
+    h.addWidget(al, 1)
+    w.setToolTip("득점자 — 왼쪽 홈 팀 · 오른쪽 원정 팀")
+    return w
+
+
+# ─────────────────────────────────────────
+# 경기 통계 패널 (점유율/슈팅/코너/파울/패스성공률 + [2026-12-18] 전체·전반·후반·연장, 선수별 기록)
 # game_engine._derive_match_stats()가 만든 payload["team_stats"]를 그린다.
 # 그 값들은 랜덤이 아니라 최종 스코어 + 내 세부지표를 기준으로 역산된
 # 결정론적 값이라, 여기서는 그냥 표시만 한다.
@@ -283,6 +404,7 @@ _AWAY_COLOR = "#ff5566"
 # _open_lineup_panel/_resize_for_content가 전부 이 값 하나만 보고 폭을
 # 맞추므로, 여기서만 바꾸면 다이얼로그 전체 너비 계산까지 한 번에 맞다.
 _LINEUP_PANEL_WIDTH = 620
+_STATS_PANEL_WIDTH = 380     # [2026-12-18] 300 → 380 — 선수별 기록("이름 3회 — 12' 골, …")이 들어갈 폭
 
 
 class _PossBar(QWidget):
@@ -389,36 +511,108 @@ class MatchStatsPanel(QWidget):
             root.addStretch()
             return
 
-        h_st, a_st = team_stats["home"], team_stats["away"]
+        # [2026-12-18 신민용 확정 1단계] 전체/전반/후반/연장 + 항목을 누르면 선수별 기록. 계산은 이 패널을 처음 열 때
+        # 한 번(match_events.build_cached), 구간 화면과 선수 목록은 누를 때만 만들고 그 뒤로는 만든 것을 다시 쓴다.
+        from match_sim import match_events as _me
+        self._me, self._data = _me, data
+        self._b = _me.build_cached(data)
+        self._pages, self._tabs = {}, {}
+        bar = QWidget(); bh = QHBoxLayout(bar); bh.setContentsMargins(0, 0, 0, 0); bh.setSpacing(4)
+        for ph in (self._b["phases"] or [_me.ALL]):
+            b = QPushButton(_me.PHASE_LABEL[ph])
+            b.setCheckable(True)
+            b.setStyleSheet(
+                "QPushButton{background:#222;color:#aaa;border:1px solid #3a3a3a;border-radius:5px;"
+                "padding:4px;font-size:11px;font-weight:bold;}"
+                "QPushButton:checked{background:#2f4a66;color:#fff;border:1px solid #4d7aa8;}")
+            b.clicked.connect(lambda _c=False, p=ph: self.show_phase(p))
+            bh.addWidget(b)
+            self._tabs[ph] = b
+        bar.setVisible(len(self._tabs) > 1)
+        root.addWidget(bar)
+        hint = QLabel("항목을 누르면 선수별 기록이 펼쳐집니다" if self._b["ok"] else
+                      "이 경기는 선수별·전후반 기록이 저장돼 있지 않습니다")
+        hint.setStyleSheet("color:#666;font-size:10px;")
+        root.addWidget(hint)
 
-        poss_lbl = QLabel(f"점유율   {h_st['poss']}%  -  {a_st['poss']}%")
-        poss_lbl.setStyleSheet("color:#ccc;font-size:11px;")
-        poss_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(poss_lbl)
-        root.addWidget(_PossBar(h_st["poss"], a_st["poss"]))
+        sc = QScrollArea(); sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sc.setStyleSheet("QScrollArea{border:none;background:#161616;}"
+                         "QScrollBar:vertical{background:#1a1a1a;width:6px;}"
+                         "QScrollBar::handle:vertical{background:#3a3a3a;border-radius:3px;}")
+        body = QWidget()
+        self._body = QVBoxLayout(body)
+        self._body.setContentsMargins(0, 0, 6, 0); self._body.setSpacing(2)
+        self._body.addStretch()
+        sc.setWidget(body)
+        root.addWidget(sc, 1)
 
-        line = QFrame(); line.setFrameShape(QFrame.Shape.HLine)
-        line.setStyleSheet("color:#2a2a2a;")
-        root.addWidget(line)
+        self.show_phase(_me.ALL)
 
-        root.addWidget(_stat_compare_row("슈팅", h_st["shots"], a_st["shots"]))
-        root.addWidget(_stat_compare_row("유효 슈팅", h_st["shots_on"], a_st["shots_on"]))
-        root.addWidget(_stat_compare_row("코너킥", h_st["corners"], a_st["corners"]))
-        root.addWidget(_stat_compare_row("파울", h_st["fouls"], a_st["fouls"]))
-        root.addWidget(_stat_compare_row(
-            "패스 성공률", f"{h_st['pass_acc']*100:.0f}%", f"{a_st['pass_acc']*100:.0f}%"))
-        # [2026-09 신설] 오프사이드/카드/세이브 — 예전 저장분(이 필드들이
-        # 없는 경기)도 있으므로 .get(key, 0)으로 안전하게 읽는다.
-        root.addWidget(_stat_compare_row(
-            "오프사이드", h_st.get("offsides", 0), a_st.get("offsides", 0)))
-        root.addWidget(_stat_compare_row(
-            "옐로카드", h_st.get("yellow_cards", 0), a_st.get("yellow_cards", 0)))
-        root.addWidget(_stat_compare_row(
-            "레드카드", h_st.get("red_cards", 0), a_st.get("red_cards", 0)))
-        root.addWidget(_stat_compare_row(
-            "세이브", h_st.get("saves", 0), a_st.get("saves", 0)))
+    def show_phase(self, ph):
+        for p, b in self._tabs.items():
+            b.setChecked(p == ph)
+        for p, w in self._pages.items():
+            w.setVisible(p == ph)
+        if ph not in self._pages:
+            w = self._pages[ph] = self._make_page(ph)
+            self._body.insertWidget(self._body.count() - 1, w)
 
-        root.addStretch()
+    def _make_page(self, ph):
+        page = QWidget(); v = QVBoxLayout(page); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(2)
+        for key, label, hv, av in self._me.stat_rows(self._data, ph):
+            if key == "poss":
+                lbl = QLabel(f"점유율   {hv}  -  {av}")
+                lbl.setStyleSheet("color:#ccc;font-size:11px;")
+                lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                v.addWidget(lbl)
+                if hv != "-":
+                    v.addWidget(_PossBar(int(hv[:-1]), int(av[:-1])))
+                line = QFrame(); line.setFrameShape(QFrame.Shape.HLine)
+                line.setStyleSheet("color:#2a2a2a;")
+                v.addWidget(line)
+                continue
+            items = self._b["stats"][ph][key] if (self._b["ok"] and key != "pass_acc") else None
+            if items and (items["home"] or items["away"]):
+                v.addWidget(_StatDetailRow(label, hv, av, items, self._me))
+            else:
+                v.addWidget(_stat_compare_row(label, hv, av))
+        return page
+
+
+class _StatDetailRow(QWidget):
+    """통계 한 줄 + 누르면 펼쳐지는 선수별 기록(처음 누를 때 만든다)."""
+
+    def __init__(self, label, hv, av, items, me):
+        super().__init__()
+        self._items, self._me, self._detail, self._label = items, me, None, label
+        self._v = QVBoxLayout(self); self._v.setContentsMargins(0, 0, 0, 0); self._v.setSpacing(0)
+        self._row = _stat_compare_row(f"{label}  ▸", hv, av)
+        self._row.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._row.mousePressEvent = lambda _ev: self.toggle()
+        self._v.addWidget(self._row)
+
+    def toggle(self):
+        if self._detail is None:
+            parts = []
+            for side, col in (("home", _HOME_COLOR), ("away", _AWAY_COLOR)):
+                lines = [self._me.player_line(n, recs) for n, _p, recs in self._me.by_player(self._items[side])]
+                if lines:
+                    parts.append((lines, col))
+            self._detail = QWidget()
+            self._detail.setStyleSheet("background:#1d1d1d;")
+            dv = QVBoxLayout(self._detail); dv.setContentsMargins(8, 5, 8, 6); dv.setSpacing(5)
+            for lines, col in parts:
+                lb = QLabel("\n".join(lines))
+                lb.setTextFormat(Qt.TextFormat.PlainText)
+                lb.setWordWrap(True)
+                lb.setStyleSheet(f"color:#ddd;font-size:11px;border-left:2px solid {col};padding-left:6px;")
+                dv.addWidget(lb)
+            self._v.addWidget(self._detail)
+        else:
+            self._detail.setVisible(self._detail.isHidden())
+        mid = self._row.layout().itemAt(1).widget()
+        mid.setText(f"{self._label}  {'▸' if self._detail.isHidden() else '▾'}")
 
 
 def _rating_badge_color(rating):
@@ -605,8 +799,11 @@ def _sub_row_widget(s, accent, on_player_click=None, short_by_id=None, cards_by_
         inner.addLayout(row)
     h.addLayout(inner, 1)
 
+    # [2026-12-18] "공격/수비 강화"는 들어온 선수가 실제로 그 자리보다 공격(수비)적일 때만 — 아니면 "같은 역할 교체"
+    from match_sim.match_events import sub_reason_key as _srk
     _reason = {"tired": "체력 저하", "attack": "공격 강화",
-               "defend": "수비 강화", "quality": "전력 보강"}.get(s.get("reason"), "")
+               "defend": "수비 강화", "quality": "전력 보강", "injury": "부상", "halftime": "하프타임 교체",
+               "booked": "경고 관리", "same_role": "같은 역할 교체"}.get(_srk(s), "")
     _tip = f"{int(s.get('disp') or 0)}분 교체"
     if s.get("slot"):
         _tip += f" · {s['slot']}"
@@ -681,6 +878,8 @@ def _lineup_player_row(entry, accent, on_player_click=None, hard_mode=False):
     else:
         if g:
             extra.append(f"⚽{g if g > 1 else ''}")
+        if entry.get("own_goals"):
+            extra.append(f"🔴{entry['own_goals'] if entry['own_goals'] > 1 else ''}")
         if a:
             extra.append(f"🅰{a if a > 1 else ''}")
     # [2026-09 신설 — 교체 시스템] 교체로 들어오고/나간 분. 들어왔다가 다시 나간 선수(전술 변경·연장)는
@@ -1011,6 +1210,9 @@ class _MatchFormationPitch(QWidget):
                     _items.append(("⚽" + (str(_g) if _g > 1 else ""), "#ffffff"))
                 if _a:
                     _items.append(("🅰" + (str(_a) if _a > 1 else ""), "#ffffff"))
+                _og = int(entry.get("own_goals") or 0)      # [2026-12-18 신민용 요청] 자책골 = 빨간 공
+                if _og:
+                    _items.append(("🔴" + (str(_og) if _og > 1 else ""), "#ff5252"))
                 if entry.get("subbed_out"):
                     _items.append(("↓", "#ff5252"))
                 if _items:
@@ -1176,7 +1378,9 @@ class LineupRatingsPanel(QWidget):
                 _y, _r = max(_y, _my_cards[0]), max(_r, _my_cards[1])
             _e2["_cards"] = (_y, _r)
         _short_by_id = {e.get("id"): e.get("_short_name") for e in _all_entries if e.get("id") is not None}
-        _cards_by_id = {e.get("id"): e.get("_cards") for e in _all_entries if e.get("id") is not None}
+        # 팀별로 — 게임 모드에서는 같은 선수(다른 연도)가 양 팀에 있을 수 있다
+        _cards_by_side = {nk: {e.get("id"): e.get("_cards") for e in lst if e and e.get("id") is not None}
+                          for nk, lst in (("home_name", home_all), ("away_name", away_all))}
 
         # ── 위: 포메이션 시각화 (원=선수, 원 안=평점, 원 아래=이름) ──
         pitch = _MatchFormationPitch(
@@ -1251,7 +1455,7 @@ class LineupRatingsPanel(QWidget):
                     cv.addWidget(_sub_row_widget(s, accent,
                                                  on_player_click=on_player_click,
                                                  short_by_id=_short_by_id,
-                                                 cards_by_id=_cards_by_id))
+                                                 cards_by_id=_cards_by_side[name_key]))
                 cv.addStretch()
                 scols.addWidget(col, 1)
             iv.addLayout(scols)
@@ -1433,10 +1637,14 @@ def _player_nations(ids):
     return out
 
 
-def build_match_copy_text(data, timeline=None):
+def build_match_copy_text(data, timeline=None, detail=False):
     """[2026-12-12 신설] 경기 상세 → 복사용 텍스트. 이름은 축약 없는 원래 이름(평점표·교체 기록의 name).
     맨 위 대회·스코어 → 팀마다 감독·수석코치·포메이션·선발(자리·이름·평점·골/도움/카드)·교체 투입·교체 →
-    경기 내역(전반·후반·연장·승부차기) → 경기 통계."""
+    경기 내역(전반·후반·연장·승부차기) → 경기 통계.
+    [2026-12-18 신민용 확정] 버튼 두 개:
+      detail=False "경기 기록 복사" — 주요 장면 + 전반과 후반 사이에 전반 통계, 맨 끝에 경기 전체 통계.
+      detail=True  "경기 상세 복사" — timeline에 전체 사건을 받아, 전반·후반·연장이 끝날 때마다 그 구간 통계, 맨 끝에 전체
+                   통계와 선수별 기록."""
     payload = data.get("payload") or {}
     hn = _plain_team_name(data.get("home_name", "")) or "홈"
     an = _plain_team_name(data.get("away_name", "")) or "원정"
@@ -1465,6 +1673,10 @@ def build_match_copy_text(data, timeline=None):
     # [2026-12-18 신민용 요청: "국대는 이름 (소속팀)인데 클럽이면 이름 (국적)으로"] 소속을 안 쓰는 쪽(클럽·베스트 11) 선수
     nations = _player_nations([e.get("id") for s in ("home", "away") if nat_clubs.get(s) is None
                                for e in (pr.get(s) or []) if e])
+    # [2026-12-18 신민용 요청] 게임 모드 베스트 11·나만의 팀 — 선수마다 당시 팀도(국적과 함께)
+    _tc = payload.get("then_clubs") if isinstance(payload.get("then_clubs"), dict) else {}
+    then_clubs = {s: {int(k): v for k, v in (_tc.get(s) or {}).items() if str(k).lstrip("-").isdigit()}
+                  for s in ("home", "away")}
 
     def _mark(e):
         bits = []
@@ -1476,6 +1688,8 @@ def build_match_copy_text(data, timeline=None):
                 bits.append(f"골 {e['goals']}")
             if e.get("assists"):
                 bits.append(f"도움 {e['assists']}")
+        if e.get("own_goals"):
+            bits.append(f"자책골 {e['own_goals']}")
         y, r = int(e.get("yellow_cards") or 0), int(e.get("red_cards") or 0)
         if y:
             bits.append("경고" + (f" {y}" if y > 1 else ""))
@@ -1487,18 +1701,21 @@ def build_match_copy_text(data, timeline=None):
             bits.append(f"{int(e['off_min'])}' 교체 아웃")
         return ("  [" + ", ".join(bits) + "]") if bits else ""
 
-    def _pline(e, clubs=None):
+    def _pline(e, clubs=None, then=None):
         rt = e.get("rating")
         if clubs is not None:
             # [2026-12-13] 국가대표: "CAM  윤승민 (웨스트햄 유나이티드) (잉글랜드 2부) OVR 87 평점 6.8  [...]"
             ov = e.get("ovr")
-            otxt = f" OVR {int(round(float(ov)))}" if isinstance(ov, (int, float)) else ""
+            # [2026-12-18] 어려움 난이도 — 복사에도 OVR을 넣지 않는다
+            otxt = f" OVR {int(round(float(ov)))}" if isinstance(ov, (int, float)) and not is_hard_mode() else ""
             rtxt = f" 평점 {float(rt):.1f}" if isinstance(rt, (int, float)) else ""
             return (f"  {(e.get('position') or '-'):<4} {e.get('name') or '-'} "
                     f"{_club_where(clubs.get(e.get('id')))}{otxt}{rtxt}{_mark(e)}")
         rtxt = f"  {float(rt):.1f}" if isinstance(rt, (int, float)) else ""
         nat = nations.get(e.get("id"))
-        return (f"  {(e.get('position') or '-'):<4} {e.get('name') or '-'}" + (f" ({nat})" if nat else "")
+        tc = (then or {}).get(e.get("id"))
+        paren = " · ".join(x for x in (tc, nat) if x)
+        return (f"  {(e.get('position') or '-'):<4} {e.get('name') or '-'}" + (f" ({paren})" if paren else "")
                 + f"{rtxt}{_mark(e)}")
 
     for side, nm, tag in (("home", hn, "홈"), ("away", an, "원정")):
@@ -1509,35 +1726,41 @@ def build_match_copy_text(data, timeline=None):
         fm = _match_formation_of([e for e in (pr.get(side) or []) if not (e and e.get("started") is False)])
         L.append(f"■ {nm} ({'중립' if payload.get('neutral') else tag})" + (f" — {fm}" if fm else ""))
         mg, asst = staff.get(side, ("", ""))
-        L.append(f"감독: {mg or '-'} / 수석코치: {asst or '-'}")
+        _noasst = ((payload.get("staff") or {}).get(side) or {}).get("no_assistant")   # 게임 모드 나만의 팀
+        L.append(f"감독: {mg or '-'}" + ("" if _noasst else f" / 수석코치: {asst or '-'}"))
         clubs = nat_clubs.get(side)
         if starters:
             L.append("[선발]")
-            L.extend(_pline(e, clubs) for e in starters)
+            L.extend(_pline(e, clubs, then_clubs.get(side)) for e in starters)
         if bench_in:
             L.append("[교체 투입]")
-            L.extend(_pline(e, clubs) for e in bench_in)
+            L.extend(_pline(e, clubs, then_clubs.get(side)) for e in bench_in)
         sd = subs.get(side) or []
         if sd:
             L.append("[교체]")
             for s_ in sd:
                 mn = int(s_.get("disp") or s_.get("min") or 0)
-                L.append(f"  {mn}'  OUT {s_.get('out_name') or '?'} → IN {s_.get('in_name') or '?'}")
+                _w = {"injury": " (부상)", "booked": " (경고 관리)"}.get(s_.get("reason"), "")
+                L.append(f"  {mn}'{_w}  OUT {s_.get('out_name') or '?'} → IN {s_.get('in_name') or '?'}")
         if not starters and not sd:
             L.append("(선수 기록 없음)")
 
-    if timeline:
+    from match_sim import match_events as _me
+    ev = _me.build_cached(data)                # 구간 통계(경기 통계 창과 같은 자료)
+    if timeline or ev["ok"]:
         L.append("")
-        L.append("[경기 내역]")
-        for title, ph in (("전반", PHASE_FIRST), ("후반", PHASE_SECOND), ("연장 전반", PHASE_ET1),
-                          ("연장 후반", PHASE_ET2)):
-            its = sorted([t for t in timeline if _event_phase(t[0]) == ph],
-                         key=lambda x: (_min_sortkey(x[0]), x[3]))
-            if not its:
-                continue
-            L.append(f"- {title}")
-            for m, t, _c, _k in its:
-                L.append(f"  {_fmt_min(m)}'  {t}")
+        L.append("[경기 내역 · 전체 사건]" if detail else "[경기 내역]")
+        its = {ph: sorted([t for t in (timeline or []) if _event_phase(t[0]) == ph], key=lambda x: (_min_sortkey(x[0]), x[3]))
+               for ph in (PHASE_FIRST, PHASE_SECOND, PHASE_ET1, PHASE_ET2)}
+        for title, ph, st in (("전반", PHASE_FIRST, _me.H1), ("후반", PHASE_SECOND, _me.H2), ("연장 전반", PHASE_ET1, None),
+                              ("연장 후반", PHASE_ET2, _me.ET)):
+            if its[ph] or ph in (PHASE_FIRST, PHASE_SECOND):
+                L.append(f"- {title}")
+                L.extend(f"  {_fmt_min(m)}'  {t}" for m, t, _c, _k in its[ph])
+                if not its[ph]:
+                    L.append("  (주요 장면 없음)")
+            if ev["ok"] and st in ev["phases"] and (detail or st == _me.H1):
+                L.extend(_me.phase_text(data, st, hn, an))
     if pso and pso.get("kicks"):
         L.append(f"- 승부차기 ({hn} {pso.get('home_goals', 0)} - {pso.get('away_goals', 0)} {an})")
         sc = {"home": 0, "away": 0}
@@ -1551,21 +1774,10 @@ def build_match_copy_text(data, timeline=None):
 
     ts = payload.get("team_stats")
     if ts and ts.get("home") and ts.get("away"):
-        h, a = ts["home"], ts["away"]
         L.append("")
-        L.append(f"[경기 통계]  {hn} - {an}")
-        rows = (("점유율", f"{h.get('poss', 0)}%", f"{a.get('poss', 0)}%"),
-                ("슈팅", h.get("shots", 0), a.get("shots", 0)),
-                ("유효 슈팅", h.get("shots_on", 0), a.get("shots_on", 0)),
-                ("코너킥", h.get("corners", 0), a.get("corners", 0)),
-                ("파울", h.get("fouls", 0), a.get("fouls", 0)),
-                ("패스 성공률", f"{float(h.get('pass_acc', 0)) * 100:.0f}%", f"{float(a.get('pass_acc', 0)) * 100:.0f}%"),
-                ("오프사이드", h.get("offsides", 0), a.get("offsides", 0)),
-                ("옐로카드", h.get("yellow_cards", 0), a.get("yellow_cards", 0)),
-                ("레드카드", h.get("red_cards", 0), a.get("red_cards", 0)),
-                ("세이브", h.get("saves", 0), a.get("saves", 0)))
-        for lab, hv, av in rows:
-            L.append(f"  {lab}: {hv} - {av}")
+        L.extend(_me.phase_text(data, _me.ALL, hn, an))
+        if detail:
+            L.extend(_me.players_text(data, hn, an))
     return "\n".join(L)
 
 
@@ -1681,6 +1893,10 @@ class MatchDetailDialog(QDialog):
             sg.addWidget(_sl, _r, 1)
         sg.setColumnStretch(0, 1)
         root.addWidget(score)
+        # [2026-12-18 신민용 요청] 스코어 아래 득점자 요약(좌 홈 · 우 원정) — 저장된 골 기록이 있을 때만
+        _sl = _scorer_lines(data, payload) if (played or _absent_team_view) else None
+        if _sl and (_sl[0] or _sl[1]):
+            root.addWidget(_scorer_block(_sl))
 
         if played or _absent_team_view:
             btn_row = QWidget()
@@ -1701,6 +1917,12 @@ class MatchDetailDialog(QDialog):
                 "QPushButton:hover{background:#3a3a3a;}")
             lineup_btn.clicked.connect(lambda: self._show_lineup_ratings())
             bh.addWidget(lineup_btn)
+
+            if payload.get("possession_log"):      # [2026-12-18] 주요 사건 ↔ 전체 사건
+                fbtn = QPushButton("📋 전체 사건")
+                fbtn.setStyleSheet(lineup_btn.styleSheet())
+                fbtn.clicked.connect(lambda: self._toggle_full_timeline(fbtn))
+                bh.addWidget(fbtn)
 
             root.addWidget(btn_row)
 
@@ -1789,8 +2011,13 @@ class MatchDetailDialog(QDialog):
                              "background:#1a1a1a;}"
                              "QScrollBar:vertical{background:#1a1a1a;width:6px;}"
                              "QScrollBar::handle:vertical{background:#3a3a3a;border-radius:3px;}")
-        inner = QWidget(); iv = QVBoxLayout(inner)
-        iv.setContentsMargins(10, 8, 10, 8); iv.setSpacing(3)
+        inner = QWidget(); box = QVBoxLayout(inner)
+        box.setContentsMargins(10, 8, 10, 8); box.setSpacing(3)
+        # [2026-12-18 신민용 확정 1단계] 주요 사건(기본)과 전체 사건(버튼을 누를 때 처음 만든다)을 같은 자리에서 바꿔 보여준다.
+        self._main_tl = QWidget(); iv = QVBoxLayout(self._main_tl)
+        iv.setContentsMargins(0, 0, 0, 0); iv.setSpacing(3)
+        self._tl_box, self._full_tl, self._full_on = box, None, False
+        box.addWidget(self._main_tl)
 
         # 구간별로 나눠 각각 시간순 정렬 — 전반 / 후반 / 연장 전반 / 연장 후반.
         # (연장 판정은 _event_phase 주석 참고. 연장이 없는 경기는 ET 목록이
@@ -1861,7 +2088,7 @@ class MatchDetailDialog(QDialog):
             hdr = QLabel(f"⏱ 승부차기  ({_hn} {_pso_tl.get('home_goals', 0)} - {_pso_tl.get('away_goals', 0)} {_an})")
             hdr.setStyleSheet("color:#66aaff;font-size:11px;font-weight:bold;padding-top:4px;")
             hdr.setWordWrap(True)
-            iv.addWidget(hdr)
+            box.addWidget(hdr)
             _sc = {"home": 0, "away": 0}
             for _k in _pso_tl["kicks"]:
                 _side = _k.get("side")
@@ -1874,8 +2101,8 @@ class MatchDetailDialog(QDialog):
                              f"   [{_sc['home']}-{_sc['away']}]")
                 row.setStyleSheet(f"color:{'#7fdc7f' if _ok else '#ff6666'};font-size:12px;")
                 row.setWordWrap(True)
-                iv.addWidget(row)
-        iv.addStretch()
+                box.addWidget(row)
+        box.addStretch()
         scroll.setWidget(inner)
         root.addWidget(scroll, 1)
 
@@ -1969,6 +2196,47 @@ class MatchDetailDialog(QDialog):
 
         self._add_close(root)
 
+    def _full_events(self):
+        """전체 사건 [(분 코드, 문구, 강조, 순번)] — 선수별 기록이 없는 경기는 빈 목록. 화면·복사 공용."""
+        from match_sim import match_events as _me
+        tn = {"home": _plain_team_name(self._data.get("home_name", "")),
+              "away": _plain_team_name(self._data.get("away_name", ""))}
+        op = {"home": tn["away"], "away": tn["home"]}
+        return [(m, f"{t.replace(_me.OPP_TEAM, op[sd])}  · {tn[sd]}", st, i)
+                for i, (m, _ph, sd, t, st) in enumerate(_me.build_cached(self._data)["events"])]
+
+    def _toggle_full_timeline(self, btn):
+        """[2026-12-18] 주요 사건 ↔ 전체 사건(슈팅·선방·파울·카드·오프사이드·코너·교체)."""
+        if self._full_tl is None:
+            evs = self._full_events()
+            self._full_tl = QWidget()
+            v = QVBoxLayout(self._full_tl); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(3)
+            if not evs:
+                e = QLabel("이 경기는 선수별 사건 기록이 저장돼 있지 않습니다.")
+                e.setStyleSheet("color:#777;font-size:11px;"); e.setWordWrap(True)
+                v.addWidget(e)
+            for title, ph in (("⏱ 전반", PHASE_FIRST), ("⏱ 후반", PHASE_SECOND), ("⏱ 연장 전반", PHASE_ET1),
+                              ("⏱ 연장 후반", PHASE_ET2)):
+                its = [x for x in evs if _event_phase(x[0]) == ph]
+                if not its:
+                    continue
+                hdr = QLabel(title)
+                hdr.setStyleSheet("color:#66aaff;font-size:11px;font-weight:bold;padding-top:4px;")
+                v.addWidget(hdr)
+                for m, t, st, _i in its:
+                    row = QLabel(f"  {_fmt_min(m)}'  {t}")
+                    row.setTextFormat(Qt.TextFormat.PlainText)
+                    row.setStyleSheet("font-size:12px;color:%s;" % {
+                        "goal": "#ffcc00", "red": "#ff6666", "yellow": "#d8c860", "sub": "#7fb8d8"}.get(st, "#bbbbbb"))
+                    row.setWordWrap(True)
+                    v.addWidget(row)
+            self._tl_box.insertWidget(1, self._full_tl)
+            self._full_tl.hide()
+        self._full_on = not self._full_on
+        self._main_tl.setVisible(not self._full_on)
+        self._full_tl.setVisible(self._full_on)
+        btn.setText("📋 주요 사건" if self._full_on else "📋 전체 사건")
+
     def _clear_left_stats(self):
         """통계 패널 비우기 (가운데 패널 오른쪽에 뜬다 — 변수명은 옛 구조의
         흔적이라 '왼쪽'이지만 실제 표시 위치와는 무관)."""
@@ -1980,7 +2248,7 @@ class MatchDetailDialog(QDialog):
             self._left_stats_widget = None
         self._left_container.setFixedWidth(0)
 
-    def _open_left_panel(self, widget, width=300):
+    def _open_left_panel(self, widget, width=_STATS_PANEL_WIDTH):
         """[통계 전용] 가운데 패널 오른쪽에 뜨는 통계 패널."""
         self._clear_left_stats()
         self._left_stats_widget = widget
@@ -2064,7 +2332,7 @@ class MatchDetailDialog(QDialog):
         """현재 왼쪽(통계 유무)·라인업 평점 유무에 맞춰 다이얼로그 너비를
         다시 계산한다. 각자 고정폭 패널로 독립돼 있어서(기존 420px 칸은
         안 건드림) 높이는 항상 기본값 그대로다."""
-        left_w = 300 if self._left_stats_widget is not None else 0
+        left_w = _STATS_PANEL_WIDTH if self._left_stats_widget is not None else 0
         lineup_w = _LINEUP_PANEL_WIDTH if self._lineup_widget is not None else 0
         new_w = left_w + 420 + lineup_w
         new_h = self._base_height
@@ -2085,19 +2353,21 @@ class MatchDetailDialog(QDialog):
             if (_x, _y) != (_g.x(), _g.y()):
                 self.move(_x, _y)
 
-    def _copy_match_record(self, btn):
+    def _copy_match_record(self, btn, detail=False):
         from PyQt6.QtGui import QGuiApplication
         from PyQt6.QtCore import QTimer
+        label = btn.property("label")
         try:
-            txt = build_match_copy_text(self._data, getattr(self, "_copy_tl", None))
+            tl = (self._full_events() if detail else None) or getattr(self, "_copy_tl", None)
+            txt = build_match_copy_text(self._data, tl, detail=detail)
         except Exception as _e:
             print(f"[MATCH-DETAIL] 경기 기록 복사 실패: {_e}", flush=True)
             btn.setText("⚠ 복사 실패")
-            QTimer.singleShot(1500, lambda: _safe_set_text(btn, "📋 경기 기록 복사"))
+            QTimer.singleShot(1500, lambda: _safe_set_text(btn, label))
             return
         QGuiApplication.clipboard().setText(txt)
         btn.setText("✅ 복사됨")
-        QTimer.singleShot(1200, lambda: _safe_set_text(btn, "📋 경기 기록 복사"))
+        QTimer.singleShot(1200, lambda: _safe_set_text(btn, label))
 
     def _show_stats(self):
         """[2026-08 버그수정, 신민용 리포트: "버튼 한 번 더 누르면 그
@@ -2107,7 +2377,7 @@ class MatchDetailDialog(QDialog):
             self._clear_left_stats()
             self._resize_for_content()
             return
-        self._open_left_panel(MatchStatsPanel(self._data, self), width=300)
+        self._open_left_panel(MatchStatsPanel(self._data, self))
 
     def closeEvent(self, event):
         self._clear_left_stats()
@@ -2117,12 +2387,19 @@ class MatchDetailDialog(QDialog):
     def _add_close(self, root):
         # [2026-12-12 신설, 신민용 요청: "경기 상세 닫기 버튼 위에 '경기 기록 복사' — 팀명, 감독·수석코치, 포메이션,
         # 주전, 교체, 경기 통계까지 텍스트로. 이름은 L. 마리니 같은 축약이 아니라 원래 이름(로렌초 마리니)"]
-        cbtn = QPushButton("📋 경기 기록 복사")
-        cbtn.setStyleSheet("QPushButton{background:#22303a;color:#cde;border:1px solid #33506a;"
-                           "border-radius:6px;padding:8px;font-size:12px;font-weight:bold;}"
-                           "QPushButton:hover{background:#2b3d4a;}")
-        cbtn.clicked.connect(lambda: self._copy_match_record(cbtn))
-        root.addWidget(cbtn)
+        # [2026-12-18 신민용 확정] 오른쪽에 "경기 상세 복사" — 전체 사건·구간별 통계·선수별 기록까지 전부.
+        crow = QHBoxLayout(); crow.setSpacing(6)
+        for label, tip, det in (("📋 경기 기록 복사", "주요 장면 + 전반 종료 통계 + 경기 통계", False),
+                                ("📋 경기 상세 복사", "전체 사건 + 전반·후반·연장별 통계 + 선수별 기록", True)):
+            cbtn = QPushButton(label)
+            cbtn.setProperty("label", label)
+            cbtn.setToolTip(tip)
+            cbtn.setStyleSheet("QPushButton{background:#22303a;color:#cde;border:1px solid #33506a;"
+                               "border-radius:6px;padding:8px;font-size:12px;font-weight:bold;}"
+                               "QPushButton:hover{background:#2b3d4a;}")
+            cbtn.clicked.connect(lambda _c=False, b=cbtn, d=det: self._copy_match_record(b, d))
+            crow.addWidget(cbtn)
+        root.addLayout(crow)
         btn = QPushButton("닫기")
         btn.setStyleSheet("QPushButton{background:#2a2a2a;color:#ccc;border:none;"
                           "border-radius:6px;padding:8px;font-size:12px;}"

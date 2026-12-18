@@ -1640,6 +1640,26 @@ def _migrate_assistants():
         conn.close()
 
 
+def _migrate_youth_coaches():
+    """[2026-12-18 신설 — 유스 감독 1단계] 새 세계와 유스 감독이 없는 세이브에 가상 유스 자리마다 비선출 시작
+    유스 감독. 이미 유스 재임 기록이 있으면 아무것도 안 한다. _migrate_assistants 바로 뒤."""
+    conn = get_conn()
+    try:
+        import youth_coach
+        if not youth_coach.enabled():
+            return 0
+        r = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
+        year = int(r[0]) if (r and r[0]) else int(get_game_start_year())
+        n = youth_coach.seed_if_needed(conn, year, verbose=True)
+        conn.commit()
+        return n
+    except Exception as e:
+        print(f"[MIGRATE] 유스 감독 시작 생성 건너뜀: {e}")
+        return 0
+    finally:
+        conn.close()
+
+
 def _migrate_orphan_assistants():
     """[2026-12 버그 수정] 새 게임 시작(reset_game_data)이 감독을 지우고 다시 만들면서 수석 재임
     (team_assistants)은 남겨, 재임이 managers에 없는 사람을 가리키는 세이브가 생겼다 — 그 시즌은 모든
@@ -1803,7 +1823,9 @@ def seed_manager_nationality(conn, country, job_level, salt, key, p_dom, weight_
 # NOT_ASSISTANT_SQL로 뺀다. 기존 상태('club'·'free'·'nation'·'u23'·'retired')를 양(+)으로 거르는
 # 질의는 원래 이 상태들을 안 잡으므로 손댈 필요가 없다.
 ASSISTANT_STATUSES = ("assistant", "asst_free", "asst_retired")
-_ASST_IN = "('assistant','asst_free','asst_retired')"
+# [2026-12-18 유스 감독 1단계] 유스 감독('youth'·'youth_free'·'youth_retired')도 감독이 아니다 — 같은 조각으로 뺀다.
+YOUTH_STATUSES = ("youth", "youth_free", "youth_retired")
+_ASST_IN = "('assistant','asst_free','asst_retired','youth','youth_free','youth_retired')"
 
 
 def not_assistant_sql(alias=""):
@@ -4256,6 +4278,9 @@ def init_db(load=True):
                  ON team_assistants(country_id, job_kind, end_year)""")
     c.execute("""CREATE INDEX IF NOT EXISTS idx_team_asst_manager
                  ON team_assistants(manager_id, start_year)""")
+    # [2026-12-18 유스 감독 1단계] 유스 감독 재임·자리 구조(youth_coach.ensure_tables — 정의는 그 파일 한 곳).
+    import youth_coach as _yc_schema
+    _yc_schema.ensure_tables(c)
     # [2026-09 신설 — ③-d] 대표팀 감독 재임 이력 + 목표 스냅샷.
     # 정의는 파일 상단 _NAT_MGR_COLS / _NAT_OBJ_COLS 한 곳에만 있다.
     c.execute(f"""CREATE TABLE IF NOT EXISTS national_team_managers(
@@ -5595,6 +5620,8 @@ def init_db(load=True):
     "ALTER TABLE team_assistants ADD COLUMN under_manager_id INTEGER DEFAULT NULL",
     # [2026-12 D안] 시작 세계에 배치한 비선출 수석 표시(1) — 자리를 잃으면 수석 재취업 후보에서 빠진다.
     "ALTER TABLE managers ADD COLUMN asst_seed INTEGER DEFAULT 0",
+    # [2026-12-18 유스 감독 1단계] 시작 세계에 배치한 비선출 유스 감독 표시(1) — 무직이 되면 재취업 후보에서 빠진다.
+    "ALTER TABLE managers ADD COLUMN youth_seed INTEGER DEFAULT 0",
     ] + et_score_migrations() + two_leg_migrations() + military_migrations() + _oly_migrations() + _card_rule_migrations() + _real_stats_migrations() + _club_goal_migrations() + _nat_eval_migrations():
         # [정리] bare except → sqlite3.OperationalError로 좁힘.
         # (ALTER TABLE 재실행 시 "duplicate column" 등 예상된 실패만 무시하고,
@@ -6192,6 +6219,7 @@ def init_db(load=True):
     _migrate_manager_tier_scale_v1()   # [2026-10] 부수 배수 6~8부 분리 — 무직 감독 자리 수준 1회 옮김
     _migrate_orphan_assistants()   # [2026-12] 없는 사람을 가리키는 수석 재임 정리(새 게임 감독 재생성 버그로 생긴 것) — 아래 시드보다 먼저
     _migrate_assistants()   # [2026-12] 수석코치 — 수석이 하나도 없으면 감독 자리마다 비선출 수석 1명(1회, 감독 능력 채움 뒤)
+    _migrate_youth_coaches()   # [2026-12-18] 유스 감독 — 없으면 가상 유스 자리마다 비선출 시작 유스 감독(1회)
     _migrate_backfill_career_years()  # career_years 컬럼 1회성 백필 (아래 참고)
     _migrate_backfill_award_kind_competition()  # 개인상 award_kind/competition 1회성 백필 (아래 참고)
     _migrate_sia_unique_country()   # [2026-11] 개인상 중복 판정에 나라 포함 — 같은 이름 대회 상 누락 (1회성, 아래 참고)
@@ -8806,6 +8834,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               # 재임 기록만 남으면, 아래 _migrate_assistants가 "이미 있음"으로 보고 건너뛰어
               # 새 게임 시작 시즌 수석이 전부 없는 감독을 가리켰다(전 팀 수석 공석으로 보임).
               "team_assistants",
+              # [2026-12-18 유스 감독] 유스 재임·자리 구조도 같은 함정(자리 구조는 새 세계 시점에 다시 정한다).
+              "youth_coach_links", "youth_seat_plan",
               # [2026-10] 사용자 감독 팀 선발 선택 — team_id 재사용 함정 동일.
               "user_team_plans",
               # [2026-10] 구단 구매 — 소유·예산·예산 기록도 같은 함정.
@@ -9141,6 +9171,11 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         _migrate_assistants()
     except Exception as _e:
         print(f"[RESET] 수석코치 생성 실패(계속 진행): {_e}")
+    # [2026-12-18 유스 감독] 가상 유스 자리마다 시작 유스 감독 — 수석 뒤(init_db와 같은 순서).
+    try:
+        _migrate_youth_coaches()
+    except Exception as _e:
+        print(f"[RESET] 유스 감독 생성 실패(계속 진행): {_e}")
     # [2026-10] 새 월드는 처음부터 새 기준(대표팀 = 베스트11)으로 만들었다 — 대표팀
     # 감독 능력 재산정(_migrate_national_manager_ability_v2)이 다시 돌지 않게 표시.
     try:
@@ -10093,12 +10128,35 @@ def rescale_ai_player_to_target_ovr(player_id, target_ovr, conn=None, user_initi
              new_stats["positioning"], new_stats["setpiece"], new_stats["mental"],
              new_stats["confidence"], new_stats["leadership"],
              new_stats["concentration"], new_ovr) + _lock_params + _peak_params + _potential_params + (player_id,))
+        if user_initiated:
+            _refresh_stat_snapshot_now(conn, player_id)
         if own:
             conn.commit()
         return (delta, before_ovr, new_ovr)
     finally:
         if own:
             conn.close()
+
+
+def _refresh_stat_snapshot_now(conn, player_id):
+    """[2026-12-18 신민용 리포트: "2000년 1주차에 OVR을 바꿨는데 게임 모드엔 2001·2002년부터 적용되는 것 같다"]
+    게임 모드가 읽는 그 해 능력치 기록(hist.team_season_player_stats)은 시즌 시작·43주차·오프시즌에만 다시 찍혀서,
+    시즌 중에 직접 바꾼 OVR은 그해 43주차가 지나야 반영됐다. 사용자가 직접 바꿀 때만, 올해 행이 이미 있으면 지금 값으로
+    바로 바꾼다(게임 로직은 이 표를 읽지 않는다 — 기록·게임 모드 표시 전용). 실패해도 OVR 변경 자체는 그대로."""
+    try:
+        yr = conn.execute("SELECT current_year FROM season_state LIMIT 1").fetchone()
+        if not yr:
+            return
+        history_drain()
+        if not conn.execute("SELECT 1 FROM hist.team_season_player_stats WHERE year=? AND player_id=?",
+                            (yr[0], player_id)).fetchone():
+            return
+        from ai_lifecycle import _STAT_SNAP_SQL
+        r = conn.execute(f"SELECT {_STAT_SNAP_SQL} FROM ai_players WHERE id=?", (player_id,)).fetchone()
+        if r:
+            history_enqueue("team_season_player_stats", [(yr[0], player_id, r[0])])
+    except Exception as _e:
+        print(f"[게임 모드] 그 해 능력치 기록 갱신 실패(건너뜀): {_e}", flush=True)
 
 
 def rescale_teams_to_target_ovr_batch(jobs, conn=None):

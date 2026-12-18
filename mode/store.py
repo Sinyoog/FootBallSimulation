@@ -19,6 +19,7 @@ import os
 VERSION = 1
 FILE_NAME = "game_mode_state.json"
 PRESET_FILE = "game_mode_presets.json"
+TEAMS_FILE = "game_mode_teams.json"      # [2026-12-18] 나만의 팀(custom_team.py) — {"version": 1, "teams": [...]}
 # [2026-12-18] 새 게임(clear_state)마다 1씩 는다 — 그때 열려 있던 게임 모드 창이 이전 세계 팀을 다시 저장하지 못하게
 # 창이 만들어질 때 값과 비교한다(ui/game_mode_window).
 world_no = 0
@@ -92,11 +93,39 @@ def save_presets(modes):
     return _write_json(preset_path(), {"version": VERSION, "modes": modes})
 
 
+def teams_path():
+    return os.path.join(os.path.dirname(state_path()), TEAMS_FILE)
+
+
+def load_teams():
+    """저장한 나만의 팀 목록 — 모든 모드가 같이 쓴다. 없거나 못 읽으면 []."""
+    p = teams_path()
+    if not os.path.exists(p):
+        return []
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("version") != VERSION:
+            return []
+        from constants import FORMATION_SLOTS
+        return [t for t in d.get("teams") or [] if isinstance(t, dict) and t.get("id") and t.get("name")
+                and t.get("formation") in FORMATION_SLOTS and isinstance(t.get("bench"), list)
+                and isinstance(t.get("lineup"), list) and len(t["lineup"]) == 11]
+    except Exception as e:
+        print(f"[게임 모드] 저장한 팀 파일을 읽지 못했습니다: {e}", flush=True)
+        return []
+
+
+def save_teams(teams):
+    return _write_json(teams_path(), {"version": VERSION, "teams": teams})
+
+
 def clear_state():
-    """새 게임 — 저장 파일 삭제(진행 상태 + 이름 붙여 저장한 구성)."""
+    """새 게임 — 저장 파일 삭제(진행 상태 + 이름 붙여 저장한 구성 + 나만의 팀: 모두 이전 세계의 선수라서)."""
     global world_no
     world_no += 1
-    for p in (state_path(), state_path() + ".tmp", preset_path(), preset_path() + ".tmp"):
+    for p in (state_path(), state_path() + ".tmp", preset_path(), preset_path() + ".tmp",
+              teams_path(), teams_path() + ".tmp"):
         try:
             if os.path.exists(p):
                 os.remove(p)

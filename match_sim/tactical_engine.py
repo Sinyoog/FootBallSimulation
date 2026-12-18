@@ -996,7 +996,7 @@ def _build_player_ratings(lineup, player_stats, gf, ga, gk, rng, slot_labels=Non
         if off_min is None:
             off_min = _tot
         out.append(_entry(p, ap.get("slot") or p.get("position", "CM"),
-                          False, max(0, off_min - on_min), False, on_min, off_min))
+                          bool(ap.get("gk")), max(0, off_min - on_min), False, on_min, off_min))   # gk: 부상으로 바뀐 골키퍼
     return out
 
 
@@ -1406,6 +1406,8 @@ def simulate_tactical_match(home_lineup, away_lineup, home_boost=0.0, away_boost
                     "in_id": best_in.get("id"), "in_name": best_in.get("name"),
                     "reason": ("tired" if tired else (want or "quality")),
                     "extra_time": bool(is_extra),
+                    # [2026-12-18] 교체 표시용 등록 포지션(기록만 — match_events.sub_reason_key)
+                    "in_pos": best_in.get("position"), "out_pos": out_p.get("position"),
                 })
                 plog.append({"min": float(minute), "team": sk, "zone": "mid", "lane": "C",
                              "outcome": "sub", "me": False, "text": None,
@@ -2349,7 +2351,7 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
       None이면 예전과 비트 단위로 같다. 결과는 sim["rotation"] = {"home": 정보, "away": 정보}(검증·기록용, DB 저장 없음)."""
     from team_plan import build_team_plan
     from constants import FORMATION_SLOTS
-    from match_sim.chain_engine import simulate_chain_match
+    from match_sim.match_recorder import simulate_chain_match   # [2026-12-18] 엔진 그대로 + 경기 상세용 기록
     # [2026-12-12 B] 내가 선발인 AI 팀은 아래 rotation_my_start_lineup이 선발·벤치를 다시 정한다 — 그 팀의
     #   build_team_plan에서는 로테이션을 계산하지 않는다(버려질 계산 — 경기당 연산 절약, 결과는 같다).
     _skip_rot = None
@@ -2470,7 +2472,7 @@ def simulate_my_intl_match(home_lineup, away_lineup, home_formation, away_format
     · 이 함수와 체인 엔진은 DB에 아무것도 쓰지 않는다 — 호출부가 실패 시 옛 경로로 그대로 돌아갈 수 있다.
     반환: simulate_chain_match 결과 + sim["me"](_me_summary)."""
     from constants import FORMATION_SLOTS
-    from match_sim.chain_engine import simulate_chain_match
+    from match_sim.match_recorder import simulate_chain_match   # [2026-12-18] 엔진 그대로 + 경기 상세용 기록
     home_lineup, away_lineup = list(home_lineup), list(away_lineup)
     home_bench, away_bench = list(home_bench or []), list(away_bench or [])
     pmods = None
@@ -2534,6 +2536,13 @@ def _me_summary(sim, me, my_side):
     recs = []
     for r in sim.get("possession_log") or []:
         o, t = r.get("outcome"), r.get("team")
+        if o == "goal" and r.get("own_goal"):     # [2026-12-18] 자책골 — scorer_id는 수비 팀 선수
+            if t == my_side and r.get("shooter_id") == me_id:
+                out["shots"] += 1
+                recs.append(("og_forced", r))
+            elif t == opp:
+                recs.append(("own_goal", r) if r.get("scorer_id") == me_id else ("conceded", r))
+            continue
         if t == my_side and o in ("goal", "save", "shot_off", "blocked") and \
                 (r.get("scorer_id") == me_id or r.get("shooter_id") == me_id):
             out["shots"] += 1

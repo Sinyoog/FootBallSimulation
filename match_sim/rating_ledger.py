@@ -74,6 +74,7 @@ W = {
     "aerial_lost":     (-0.02, -0.02, -0.02, -0.02),
     "foul":            (-0.05, -0.05, -0.05, -0.05),
     "pk_conceded":     (-0.40, -0.40, -0.40, -0.40),
+    "own_goal":        (-0.80, -0.80, -0.80, -0.80),   # [2026-12-18] 자책골을 넣은 선수
     "yellow":          (-0.30, -0.30, -0.30, -0.30),
     "red":             (-0.60, -0.60, -0.60, -0.60),   # 기본 몫 — 일찍 퇴장한 만큼 RED_EARLY가 더 붙는다
     "after_red":       (-0.18, -0.18, -0.18, -0.18),   # [2026-11] 퇴장 뒤 팀 실점 1개당(퇴장 선수 본인)
@@ -194,8 +195,13 @@ def compute(plog, pass_log, appear, total_minutes, score):
         sk = x.get("team")
         if o == "goal":
             sc = x.get("scorer_id")
-            add(m, sc, "goal_pk" if x.get("kind") == "pk" else "goal")
-            add(m, x.get("assist_id"), "assist")
+            if x.get("own_goal"):                 # [2026-12-18] 자책골 — 슈터·패스한 선수는 슈팅·키패스만큼만
+                add(m, sc, "own_goal")
+                add(m, x.get("shooter_id"), "shot_on")
+                add(m, x.get("key_pass_id"), "key_pass")
+            else:
+                add(m, sc, "goal_pk" if x.get("kind") == "pk" else "goal")
+                add(m, x.get("assist_id"), "assist")
             for k in on_pitch(sk, m):
                 if k != sc:
                     add(m, k, "team_goal")
