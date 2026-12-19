@@ -20,7 +20,7 @@ DAYS = int(sys.argv[1]) if len(sys.argv) > 1 else 370
 OUT = os.path.join(ROOT, "qa_runs", "user_manager_qa")
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT)
-shutil.copy(os.path.join(ROOT, "game.db"), os.path.join(OUT, "game.db"))
+shutil.copy(os.path.join(ROOT, "DB", "game.db"), os.path.join(OUT, "game.db"))
 sys.path.insert(0, ROOT)
 os.chdir(OUT)
 import database

@@ -69,7 +69,7 @@ def run(n_seasons: int, seed: int = 12345, restriction=None,
         # src_db가 없으면 스크립트 옆의 game.db를 seed 템플릿으로 쓴다
         # (원본은 읽기만 하고 복사본만 건드린다 — 실제 세이브 보호).
         if src_db is None:
-            _default_seed = os.path.join(_SCRIPT_DIR, "game.db")
+            _default_seed = os.path.join(_SCRIPT_DIR, "DB", "game.db")
             src_db = _default_seed if os.path.exists(_default_seed) else None
         db_path = os.path.join(out_dir, "headless.db")
         if src_db and os.path.exists(src_db):

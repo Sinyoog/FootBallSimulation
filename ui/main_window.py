@@ -121,6 +121,16 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1280, 720)
         self.setStyleSheet(STYLE)
         self._build()
+        # [2026-12-19 가문 7단계] 가족 기능 이전 세이브도 불러오자마자 가족 상자가 보이게 — 플레이어 가족 행이
+        # 없으면 한 번 만든다(가족 표에만 기록, AI 세계·게임 난수 무관. 새 게임은 이미 있어 아무것도 안 함).
+        try:
+            import family as _family
+            from database import get_conn as _gc
+            _fc = _gc()
+            if _family.ensure_player_root(_fc) is not None:
+                _fc.commit()
+        except Exception as _fe:
+            print(f"[가문] 가족 행 확인 오류: {_fe}")
         self.refresh_all()
 
     # ── 빌드 ──────────────────────────────────────
@@ -226,6 +236,8 @@ class MainWindow(QMainWindow):
             c.setAlignment(Qt.AlignmentFlag.AlignCenter)
             if key == "nat":
                 c.setTextFormat(Qt.TextFormat.RichText)
+            if key == "assets":
+                c.installEventFilter(self)   # [2026-12-19] 쉬움 모드 재산 추가(_open_asset_cheat)
             g.addWidget(c)
             self._top_cells[key] = c
         lay.addWidget(self.top_grid)
@@ -353,6 +365,7 @@ class MainWindow(QMainWindow):
         # get_league_standings()가 매일 다시 도는 구조다(1.5~4.5ms 수준).
         self._refresh_aux_window("_standings_win")
         self._refresh_aux_window("_myteam_win")      # [2026-12] 우리팀 창도 매일(열려 있을 때만)
+        self._refresh_aux_window("_family_win")      # [2026-12-19 가문 7단계] 가족 창도(열려 있을 때만)
         # [2026-10 버그수정, 신민용 리포트: "1일 진행으로 했을 때 16강 진행하고 8강이 일정에
         # 뜨는데, 경기 일정에 16강 결과가 안 보이고 나중에 다 끝나야 적용돼 — 승강 플레이오프 등
         # 다른 토너먼트도 그렇고, 나갔다 들어오면 적용된다"] 원인: 하루씩 모드에선 일정 창을
@@ -436,6 +449,14 @@ class MainWindow(QMainWindow):
             "assets_k": "재산" if ko else "Assets", "assets": fmt_money(p.get("total_assets", 0)),
             "salary_k": "연봉" if ko else "Salary", "salary": fmt_money(p.get("salary", 0)),
         }
+        # [2026-12-19 신민용 요청] 쉬움 모드에서는 재산 칸을 파란색으로 — 누르면 재산 추가 창
+        _ac = self._top_cells.get("assets")
+        if _ac is not None:
+            _easy = get_difficulty(p) == "easy"
+            self._asset_cheat_on = _easy
+            _ac.setStyleSheet("color:#4ea3ff;" if _easy else "")
+            _ac.setCursor(Qt.CursorShape.PointingHandCursor if _easy else Qt.CursorShape.ArrowCursor)
+            _ac.setToolTip("쉬움 모드: 누르면 재산을 추가할 수 있습니다" if _easy else "")
         for key, cell in self._top_cells.items():
             # 값이 비면(소속팀 없음 등) 설명 칸까지 같이 숨긴다
             base = key[:-2] if key.endswith("_k") else key
@@ -447,6 +468,94 @@ class MainWindow(QMainWindow):
                 sep.setVisible(show)
 
     # ── 액션 ──────────────────────────────────────
+
+    def eventFilter(self, obj, ev):
+        from PyQt6.QtCore import QEvent
+        if (ev.type() == QEvent.Type.MouseButtonRelease and getattr(self, "_asset_cheat_on", False)
+                and obj is getattr(self, "_top_cells", {}).get("assets")
+                and ev.button() == Qt.MouseButton.LeftButton):
+            self._open_asset_cheat()
+            return True
+        return super().eventFilter(obj, ev)
+
+    def _open_asset_cheat(self):
+        """[2026-12-19 신설, 신민용 요청] 쉬움 모드 전용 — 재산 추가 창. 금액 + 단위(만원·억원·조원·경원)를 넣으면
+        추가 후 재산을 미리 보여주고, 추가를 누르면 game_engine.add_assets_cheat로 더한다(쉬움이 아니면 거기서도 막힌다)."""
+        from PyQt6.QtWidgets import QDialog, QLineEdit, QComboBox, QMessageBox
+        from game_engine import add_assets_cheat, is_easy_mode, ASSET_CHEAT_MAX_K
+        p = get_player()
+        if not p or not is_easy_mode(p):
+            return
+        units = (("만원", 10 ** 4), ("억원", 10 ** 8), ("조원", 10 ** 12), ("경원", 10 ** 16))
+        dlg = QDialog(self)
+        dlg.setWindowTitle("재산 추가 (쉬움 모드)")
+        dlg.setMinimumWidth(360)
+        dlg.setStyleSheet("QDialog{background:#1e1e1e;} QLabel{color:#cccccc;font-size:12px;}"
+                          "QLineEdit,QComboBox{background:#2a2a2a;color:#ffffff;border:1px solid #444;"
+                          "border-radius:3px;padding:3px 6px;font-size:13px;}"
+                          "QPushButton{background:#2a2a2a;color:#cccccc;border:1px solid #444;border-radius:4px;"
+                          "padding:4px 14px;} QPushButton:hover{background:#383838;}"
+                          "QPushButton:disabled{color:#555555;}")
+        v = QVBoxLayout(dlg)
+        cur_k = int(p.get("total_assets", 0) or 0)
+        v.addWidget(QLabel(f"지금 재산: {fmt_money(cur_k)}"))
+        row = QHBoxLayout()
+        ed = QLineEdit()
+        ed.setPlaceholderText("더할 금액 (예: 100, 2.5)")
+        unit = QComboBox()
+        for name, _m in units:
+            unit.addItem(name)
+        unit.setCurrentIndex(1)
+        row.addWidget(ed, 1)
+        row.addWidget(unit)
+        v.addLayout(row)
+        preview = QLabel("")
+        preview.setStyleSheet("color:#4ea3ff;font-weight:bold;")
+        v.addWidget(preview)
+        brow = QHBoxLayout()
+        ok = QPushButton("추가")
+        no = QPushButton("취소")
+        brow.addStretch(1)
+        brow.addWidget(ok)
+        brow.addWidget(no)
+        v.addLayout(brow)
+        amt = [0]
+
+        def _upd(*_a):
+            txt = ed.text().strip().replace(",", "")
+            try:
+                val = float(txt) if txt else 0.0
+            except ValueError:
+                val = -1.0
+            if val != val or val in (float("inf"), float("-inf")):
+                val = -1.0
+            k = int(round(val * units[unit.currentIndex()][1] / 1000)) if val > 0 else 0
+            if val < 0:
+                preview.setText("숫자만 넣어 주세요")
+            elif k <= 0:
+                preview.setText("")
+            else:
+                new_k = min(cur_k + k, ASSET_CHEAT_MAX_K)
+                preview.setText(f"+{fmt_money(new_k - cur_k)}  →  추가 후 {fmt_money(new_k)}"
+                                + ("  (상한)" if cur_k + k > ASSET_CHEAT_MAX_K else ""))
+            amt[0] = k
+            ok.setEnabled(k > 0 and cur_k < ASSET_CHEAT_MAX_K)
+
+        ed.textChanged.connect(_upd)
+        unit.currentIndexChanged.connect(_upd)
+        ed.returnPressed.connect(lambda: ok.isEnabled() and dlg.accept())
+        ok.clicked.connect(dlg.accept)
+        no.clicked.connect(dlg.reject)
+        _upd()
+        res = dlg.exec()
+        dlg.deleteLater()
+        if res != QDialog.DialogCode.Accepted or amt[0] <= 0:
+            return
+        done, _added, info = add_assets_cheat(amt[0])
+        if not done:
+            QMessageBox.information(self, "재산 추가", str(info))
+            return
+        self.refresh_light(_sched=False)
 
     def _toggle_lang(self):
         self.lang = "en" if self.lang == "ko" else "ko"

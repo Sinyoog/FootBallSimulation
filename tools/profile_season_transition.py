@@ -59,7 +59,7 @@ def main():
     out_dir = os.path.abspath(os.path.join("qa_runs", f"profcustom_{ts}"))
     os.makedirs(out_dir, exist_ok=True)
 
-    src_db = os.path.join(SCRIPT_DIR, "game.db")
+    src_db = os.path.join(SCRIPT_DIR, "DB", "game.db")
     if not os.path.exists(src_db):
         print(f"[profiler] game.db를 찾을 수 없음: {src_db}")
         return

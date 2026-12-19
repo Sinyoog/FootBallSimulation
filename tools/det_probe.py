@@ -36,12 +36,12 @@ if os.path.exists(out_dir):
 os.makedirs(out_dir)
 
 db_path = os.path.join(out_dir, "headless.db")
-shutil.copy(os.path.join(SCRIPT_DIR, "game.db"), db_path)
+shutil.copy(os.path.join(SCRIPT_DIR, "DB", "game.db"), db_path)
 # [중요] history DB는 WAL 모드라 -wal/-shm 을 같이 복사하지 않으면
 # 아직 체크포인트되지 않은 커밋분(실측 50MB, 3만4천행)이 통째로 빠진
 # 사본으로 실행하게 된다 — 실행끼리는 일관되므로 재현성 판정 자체는
 # 유지되지만, "실제 세이브와 같은 입력"이 아니게 된다.
-_hist_src = os.path.join(SCRIPT_DIR, "game.history.db")
+_hist_src = os.path.join(SCRIPT_DIR, "DB", "game.history.db")
 if os.path.exists(_hist_src):
     for _sfx in ("", "-wal", "-shm"):
         if os.path.exists(_hist_src + _sfx):

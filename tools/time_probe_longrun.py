@@ -103,17 +103,17 @@ if os.path.exists(out_dir):
     shutil.rmtree(out_dir)
 os.makedirs(out_dir)
 db_path = os.path.join(out_dir, "headless.db")
-shutil.copy(os.path.join(SCRIPT_DIR, "game.db"), db_path)
+shutil.copy(os.path.join(SCRIPT_DIR, "DB", "game.db"), db_path)
 # [time_probe.py와 동일한 이유] history DB는 WAL 모드라 -wal/-shm을 같이
 # 복사하지 않으면 아직 체크포인트되지 않은 최근 커밋분이 빠진 사본이 된다.
-_hist_src = os.path.join(SCRIPT_DIR, "game.history.db")
+_hist_src = os.path.join(SCRIPT_DIR, "DB", "game.history.db")
 if os.path.exists(_hist_src):
     for _sfx in ("", "-wal", "-shm"):
         if os.path.exists(_hist_src + _sfx):
             shutil.copy(_hist_src + _sfx,
                         os.path.join(out_dir, "headless.history.db" + _sfx))
 
-log_path = os.path.join(SCRIPT_DIR, "live_sim.log")
+log_path = os.path.join(SCRIPT_DIR, "DB", "live_sim.log")   # [2026-12-19] 로그는 DB/ 폴더
 open(log_path, "w").close()   # 이번 실행분만 남기도록 비운다
 
 # [2026-09 신설, 진단용 — 신민용 요청: "Defender 실시간검사 영향을 보려면

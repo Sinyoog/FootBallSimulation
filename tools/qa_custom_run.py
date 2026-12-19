@@ -22,7 +22,7 @@ from affiliate_integrity import run_all_checks
 
 SEED = 12345
 N_SEASONS = int(sys.argv[1]) if len(sys.argv) > 1 else 15
-SRC_DB = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.abspath("game.db")
+SRC_DB = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.path.abspath(os.path.join("DB", "game.db"))
 
 _ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 out_dir = os.path.abspath(os.path.join("qa_runs", f"custom_n{N_SEASONS}_{_ts}"))

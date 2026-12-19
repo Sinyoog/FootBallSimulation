@@ -706,6 +706,32 @@ class CenterPanel(QWidget):
         self.preview_side_lay = QVBoxLayout(self.preview_side)
         self.preview_side_lay.setContentsMargins(0, 0, 0, 0)
         self.preview_side_lay.setSpacing(6)
+        # [2026-12-19 가문 6단계] 가족 상자 — 가계도 간단보기(나·자녀·손주) + 결혼하기·자녀 갖기·그만 낳기.
+        # 높이는 예상 변화 표와 같게(아래 일정·버튼 줄이 밀리지 않게). 남는 폭은 전부 쓴다.
+        # [2026-12-19] 가족 상자(왼쪽 3) + 내 구단 상자(오른쪽 2)를 같은 줄에 — 내 구단은 아직 자리만(ui/owner_box.py).
+        _side_row = QHBoxLayout()
+        _side_row.setContentsMargins(0, 0, 0, 0)
+        _side_row.setSpacing(6)
+        try:
+            from family.ui_box import FamilyBox
+            self.family_box = FamilyBox(self, height_ref=pvbox)
+            self.family_box.tree_clicked.connect(self._open_family_window)
+            self.family_box.changed.connect(self._on_family_changed)
+            self.family_box.hide()
+            _side_row.addWidget(self.family_box, 3, Qt.AlignmentFlag.AlignTop)
+        except Exception as _fe:
+            print(f"[가문] 가족 상자 생성 오류: {_fe}")
+            self.family_box = None
+        try:
+            from ui.owner_box import OwnerBox
+            self.owner_box = OwnerBox(self, height_ref=pvbox)
+            self.owner_box.changed.connect(self._on_owner_changed)
+            self.owner_box.clicked.connect(self._open_owner_window)     # [2026-12-19] 누르면 내 구단 창
+            _side_row.addWidget(self.owner_box, 2, Qt.AlignmentFlag.AlignTop)
+        except Exception as _oe:
+            print(f"[구단주] 내 구단 상자 생성 오류: {_oe}")
+            self.owner_box = None
+        self.preview_side_lay.addLayout(_side_row)
         pv_row.addWidget(self.preview_side, 1)
         self.lay.addLayout(pv_row)
 
@@ -974,6 +1000,7 @@ class CenterPanel(QWidget):
         st = get_state()
         if not p or not st:
             return
+        self._refresh_family_box()      # [가문 6단계] 주간 진행·각종 처리 뒤 가족 상자 갱신
 
         # [2026-09 제거] 라이브 물리엔진을 없애면서(경기결정=tactical_engine,
         # 실측 0.002초) 프리페치 부트스트랩도 같이 제거했다 — 더는 미리
@@ -5198,6 +5225,112 @@ class CenterPanel(QWidget):
         dlg.deleteLater()
         if _retire_confirm == QDialog.DialogCode.Accepted:
             self._open_retire_window()
+
+    def _refresh_family_box(self):
+        """[가문 6단계] 가족 상자 다시 읽기 — 실패해도 메인 화면 갱신은 계속."""
+        ob = getattr(self, "owner_box", None)      # [2026-12-19] 내 구단 상자 — 대표 구단 순위(실시간)
+        if ob is not None:
+            try:
+                ob.refresh()
+            except Exception as e:
+                print(f"[구단주] 내 구단 상자 갱신 오류: {e}")
+        ow = getattr(self, "_owner_win", None)     # 내 구단 창이 열려 있으면 이번 시즌 순위·가격 줄도 같이
+        if ow is not None:
+            try:
+                ow.refresh_live()
+            except RuntimeError:
+                self._owner_win = None
+            except Exception as e:
+                print(f"[구단주] 내 구단 창 갱신 오류: {e}")
+        fb = getattr(self, "family_box", None)
+        if fb is None:
+            return
+        try:
+            fb.refresh()
+        except Exception as e:
+            print(f"[가문] 가족 상자 갱신 오류: {e}")
+
+    def _open_owner_window(self):
+        """[2026-12-19 신민용 요청] 내 구단 창 — 가족 창과 같은 방식(이미 열려 있으면 앞으로, 한 개만)."""
+        win = getattr(self, "_owner_win", None)
+        if win is not None:
+            try:
+                win.refresh()
+                win.raise_(); win.activateWindow()
+                return
+            except RuntimeError:
+                self._owner_win = None
+        from ui.owner_window import OwnerWindow
+        self._owner_win = OwnerWindow(self.window())
+
+        def _box_refresh(*_a):
+            ob = getattr(self, "owner_box", None)
+            if ob is not None:
+                ob.refresh()
+        self._owner_win.changed.connect(_box_refresh)
+
+        def _clear_owner(*_a):
+            self._owner_win = None
+        self._owner_win.finished.connect(_clear_owner)
+        self._owner_win.show()
+
+    def _on_owner_changed(self):
+        """[2026-12-19] 구단을 사거나 판 뒤 — 상단 재산 칸·선수 패널(총자산)을 다시 읽는다(내 구단 창도 목록 다시)."""
+        ow = getattr(self, "_owner_win", None)
+        if ow is not None:
+            try:
+                ow.refresh()
+            except RuntimeError:
+                self._owner_win = None
+        try:
+            w = self.window()
+            if hasattr(w, "refresh_light"):
+                w.refresh_light(_sched=False)
+        except Exception as e:
+            print(f"[구단주] 화면 갱신 오류: {e}")
+
+    def _on_family_changed(self):
+        """결혼·출산·그만 낳기 뒤 — 가족 창이 열려 있으면 같이 갱신(7단계), 능력치 변화는 출산(41주) 때라 여기선 없음."""
+        win = getattr(self, "_family_win", None)
+        if win is not None:
+            try:
+                win.refresh()
+            except Exception:
+                self._family_win = None
+
+    def _open_family_window(self):
+        """[가문 6·7단계] 가족 창 — 은퇴 창(_retire_win)과 같은 방식(이미 열려 있으면 앞으로, 한 개만)."""
+        win = getattr(self, "_family_win", None)
+        if win is not None:
+            try:
+                win.raise_(); win.activateWindow()
+                return
+            except RuntimeError:
+                self._family_win = None
+        # [가문 7단계] 가족 창 — 가계도 + 구성원 카드 + 이름 변경. 닫히면 핸들을 비운다.
+        from family.window import FamilyWindow
+        self._family_win = FamilyWindow(self.window())
+        self._family_win.changed.connect(self._refresh_family_box)
+        self._family_win.open_record.connect(self._open_world_record)
+
+        def _clear_family(*_a):
+            self._family_win = None
+        self._family_win.finished.connect(_clear_family)
+        self._family_win.show()
+
+    def _open_world_record(self, kind, rid):
+        """[2026-12-19 신민용 요청] 가족 창 '세계 축구 기록실 가기' — 기록실 창은 하나만(이미 열려 있으면 그 창을 쓴다),
+        선수 검색/지도자 검색 탭에서 그 사람을 검색한 결과와 상세를 연다."""
+        self._do_world_browser()
+        w = getattr(self, "_world_win", None)
+        if w is None:
+            return
+        if kind == "manager":
+            w.open_search_manager(rid)
+        else:
+            w.open_search_player(rid)
+        w.raise_()
+        w.activateWindow()
 
     def _open_retire_window(self):
         """은퇴 확정 후 은퇴 창을 연다. [2026-10] 복무 중 예약한 은퇴가 제대 때 실행될 때도

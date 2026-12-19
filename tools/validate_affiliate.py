@@ -22,7 +22,7 @@ for cname, tiers in LEAGUE_DATA.items():
 
 # id 매핑 (game.db 없을 수 있으니 이름 기준으로만 우선 검증, id는 참고용)
 try:
-    conn = sqlite3.connect('game.db')
+    conn = sqlite3.connect('DB/game.db')
     c = conn.cursor()
     c.execute("SELECT id, name FROM countries")
     name_to_id = {name: cid for cid, name in c.fetchall()}

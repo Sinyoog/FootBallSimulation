@@ -92,7 +92,7 @@ def run(n_seasons=3, out_root=None, seed=12345):
     out_dir = os.path.abspath(os.path.join(out_root or "qa_runs", f"gk0_n{n_seasons}_{ts}"))
     os.makedirs(out_dir, exist_ok=True)
     db_path = os.path.join(out_dir, "run.db")
-    shutil.copy(os.path.join(_ROOT, "game.db"), db_path)
+    shutil.copy(os.path.join(_ROOT, "DB", "game.db"), db_path)
     os.chdir(out_dir)
     database.DB_PATH = db_path
     database.init_db()

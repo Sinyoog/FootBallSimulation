@@ -49,7 +49,7 @@ def snapshot(label):
     print(f"[RNG-PROBE] {label}: total={total()} detail={dict(_counters)}")
 
 
-db_path = sys.argv[1] if len(sys.argv) > 1 else "game.db"
+db_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join("DB", "game.db")
 seasons = int(sys.argv[2]) if len(sys.argv) > 2 else 1
 
 import database

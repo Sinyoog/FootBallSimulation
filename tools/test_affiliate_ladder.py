@@ -42,7 +42,7 @@ YEAR = 2000
 def _boot(switch=True):
     tmp = tempfile.mkdtemp(prefix="affl_")
     for f in ("game.db", "game.history.db"):
-        src = os.path.join(DATA_ROOT, f)
+        src = os.path.join(DATA_ROOT, "DB", f)
         if os.path.exists(src):
             shutil.copy(src, os.path.join(tmp, f))
     os.chdir(tmp)

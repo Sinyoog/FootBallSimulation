@@ -30,7 +30,7 @@ def check(name, cond, detail=""):
 
 
 TMP = tempfile.mkdtemp(prefix="sstat_")
-shutil.copy(os.path.join(_path.ROOT, "game.db"), os.path.join(TMP, "game.db"))
+shutil.copy(os.path.join(_path.ROOT, "DB", "game.db"), os.path.join(TMP, "game.db"))
 os.chdir(TMP)
 import constants as C
 import database as DB

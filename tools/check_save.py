@@ -7,7 +7,7 @@ import _path  # noqa: F401  (tools/ 에서 루트 모듈을 import 하기 위한
 import os, sqlite3, sys
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DB   = os.path.join(BASE, "game.db")
+DB   = os.path.join(BASE, "DB", "game.db")
 
 def main():
     print("=" * 46)

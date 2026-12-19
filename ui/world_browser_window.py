@@ -2553,6 +2553,14 @@ def open_ai_rename_dialog(parent, player_id):
     """
     current = get_ai_player_custom_name(player_id)
     code = ai_player_code(player_id)
+    # [2026-12-19] 플레이어 가문 사람이면 비웠을 때 돌아갈 이름은 AI 코드가 아니라 가족 코드(FAMILY01)
+    try:
+        from database import family_default_name as _fdn
+        _fam = _fdn(player_id=player_id)
+    except Exception:
+        _fam = None
+    if _fam and current == _fam:
+        current = ""                     # 기본 이름 그대로면 칸을 비워 둔다(자리표시에 보임)
 
     dlg = QDialog(parent)
     dlg.setWindowTitle("선수 이름 변경")
@@ -2565,7 +2573,7 @@ def open_ai_rename_dialog(parent, player_id):
     v.addWidget(info_lbl)
 
     edit = QLineEdit(current or "")
-    edit.setPlaceholderText(f"비워두면 다시 \"{code}\"로 표시됩니다")
+    edit.setPlaceholderText(f"비워두면 다시 \"{_fam or code}\"로 표시됩니다")
     edit.setStyleSheet(
         "QLineEdit{background:#161616;color:#eee;font-size:13px;"
         "border:1px solid #333;border-radius:4px;padding:6px 8px;}"
@@ -3112,6 +3120,16 @@ def open_manager_rename_dialog(parent, manager):
     # [2026-10 선출 감독] 선수 출신이면 이름의 원본은 선수 쪽 — 비우면 선수 코드(AI…)로
     # 돌아가고, 저장하면 선수 시절 이름도 같이 바뀐다(database.set_manager_custom_name).
     code = manager.get("name_fallback") or mg_code
+    # [2026-12-19] 플레이어 가문 사람이면 비웠을 때 돌아갈 이름 = 가족 코드(FAMILY01)
+    try:
+        from database import family_default_name as _fdn
+        _fam = (_fdn(player_id=manager.get("from_player_id")) if manager.get("from_player_id")
+                else _fdn(manager_id=mid))
+    except Exception:
+        _fam = None
+    _cur = manager.get("custom_name") or ""
+    if _fam and _cur == _fam:
+        _cur = ""
     # [2026-12-14] 수석코치(role='assistant')도 같은 창 — 이름 저장 위치가 같다(managers 표의 사람).
     _who = (("유스 감독" if manager.get("coach_kind") == "youth" else "수석코치")
             if manager.get("role") == "assistant" else "감독")   # [2026-12-18] 유스 감독도 같은 창
@@ -3127,8 +3145,8 @@ def open_manager_rename_dialog(parent, manager):
         info_lbl = QLabel(f"식별코드: {code}\n이 {_who}에게 부를 이름을 지어주세요.")
     info_lbl.setStyleSheet("color:#888;font-size:11px;")
     v.addWidget(info_lbl)
-    edit = QLineEdit(manager.get("custom_name") or "")
-    edit.setPlaceholderText(f"비워두면 다시 \"{code}\"로 표시됩니다")
+    edit = QLineEdit(_cur)
+    edit.setPlaceholderText(f"비워두면 다시 \"{_fam or code}\"로 표시됩니다")
     edit.setStyleSheet(
         "QLineEdit{background:#161616;color:#eee;font-size:13px;"
         "border:1px solid #333;border-radius:4px;padding:6px 8px;}"
@@ -3156,7 +3174,7 @@ def open_manager_rename_dialog(parent, manager):
         return None
     set_manager_custom_name(mid, _new_text)
     _manager_edit_to_game_mode(mid)
-    return _new_text or code
+    return _new_text or _fam or code
 
 
 def open_manager_nationality_dialog(parent, manager):
@@ -6333,7 +6351,7 @@ class WorldBrowserWindow(QDialog):
         """[2026-08 신설] _team_row_widget과 동일한 칸 구성(팀명/등급/국가/
         소속리그)을 QWidget 없이 그릴 수 있는 스펙으로 표현."""
         return [
-            {"text": tm["name"], "width": self._NAME_COL_W, "color": "#eee", "bold": True},
+            {"text": tm.get("display_name") or tm["name"], "width": self._NAME_COL_W, "color": "#eee", "bold": True},
             {"text": f"{tm['grade']}급", "width": self._GRADE_COL_W,
              "color": _GRADE_COLORS.get(tm["grade"], "#888888"),
              "size": 11, "bold": True, "align": Qt.AlignmentFlag.AlignCenter},
@@ -6695,7 +6713,13 @@ class WorldBrowserWindow(QDialog):
         team_id 기준으로 바로 부를 수 있게 분리했다 — TournamentDetailDialog
         (대회 상세 팝업)에서 팀명 칸을 클릭하면 이 메서드를 통해 "팀 검색"
         탭으로 전환하고 그 팀 상세를 띄운다(open_team_by_id 참고)."""
-        self.team_detail_title.setText(f"📋 {tname}  역대 기록")
+        try:                                   # [2026-12-19] 구단주가 바꾼 이름이면 그 이름(원래 이름은 괄호)
+            import club_owner as _CO
+            _disp = _CO.display_team_name(tid, "")
+        except Exception:
+            _disp = ""
+        self.team_detail_title.setText(f"📋 {_disp}  ({tname})  역대 기록" if _disp and _disp != tname
+                                       else f"📋 {tname}  역대 기록")
         self._team_records_target = (tid, tname)   # [2026-11-22] "클럽 기록" 버튼이 여는 팀
         self.team_records_btn.setEnabled(True)
 
@@ -9693,6 +9717,71 @@ class WorldBrowserWindow(QDialog):
             self.tabs.setCurrentIndex(self._manager_search_tab_idx)
         if hasattr(self, "manager_year_tbl"):
             self._show_manager_detail(manager_id)
+
+    # ── [2026-12-19 신설, 신민용 요청: 가족 창 "세계 축구 기록실 가기"] ──────────────────────────────
+    # 검색 탭에서 그 사람을 검색한 결과(목록 한 줄)와 상세를 같이 보여준다. 필터는 초기화한 뒤
+    # 현역/은퇴(선수)·지금 신분(지도자)만 맞추고, 검색칸에는 식별코드(나는 내 이름)를 넣는다.
+    def open_search_player(self, player_id):
+        if self._player_search_tab_idx is not None:
+            self.tabs.setCurrentIndex(self._player_search_tab_idx)
+        if not hasattr(self, "player_search_box"):
+            self.open_to_player(player_id)
+            return
+        pid = int(player_id)
+        if pid == wb.MY_PLAYER_ID:
+            row = wb._my_player_search_row() or {}
+            text, retired = (row.get("name") or ""), False
+        else:
+            text, retired = ai_player_code(pid), bool(wb.is_ai_player_retired(pid))
+        self._player_filter_debounce.stop()
+        for b in (self.player_status_active_btn, self.player_status_retired_btn):
+            b.blockSignals(True)
+        self._on_player_filter_reset()                 # 필터 초기화(목록 한 번 다시 읽음)
+        (self.player_status_retired_btn if retired else self.player_status_active_btn).setChecked(True)
+        for b in (self.player_status_active_btn, self.player_status_retired_btn):
+            b.blockSignals(False)
+        self.player_managing_btn.setVisible(retired)
+        self.player_search_box.blockSignals(True)
+        self.player_search_box.setText(text)
+        self.player_search_box.blockSignals(False)
+        self._player_filter_debounce.stop()
+        self._refresh_player_list()
+        for i in range(self.player_list.count()):
+            it = self.player_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == pid:
+                self.player_list.setCurrentItem(it)
+                self.player_list.scrollToItem(it)
+                break
+        self._show_player_detail(pid)
+        self._fm_player_id = pid
+
+    def open_search_manager(self, manager_id):
+        if self._manager_search_tab_idx is not None:
+            self.tabs.setCurrentIndex(self._manager_search_tab_idx)
+        if not hasattr(self, "mgr_search_box"):
+            self.open_to_manager(manager_id)
+            return
+        from constants import ai_manager_code
+        mid = int(manager_id)
+        code = (wb.get_manager_brief(mid) or {}).get("code") or ai_manager_code(mid)
+        self._on_manager_filter_reset()
+        for cb in (self.mgr_role_combo, self.mgr_status_combo):
+            cb.blockSignals(True)
+        self._recent_manager_prepick(f"#{mid}")        # 지금 신분(감독·수석·유스 감독)·상태(현직·무직·은퇴)로
+        for cb in (self.mgr_role_combo, self.mgr_status_combo):
+            cb.blockSignals(False)
+        self.mgr_search_box.blockSignals(True)
+        self.mgr_search_box.setText(code)
+        self.mgr_search_box.blockSignals(False)
+        self._mgr_filter_debounce.stop()
+        self._refresh_manager_list()
+        for i in range(self.manager_list.count()):
+            it = self.manager_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == mid:
+                self.manager_list.setCurrentItem(it)
+                self.manager_list.scrollToItem(it)
+                break
+        self._show_manager_detail(mid)
 
     def _show_manager_detail(self, manager_id):
         data = wb.get_manager_career(manager_id)

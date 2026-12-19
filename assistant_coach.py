@@ -314,6 +314,13 @@ class MarketCtx:
                 self.by_nat.setdefault(r[1] or "", []).append(aid)
             self.stats.update({"youth_promo_aff": 0, "youth_promo_main": 0, "youth_promo_checked": 0,
                                "youth_hired_elsewhere": 0})
+        # [2026-12-19 가문 5단계] 가문 출신 유스 감독·수석은 만 30세가 되기 전에는 1군 감독이 되지 않는다(가문 출신만 —
+        # 일반 AI 규칙 그대로). 가족이 없으면 빈 집합이라 아래 판정·난수가 예전과 같다.
+        try:
+            from family.core import young_family_managers
+            self.fam_young = young_family_managers(conn, self.year)
+        except Exception:
+            self.fam_young = set()
 
     def try_promote(self, team_id, req, prestige):
         """그 팀 수석 내부 승격 — 승격하면 수석 manager_id, 아니면 None."""
@@ -322,6 +329,8 @@ class MarketCtx:
             return None
         aid, sy = got
         if aid in self.taken or self.year - sy < C.ASSISTANT_PROMO_MIN_YEARS:
+            return None
+        if aid in self.fam_young:           # [가문] 30세 전 1군 감독 승격 없음
             return None
         self.stats["promo_checked"] += 1
         ab = self.info[aid][0]
@@ -350,6 +359,8 @@ class MarketCtx:
         else:
             return None
         cands = [x for x in cands if x[0] not in self.taken and self.year - x[2] >= C.ASSISTANT_PROMO_MIN_YEARS]
+        if self.fam_young:                  # [가문] 30세 전 1군 감독 승격 없음(가족이 없으면 목록 그대로)
+            cands = [x for x in cands if x[0] not in self.fam_young]
         if not cands:
             return None
         aid = max(cands, key=lambda x: (self.info[x[0]][0], -x[0]))[0]
@@ -379,7 +390,7 @@ class MarketCtx:
         gap = C.ASSISTANT_MGR_PICK_MAX_GAP
         cands = [a for a in self.by_nat.get(nationality or "", ())
                  if a not in self.taken and self.info[a][2] != exclude_team
-                 and abs(self.info[a][0] - float(req)) <= gap]
+                 and abs(self.info[a][0] - float(req)) <= gap and a not in self.fam_young]
         if not cands:
             return None
         ws = [math.exp(-0.5 * ((self.info[a][0] - float(req)) / C.ASSISTANT_PICK_SIGMA) ** 2) for a in cands]

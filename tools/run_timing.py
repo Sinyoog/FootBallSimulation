@@ -15,7 +15,7 @@ for i in range(n):
     if not line:
         print("FAIL", r.stderr[-500:]); break
     out = json.loads(line[-1])
-    log = open(os.path.join(ROOT, "live_sim.log"), encoding="utf-8", errors="replace").read()
+    log = open(os.path.join(ROOT, "DB", "live_sim.log"), encoding="utf-8", errors="replace").read()
     def pick(key):
         hits = [l for l in log.splitlines() if key in l]
         return hits[-1].strip() if hits else ""

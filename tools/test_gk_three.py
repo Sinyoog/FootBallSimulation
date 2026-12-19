@@ -23,7 +23,7 @@ def check(name, cond, detail=""):
 
 
 TMP = tempfile.mkdtemp(prefix="gk3_")
-shutil.copy(os.path.join(_path.ROOT, "game.db"), os.path.join(TMP, "game.db"))
+shutil.copy(os.path.join(_path.ROOT, "DB", "game.db"), os.path.join(TMP, "game.db"))
 os.chdir(TMP)
 import constants as C
 C.set_world_squad_by_formation(True)

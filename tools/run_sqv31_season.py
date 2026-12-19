@@ -202,7 +202,7 @@ def table_hash(c):
 def main():
     tmp = tempfile.mkdtemp(prefix=f"sqv31run_{'on' if V3 else 'off'}_")
     for f in ("game.db", "game.history.db"):
-        shutil.copy(os.path.join(DATA_ROOT, f), os.path.join(tmp, f))
+        shutil.copy(os.path.join(DATA_ROOT, "DB", f), os.path.join(tmp, f))
     os.chdir(tmp)
     sys.path.insert(0, ROOT)
     import constants as C

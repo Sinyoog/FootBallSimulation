@@ -28,7 +28,7 @@ TEAM_FLOW_COLS = ("momentum_type", "momentum_seasons_left", "relegation_streak",
 
 
 def main():
-    src = os.path.join(ROOT, "game.db")
+    src = os.path.join(ROOT, "DB", "game.db")
     if not os.path.exists(src):
         print("[reset-qa] game.db가 없습니다 — 몇 시즌 진행한 세이브가 있어야 검사할 수 있습니다.")
         return 2
@@ -37,7 +37,7 @@ def main():
     os.makedirs(out_dir)
     shutil.copy(src, os.path.join(out_dir, "game.db"))
     for sfx in ("", "-wal", "-shm"):
-        h = os.path.join(ROOT, "game.history.db" + sfx)
+        h = os.path.join(ROOT, "DB", "game.history.db" + sfx)
         if os.path.exists(h):
             shutil.copy(h, os.path.join(out_dir, "game.history.db" + sfx))
     os.chdir(out_dir)

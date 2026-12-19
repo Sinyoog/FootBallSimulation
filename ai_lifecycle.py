@@ -1131,6 +1131,13 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
             import traceback as _tb_yr
             _CL.LOG["yr|error_pre_market"] += 1
             print(f"[VY-REFORM] 시장 전 처리 실패(계속 진행): {_e_yr}\n{_tb_yr.format_exc()}")
+    # [2026-12-19 가문] 유스에 못 간 18~21세 아들 — 이번 오프시즌 은퇴 대체 신인 1명과 1:1로 바꿔 성인 하부 리그로
+    #   (행 생성·삭제 없음 = 세계 인원 불변, 가족 전용 난수만). 유스 개편이 은퇴 대체 신인을 정리한 뒤라 남은 신인만 본다.
+    try:
+        from family import core as _FAM_SE
+        _FAM_SE.senior_entry(c, year)
+    except Exception as _e_fse:
+        print(f"[FAMILY] 성인 하부 리그 진입 실패(계속 진행): {_e_fse}")
     # [2026-10 주포·부포] 부포 획득(2시즌 연속 같은 비주포 슬롯 선발) — 이적시장·보충 목표표·다음 시즌
     # 역할 계산이 새 부포를 보도록 여기서. 스위치 OFF면 아무것도 읽거나 쓰지 않는다. 난수 미사용.
     try:
@@ -14982,6 +14989,15 @@ def _enforce_intl_breakout_caps(c, year):
     rows = c.execute(
         "SELECT id, nationality, ovr, ovr_user_locked, edited_original_ovr FROM ai_players "
         "WHERE ovr>=? AND nationality!=''", (_lowest_floor,)).fetchall()
+    # [2026-12-19 가문, 신민용 확정: "안걸리게 해줘 자식들 손자들 다"] 가족 표에 연결된 AI 선수(모든 세대 후손)는
+    #   국가 등급별 90+ 인원 정원 계산과 깎기에서 둘 다 뺀다 — 다른 선수들은 예전과 똑같이 그 나라 정원을 쓴다.
+    try:
+        from family import core as _FAM_CAP
+        _fam_ids = _FAM_CAP.family_player_ids(c)
+    except Exception:
+        _fam_ids = set()
+    if _fam_ids:
+        rows = [r for r in rows if r["id"] not in _fam_ids]
     if not rows:
         return
     by_nat: dict = {}
@@ -16438,6 +16454,11 @@ def _explayer_pool(c, year):
         ).fetchall()
     except Exception:
         return {}
+    try:                                   # [가문 5단계] 가문 출신 은퇴 선수 지휘 재능 배율(가족이 없으면 빈 표)
+        from family.core import refresh_explayer_mult
+        refresh_explayer_mult(c)
+    except Exception:
+        pass
     pool = {}
     for r in rows:
         pid, nat, age, ry, pk = int(r[0]), (r[1] or ""), r[2], r[3], int(r[4] or 0)
@@ -16545,6 +16566,12 @@ def _take_explayer(pool, nationality, rng, target=None, share=None, mix=None):
     if _sig and target is not None:
         import math
         ws = [max(_flo, math.exp(-0.5 * ((x[2] - float(target)) / float(_sig)) ** 2)) for x in lst]
+        try:                               # [가문 5단계] 가문 출신만 지휘 재능 배율 — 가문 출신이 없으면 그대로
+            from family.core import explayer_mult, _EXP_MULT
+            if _EXP_MULT:
+                ws = [w * explayer_mult(x[0]) for x, w in zip(lst, ws)]
+        except Exception:
+            pass
         u = rng.random() * sum(ws)
         i = len(lst) - 1
         for j, w in enumerate(ws):

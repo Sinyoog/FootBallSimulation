@@ -10,7 +10,7 @@ from PyQt6.QtGui import QColor
 
 from game_engine import get_league_standings, get_player, get_state
 from database import get_conn
-from ui.form_cells import FORM_HEAD, FORM_TIP, form_label, results_from_scores   # [2026-12-18] 최근 5경기
+from ui.form_cells import FORM_HEAD, FORM_TIP, form_label, results_from_scores, setup_form_column   # [2026-12-18] 최근 5경기
 
 STYLE = """
 QDialog { background:#1e1e1e; color:#ccc; }
@@ -633,6 +633,13 @@ class StandingsWindow(QDialog):
             self._tbl.deleteLater()
 
         rows = get_league_standings(self.league_id)
+        try:                                          # [2026-12-19] 구단주가 바꾼 구단 이름은 화면에서만 바꿔 보인다
+            import club_owner as _CO
+            _cn = _CO.display_team_names([r["id"] for r in rows])
+            if _cn:
+                rows = [dict(r, name=_cn.get(r["id"], r["name"])) for r in rows]
+        except Exception:
+            pass
         _st_t1 = _time_st.perf_counter()
         zone_colors = self._compute_zone_colors(rows)
         # [2026-12-18 신민용 요청: "순위표 우측 끝에 최근 5경기"] 마지막 칸 — ui.form_cells(게임 모드 순위표와 같은 표시)
@@ -646,6 +653,7 @@ class StandingsWindow(QDialog):
         # 팀명만 늘어나고 나머지는 내용에 맞게 고정
         tbl.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         tbl.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        setup_form_column(tbl, len(cols) - 1)   # [2026-12-19] 아이콘 5개가 잘리지 않게 고정 폭
         tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         tbl.setStyleSheet("""
             QTableWidget{background:#1e1e1e;color:#ccc;gridline-color:#2a2a2a;border:none;}

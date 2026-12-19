@@ -106,7 +106,7 @@ def run(db_path, only_cont=None, season=0, year=None, ladder_min=3):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default="game.db")
+    ap.add_argument("--db", default=os.path.join("DB", "game.db"))
     ap.add_argument("--cont", default=None)
     ap.add_argument("--season", type=int, default=0)
     ap.add_argument("--ladder-min", type=int, default=3)

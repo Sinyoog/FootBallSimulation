@@ -33,7 +33,7 @@ def run(n_seasons, tag="bugfix", out_root=None, seed=12345, src_db=None, extra_d
     out_dir = os.path.abspath(os.path.join(out_root or "qa_runs", f"{tag}_n{n_seasons}_{ts}"))
     os.makedirs(out_dir, exist_ok=True)
     db_path = os.path.join(out_dir, "run.db")
-    shutil.copy(src_db or os.path.join(_ROOT, "game.db"), db_path)
+    shutil.copy(src_db or os.path.join(_ROOT, "DB", "game.db"), db_path)
     os.chdir(out_dir)
     database.DB_PATH = db_path
     print(f"[qa] 출력 폴더: {out_dir}", flush=True)

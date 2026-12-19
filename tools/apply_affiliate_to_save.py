@@ -24,7 +24,7 @@ import _path  # noqa: F401  (tools/ 에서 루트 모듈을 import 하기 위한
 import sqlite3
 import os
 
-DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "game.db")
+DB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "DB", "game.db")
 
 if not os.path.exists(DB_PATH):
     print(f"game.db를 못 찾았어: {DB_PATH}")

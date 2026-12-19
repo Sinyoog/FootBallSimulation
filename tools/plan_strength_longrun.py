@@ -18,7 +18,7 @@ ROOT = _path.ROOT
 SEED, MODE, YEARS = int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
 OUT = os.path.abspath(os.path.join(sys.argv[1], f"e7_{MODE}_{SEED}"))
 shutil.rmtree(OUT, ignore_errors=True); os.makedirs(OUT)
-shutil.copy(os.path.join(ROOT, "game.db"), os.path.join(OUT, "game.db"))
+shutil.copy(os.path.join(ROOT, "DB", "game.db"), os.path.join(OUT, "game.db"))
 sys.path.insert(0, ROOT); os.chdir(OUT)
 import database
 database.DB_PATH = os.path.join(OUT, "game.db")

@@ -157,7 +157,10 @@ def search_teams(name_query=None, continent=None, country_id=None, grade=None, t
             conn.close()
             return []
 
-    q = ("SELECT t.id, t.name, l.id as league_id, l.name as league_name, l.tier, "
+    # [2026-12-19] display_name = 구단주가 바꾼 이름(없으면 원래 이름) — name은 원래 이름 그대로 둔다(연봉·명문 판정 등
+    # 이름으로 찾는 계산이 이 결과의 name을 쓰는 화면이 있어서). 이름 검색은 바꾼 이름으로도 찾힌다.
+    q = ("SELECT t.id, t.name, COALESCE(NULLIF(TRIM(tcn.custom_name), ''), t.name) as display_name, "
+         "l.id as league_id, l.name as league_name, l.tier, "
          "cn.id as country_id, cn.name as country, cn.flag as flag, cn.grade as cgrade, "
          "cn.continent as continent, "
          # [2026-08 수정, 신민용 리포트: "입단 화면엔 45.9인데 실제 들어가보면
@@ -174,7 +177,8 @@ def search_teams(name_query=None, continent=None, country_id=None, grade=None, t
             "(SELECT AVG(ovr) FROM (SELECT ovr FROM ai_players WHERE team_id=t.id "
             "ORDER BY ovr DESC LIMIT 11)) as avg_ovr ") +
          "FROM teams t JOIN leagues l ON t.league_id=l.id "
-         "JOIN countries cn ON l.country_id=cn.id WHERE 1=1")
+         "JOIN countries cn ON l.country_id=cn.id "
+         "LEFT JOIN team_custom_names tcn ON tcn.team_id=t.id WHERE 1=1")
     params = []
     # [2026-10 신민용 확정: "군대는 오직 대한민국 국민만, 오퍼든 입단이든 위에 뜨는 선택지로만
     # 입단 가능"] 직접 지원 화면(apply_window)은 군팀을 아예 목록에서 뺀다 — 입대는 오퍼 창
@@ -198,8 +202,8 @@ def search_teams(name_query=None, continent=None, country_id=None, grade=None, t
         params += grade_country_ids
     if name_query:
         like = f"%{name_query}%"
-        q += " AND (t.name LIKE ? OR l.name LIKE ? OR cn.name LIKE ?)"
-        params += [like, like, like]
+        q += " AND (t.name LIKE ? OR l.name LIKE ? OR cn.name LIKE ? OR tcn.custom_name LIKE ?)"
+        params += [like, like, like, like]
         # [2026-08 버그수정, 신민용 리포트: "등급 낮은 팀명은 안 뜬다 —
         # 예: FC 서울"] 이름 검색인데도 아래 RANDOM()+LIMIT 40이 그대로
         # 걸려있었다 — "FC"나 "서울" 같은 흔한 조각이 리그명/국가명에도
@@ -1227,17 +1231,19 @@ def search_ai_players(name_query=None, continent=None, country_id=None, nat_coun
             "cn.id as country_id, cn.name as country, cn.flag as flag, "
             "cn.grade as cgrade, cust.custom_name as custom_name "
             "FROM ai_players p "
-            "JOIN teams t ON p.team_id = t.id "
-            "JOIN leagues l ON t.league_id = l.id "
-            "JOIN countries cn ON l.country_id = cn.id "
+            # [2026-12-19, 신민용 요청: 가족 창 "세계 축구 기록실 가기"] 완전한 코드는 그 선수 하나를 특정하므로
+            # 리그 밖 가상 유스(U-18·U-21) 소속도 찾는다 — 예전엔 리그 조인에 걸려 빈 결과였다.
+            + _vy_join_sql(True) +
             "LEFT JOIN countries nc ON nc.name = p.nationality "
             "LEFT JOIN ai_player_custom_names cust ON cust.player_id = p.id "
             "WHERE p.id=?", (decoded_pid,)).fetchone()
-        conn.close()
         if not row:
+            conn.close()
             return []
         r = dict(row)
-        r["grade"] = get_league_grade(r["country"], r["cgrade"])
+        _label_virtual_youth_rows(conn, [r])
+        conn.close()
+        r["grade"] = get_league_grade(r["country"], r["cgrade"]) if r.get("country") else None
         _annotate_natteam([r])
         return [r]
 
@@ -14878,13 +14884,15 @@ def _finance_squad_salaries(conn, team_id, year, mode):
 
 
 def format_finance_money(v):
-    """만원 / 억 / 조, 소수점 2자리(신민용 확정: "1.42 이렇게 0.01F로").
+    """만원 / 억 / 조 / 경, 소수점 2자리(신민용 확정: "1.42 이렇게 0.01F로").
     내부 저장 단위는 천원이다(economy._calc_salary 주석 참고)."""
     if v is None:
         return "-"
     neg = v < 0
     v = abs(v)
-    if v >= 10 ** 9:            # 1조 = 1,000,000,000천원
+    if v >= 10 ** 13:           # [2026-12-19] 1경 = 10,000,000,000,000천원
+        s = f"{v / 10 ** 13:,.2f}경"
+    elif v >= 10 ** 9:          # 1조 = 1,000,000,000천원
         s = f"{v / 10 ** 9:.2f}조"
     elif v >= 10 ** 5:          # 1억 = 100,000천원
         s = f"{v / 10 ** 5:.2f}억"

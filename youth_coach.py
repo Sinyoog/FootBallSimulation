@@ -154,14 +154,24 @@ class _Req:
         return float(self.lv2ovr(self.level(parent, seat)))
 
 
-def _make_abilities(rng, crng, req, age):
-    """숨김 감독 능력·잠재력 = 신인 감독 식, 코치 능력 = 수석 B2 식(코치 전용 난수)."""
+def _make_abilities(rng, crng, req, age, coach_z=None):
+    """숨김 감독 능력·잠재력 = 신인 감독 식, 코치 능력 = 수석 B2 식(코치 전용 난수).
+    [2026-12 가문 5단계] coach_z(가문 지도자의 지휘 재능)가 있으면 두 재능 꼬리 추첨만 그 재능의 상위 확률로 정한다
+    (원래 난수는 같은 자리에서 뽑아 버린다). coach_z가 없으면 예전과 같다."""
     import manager_ability as mab
     import assistant_coach as AC
-    ab = mab._rookie_ability(rng, req)
+    if coach_z is None:
+        ab = mab._rookie_ability(rng, req)
+    else:
+        from family.core import rookie_ability_family
+        ab = rookie_ability_family(rng, req, coach_z)
     pot = mab._rookie_potential(rng, ab, age)
     raw = crng.gauss(AC.coach_center(req), C.ASSISTANT_COACH_B2_SD)
-    t = mab._pick_tier(crng, C.MANAGER_ROOKIE_TALENT_TIERS)
+    if coach_z is None:
+        t = mab._pick_tier(crng, C.MANAGER_ROOKIE_TALENT_TIERS)
+    else:
+        from family.core import pick_tier_family
+        t = pick_tier_family(crng, C.MANAGER_ROOKIE_TALENT_TIERS, coach_z)
     if t is not None:
         raw += t
     raw = AC._squeeze(raw, *C.ASSISTANT_COACH_B2_TOP)
@@ -229,6 +239,11 @@ def _explayer_pool(conn, year):
             last[pid] = int(r[5])
     if not cand:
         return {}, {}
+    try:                                   # [가문 5단계] 가문 출신 은퇴 선수 지휘 재능 배율(가족이 없으면 빈 표)
+        from family.core import refresh_explayer_mult
+        refresh_explayer_mult(conn)
+    except Exception:
+        pass
     # 가장 오래 뛴 구단 — 기록 DB 한 번 훑기(현역 시즌 기록, 연도당 한 팀)
     try:
         import database as _db
@@ -277,11 +292,23 @@ def _take_explayer(pool, home, nat, parent, rng, req, taken):
     hl = [x for x in lst if x[0] in hs]
     u_home = rng.random()
     if hl and u_home < C.YOUTH_HOME_PICK_PROB:
-        pick = hl[int(rng.random() * len(hl)) % len(hl)]
+        fw = _fam_weights(hl, [1.0] * len(hl))
+        if any(w != 1.0 for w in fw):
+            # [가문 5단계] 친정 후보 안에 가문 출신이 있으면 지휘 재능 배율 가중(난수 random() 1회 그대로)
+            u = rng.random() * sum(fw)
+            pick = hl[-1]
+            for x, w in zip(hl, fw):
+                u -= w
+                if u <= 0:
+                    pick = x
+                    break
+        else:
+            pick = hl[int(rng.random() * len(hl)) % len(hl)]
         return pick[0], pick[1], True, True
     # 일반 — 선수 시절 최고 OVR이 자리 요구 능력에 가까울수록(감독 직행과 같은 폭)
     sig, flo = C.MANAGER_EXPLAYER_PEAK_SIGMA, C.MANAGER_EXPLAYER_PEAK_FLOOR
     ws = [max(flo, math.exp(-0.5 * ((x[2] - float(req)) / float(sig)) ** 2)) for x in lst]
+    ws = _fam_weights(lst, ws)
     u = rng.random() * sum(ws)
     i = len(lst) - 1
     for j, w in enumerate(ws):
@@ -290,6 +317,17 @@ def _take_explayer(pool, home, nat, parent, rng, req, taken):
             i = j
             break
     return lst[i][0], lst[i][1], (lst[i][0] in hs), bool(hl)
+
+
+def _fam_weights(lst, ws):
+    """[가문 5단계] 가문 출신 은퇴 선수만 지휘 재능 배율을 곱한다 — 가문 출신이 없으면 ws 그대로(같은 객체)."""
+    try:
+        from family.core import explayer_mult, _EXP_MULT
+    except Exception:
+        return ws
+    if not _EXP_MULT:
+        return ws
+    return [w * explayer_mult(x[0]) for x, w in zip(lst, ws)]
 
 
 # ── 새 세계: 시작 유스 감독 ───────────────────────────────────────────
@@ -441,6 +479,7 @@ def offseason_pass(conn, year, verbose=False):
             free_by_nat.setdefault(r[1] or "", []).append((int(r[0]), int(r[2] or 0)))
         fstate = {"pool": None, "home": None}
         taken = set()
+        fam_taken = set()
         reuse, specs = [], []
 
         def _fill_one(k):
@@ -478,19 +517,37 @@ def offseason_pass(conn, year, verbose=False):
                     row = (row[0], row[1], xp[1], row[3], xp[0]) + tuple(row[5:])
                     # 기록(계측): explayer_home = 친정 사람 · explayer_hc = 친정 후보가 있었지만 다른 사람 · explayer = 친정 후보 없음
                     origin = "explayer_home" if xp[2] else ("explayer_hc" if xp[3] else "explayer")
+            # [2026-12 가문 5단계] 비선출 신규가 생길 자리에 그 나라 가문 지도자 대기자가 있으면 그 사람이 대신 들어간다
+            # (1:1 — 감독 수·자리 순서·게임 난수 그대로). 출생 연도만 그 사람 것으로 바꾼다.
+            fam = None
+            if origin == "nonplayer":
+                try:
+                    from family.core import take_youth_coach
+                    fam = take_youth_coach(conn, nat, year, fam_taken)
+                except Exception:
+                    fam = None
+                if fam is not None:
+                    fam_taken.add(fam["id"])
+                    row = (row[0], row[1], int(fam["birth_year"])) + tuple(row[3:])
+                    st["new_family"] = st.get("new_family", 0) + 1
             st["new_explayer" if origin != "nonplayer" else "new_nonplayer"] += 1
             if origin == "explayer_home":
                 st["new_explayer_home"] += 1
-            ab, pot, aa = _make_abilities(rng, _r("youth_coach", salt, year, t, seat), rq, year - int(row[2]))
+            ab, pot, aa = _make_abilities(rng, _r("youth_coach", salt, year, t, seat), rq, year - int(row[2]),
+                                          coach_z=(fam.get("coach_z") or 0.0) if fam is not None else None)
             specs.append({"key": k, "row": row, "ab": ab, "pot": pot, "aa": aa, "level": lv,
-                          "title": title, "origin": origin, "seed": 0})
+                          "title": title, "origin": origin, "seed": 0, "family": fam})
 
         _youth_move_market(conn, year, salt, vy, aff, keys, req, reqv, empty, _fill_one, st)
         if reuse:
             conn.executemany("UPDATE managers SET status='youth', jobless_since=NULL WHERE id=?",
                              [(a,) for a, *_ in reuse])
             _open(conn, year, reuse)
-        _insert_people(conn, year, specs)
+        _new_ids = _insert_people(conn, year, specs)
+        _fam_pairs = [(s["family"], _new_ids[i]) for i, s in enumerate(specs) if s.get("family") is not None]
+        if _fam_pairs:
+            from family.core import link_new_coaches
+            link_new_coaches(conn, year, _fam_pairs)
     _now = _open_links(conn)
     st["vacant_after"] = sum(1 for k in keys if k not in _now)
     LAST_STATS.update(st)

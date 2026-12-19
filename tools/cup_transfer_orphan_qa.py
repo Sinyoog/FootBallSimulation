@@ -36,8 +36,8 @@ out_dir = os.path.join(ROOT, "qa_runs", "cup_orphan")
 shutil.rmtree(out_dir, ignore_errors=True)
 os.makedirs(out_dir)
 db_path = os.path.join(out_dir, "headless.db")
-shutil.copy(os.path.join(ROOT, "game.db"), db_path)
-_h = os.path.join(ROOT, "game.history.db")
+shutil.copy(os.path.join(ROOT, "DB", "game.db"), db_path)
+_h = os.path.join(ROOT, "DB", "game.history.db")
 for _s in ("", "-wal", "-shm"):
     if os.path.exists(_h + _s):
         shutil.copy(_h + _s, os.path.join(out_dir, "headless.history.db" + _s))

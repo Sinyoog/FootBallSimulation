@@ -38,7 +38,7 @@ def check(name, cond, detail=""):
 def _boot(load_db=True, v3=False):
     tmp = tempfile.mkdtemp(prefix="sqv3_")
     for f in ("game.db", "game.history.db"):
-        shutil.copy(os.path.join(DATA_ROOT, f), os.path.join(tmp, f))
+        shutil.copy(os.path.join(DATA_ROOT, "DB", f), os.path.join(tmp, f))
     os.chdir(tmp)
     sys.path.insert(0, ROOT)
     import constants as C

@@ -60,7 +60,7 @@ def cmd_init(args):
     base = os.path.abspath(args.base_dir)
     shutil.rmtree(base, ignore_errors=True)
     os.makedirs(base)
-    shutil.copy(os.path.join(ROOT, "game.db"), os.path.join(base, "game.db"))
+    shutil.copy(os.path.join(ROOT, "DB", "game.db"), os.path.join(base, "game.db"))
     if getattr(args, "nat_contract_v2_off", False):
         import constants as _C
         _C.MANAGER_NAT_CONTRACT_V2 = False   # 실험 D 기준선 — 시드 계약도 예전 4~7년

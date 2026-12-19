@@ -202,7 +202,7 @@ def _fit_height(t, min_rows=1):
 
 
 from ui.my_team_window import block_text, card_text   # [2026-12-18] 메인 우리팀 창과 같은 표시
-from ui.form_cells import FORM_HEAD, FORM_TIP, form_label   # [2026-12-18] 순위표 최근 5경기
+from ui.form_cells import FORM_HEAD, FORM_TIP, form_label, setup_form_column   # [2026-12-18] 순위표 최근 5경기
 
 
 _BLOCK_COL = "__block__"     # [2026-12-18] 개인상 표의 "차단" 칸 표시(block_item)
@@ -222,6 +222,20 @@ def _fill(t, rows):
     for i, r in enumerate(rows):
         for j, v in enumerate(r):
             t.setItem(i, j, v if isinstance(v, QTableWidgetItem) else _item(v))
+
+
+class _HWheelScroll(QScrollArea):
+    """[2026-12-19 신민용 리포트: "예선처럼 쳤을 때 아래 고르기 버튼이 많아 창이 커진다"] 가로로만 넘기는 줄 — 내용이
+    넓어도 창 폭을 늘리지 않고(가로 크기 정책 Ignored), 마우스 휠(위·아래)로 좌우 이동한다."""
+
+    def wheelEvent(self, e):
+        bar = self.horizontalScrollBar()
+        if bar.maximum() > 0:
+            d = e.angleDelta().y() or e.angleDelta().x()
+            bar.setValue(bar.value() - d)
+            e.accept()
+            return
+        super().wheelEvent(e)
 
 
 class GameModeWindow(QDialog):
@@ -409,12 +423,26 @@ class GameModeWindow(QDialog):
         self.search_hint.setObjectName("sub")
         self.search_hint.setWordWrap(True)
         af.addWidget(self.search_hint)
-        self.suggest_row = QHBoxLayout()
-        af.addLayout(self.suggest_row)
+        # [2026-12-19] 고르기 버튼 줄은 가로 스크롤 상자 안에 — 버튼이 많아도 창 크기는 그대로, 휠로 좌우 이동
+        self.suggest_box = _HWheelScroll()
+        self.suggest_box.setWidgetResizable(True)
+        self.suggest_box.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.suggest_box.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.suggest_box.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        _sg_w = QWidget()
+        self.suggest_row = QHBoxLayout(_sg_w)
+        self.suggest_row.setContentsMargins(0, 0, 0, 0)
+        self.suggest_box.setWidget(_sg_w)
+        self.suggest_box.setFixedHeight(QPushButton("가").sizeHint().height() + 18)
+        self.suggest_box.setVisible(False)
+        af.addWidget(self.suggest_box)
         # [2026-12-12 신민용 요청: "아래 뜨는 UI가 눈이 아프다 — 그리드로, 연도 | 팀명 | 국가 | 포지션 | 선발 | 추가 유무"]
         # 포지션 칸 = 그 선수단의 포메이션. 팀명 뒤 괄호 = 구분(상반기·현재 시즌 / 국가대표는 대회명).
         # "+ 추가" 칸을 누르거나 줄을 두 번 누르면 추가된다.
-        self.result_tbl = _table(["연도", "팀명", "국가", "포메이션", "선발 OVR", "추가"], stretch_col=1)
+        # [2026-12-19 신민용 요청] 전체 찾기 결과엔 "- 제거" 칸 — 찾은 목록에서 빼 '찾은 팀 모두 추가'에서 제외(참가 팀과 무관)
+        self.result_tbl = _table(["연도", "팀명", "국가", "포메이션", "선발 OVR", "추가", "제거"], stretch_col=1)
+        self.result_tbl.setColumnHidden(6, True)
+        self._bulk_mode = False
         self.result_tbl.setMinimumHeight(140)
         self.result_tbl.setShowGrid(True)
         self.result_tbl.cellClicked.connect(self._on_result_cell)
@@ -425,7 +453,15 @@ class GameModeWindow(QDialog):
         self.bulk_add_btn.setAutoDefault(False)
         self.bulk_add_btn.clicked.connect(self._on_bulk_add_all)
         self.bulk_add_btn.setVisible(False)
-        af.addWidget(self.bulk_add_btn, 0, Qt.AlignmentFlag.AlignRight)
+        # [2026-12-19 신민용 요청] 전체 찾기일 때 왼쪽 아래에 찾은 팀 수(- 제거하면 줄어든다)
+        self.bulk_count_lbl = QLabel("")
+        self.bulk_count_lbl.setObjectName("sub")
+        self.bulk_count_lbl.setVisible(False)
+        brow = QHBoxLayout()
+        brow.addWidget(self.bulk_count_lbl)
+        brow.addStretch(1)
+        brow.addWidget(self.bulk_add_btn)
+        af.addLayout(brow)
         self.add_frame.setVisible(False)
         lay.addWidget(self.add_frame)
         lay.addStretch(1)
@@ -650,8 +686,10 @@ class GameModeWindow(QDialog):
         year = int(ytxt) if ytxt else None
         self.result_tbl.setRowCount(0)
         self._results = []
+        self._bulk_mode = False
         self._clear_suggest()
         self.bulk_add_btn.setVisible(False)
+        self.bulk_count_lbl.setVisible(False)
         if not name:
             self.search_hint.setText("팀명 또는 국가명을 입력해 주세요")
             return
@@ -677,6 +715,7 @@ class GameModeWindow(QDialog):
             b.clicked.connect(lambda _c=False, n=nm: (self.name_edit.setText(n), self._on_search()))
             self.suggest_row.addWidget(b)
         self.suggest_row.addStretch(1)
+        self._update_suggest_box()
 
     def _fill_results(self):
         """검색 결과 그리드 — 추가 여부는 지금 참가 팀 기준으로 매번 다시 표시한다(오른쪽에서 빼면 다시 '+ 추가')."""
@@ -696,12 +735,33 @@ class GameModeWindow(QDialog):
                          _item(c.get("country", ""),
                                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, color=grey),
                          _item(e["formation"], color=grey), _item(ovr, color=grey),
-                         _item("✓ 추가됨" if done else "+ 추가", color=(_C_GREY if done else _C_DIRECT))])
+                         _item("✓ 추가됨" if done else "+ 추가", color=(_C_GREY if done else _C_DIRECT)),
+                         _item("- 제거" if self._bulk_mode else "", color=_C_OUT)])
         _fill(self.result_tbl, rows)
+        self.result_tbl.setColumnHidden(6, not self._bulk_mode)
+        self._update_bulk_count()
+
+    def _update_bulk_count(self):
+        """전체 찾기 결과 팀 수 — 왼쪽 아래 표시(제거하면 줄어든다)."""
+        on = self._bulk_mode and bool(self._results)
+        self.bulk_count_lbl.setVisible(on)
+        if on:
+            self.bulk_count_lbl.setText(f"{getattr(self, '_bulk_title', '')} 전체 {len(self._results)}팀")
+        self.bulk_add_btn.setVisible(on)
 
     def _on_result_cell(self, row, col):
         if col == 5:
             self._add_result(row)
+        elif col == 6 and self._bulk_mode:
+            self._remove_result(row)
+
+    def _remove_result(self, row):
+        """[2026-12-19] 전체 찾기 목록에서 한 팀 빼기 — '찾은 팀 모두 추가' 대상에서 제외(이미 참가 팀이면 참가 팀은 그대로)."""
+        if row < 0 or row >= len(self._results):
+            return
+        gone = self._results.pop(row)
+        self._fill_results()
+        self.search_hint.setText(f"{gone['entry'].get('label', '')} — 찾은 목록에서 뺐습니다 (남은 {len(self._results)}팀)")
 
     def _on_add_selected(self):
         self._add_result(self.result_tbl.currentRow())
@@ -783,6 +843,8 @@ class GameModeWindow(QDialog):
         if res["name"]:
             self.best_edit.setText(res["name"])
         self.bulk_add_btn.setVisible(False)
+        self._bulk_mode = False
+        self.bulk_count_lbl.setVisible(False)
         if items:
             self._results = items
             self._fill_results()
@@ -796,6 +858,7 @@ class GameModeWindow(QDialog):
             self.suggest_row.addWidget(b)
         if res["suggest"]:
             self.suggest_row.addStretch(1)
+        self._update_suggest_box()
 
     def _on_bulk(self):
         """[2026-12-12] 전체 추가 — 그 해 그 리그·대회 참가팀을 한 번에. 이미 있는 팀은 건너뛰고, 모드 최대 팀 수를
@@ -816,10 +879,18 @@ class GameModeWindow(QDialog):
         msgs = []
         self._bulk_title = res.get("title") or name
         if items:
+            # [2026-12-19 신민용 요청] 선발 OVR 높은 순 — 어려움 모드는 강약이 드러나므로 원래 순서 그대로
+            if not self._hard_mode():
+                items.sort(key=lambda c: -(c["entry"].get("ovr11") or 0))
+            self._bulk_mode = True
             self._results = items
             self._fill_results()
-            msgs.append(f"{self._bulk_title} {len(items)}팀 — '➕ 찾은 팀 모두 추가'로 한 번에, 또는 '+ 추가'로 골라 넣으세요")
-        self.bulk_add_btn.setVisible(bool(items))
+            msgs.append(f"{self._bulk_title} {len(items)}팀 — '➕ 찾은 팀 모두 추가'로 한 번에, '+ 추가'로 골라 넣거나 "
+                        "'- 제거'로 목록에서 빼세요")
+        else:
+            self._bulk_mode = False
+            self._results = []
+            self._fill_results()
         msgs += res["hints"]
         self.search_hint.setText("\n".join(msgs) if msgs else "결과가 없습니다")
         for nm in res["suggest"]:
@@ -829,6 +900,7 @@ class GameModeWindow(QDialog):
             self.suggest_row.addWidget(b)
         if res["suggest"]:
             self.suggest_row.addStretch(1)
+        self._update_suggest_box()
 
     def _on_bulk_add_all(self):
         """전체 찾기 결과를 한 번에 넣는다 — 이미 있는 팀은 건너뛰고, 모드 최대 팀 수를 넘으면 거기까지만."""
@@ -867,6 +939,13 @@ class GameModeWindow(QDialog):
             if wd is not None:
                 wd.setParent(None)
                 wd.deleteLater()
+        self._update_suggest_box()
+
+    def _update_suggest_box(self):
+        """고르기 버튼이 있을 때만 줄을 보이고, 새로 채우면 맨 왼쪽부터 보이게."""
+        has = any(self.suggest_row.itemAt(i).widget() is not None for i in range(self.suggest_row.count()))
+        self.suggest_box.setVisible(has)
+        self.suggest_box.horizontalScrollBar().setValue(0)
 
     def _remove_entry(self, idx):
         if self.comp is not None:
@@ -1243,7 +1322,7 @@ class GameModeWindow(QDialog):
         k = 0
         for p in e["lineup"]:
             if p:
-                rows.append(["선발", p.get("slot", ""), _nm(p),
+                rows.append(["주전", p.get("slot", ""), _nm(p),
                              p.get("slot") or p["position"], p["ovr"], p.get("age", ""), p.get("nationality", ""), _club(p)]
                             + _stat_cells(k, p))
                 refs.append(("player", p))
@@ -1573,6 +1652,7 @@ class GameModeWindow(QDialog):
         self.stand_tbl = _table(["순위", "팀명", "경기", "승", "무", "패", "득점", "실점", "득실", "승점", FORM_HEAD],
                                 stretch_col=1)
         self.stand_tbl.horizontalHeaderItem(10).setToolTip(FORM_TIP)
+        setup_form_column(self.stand_tbl, 10)   # [2026-12-19] 아이콘 5개가 잘리지 않게 고정 폭
         tl.addWidget(self.stand_tbl)
         # 조별리그
         self.tab_groups = QWidget()

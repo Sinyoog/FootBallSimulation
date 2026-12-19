@@ -207,6 +207,8 @@ def fmt_won(won) -> str:
     won = int(round(won))
     if won <= 0:
         return "0원"
+    if won >= 10000000000000000:   # [2026-12-19 신민용 요청] 1경 이상 — 123,230조 → "12.3경원"(소수 첫째 자리)
+        return f"{won / 10000000000000000:,.1f}경원"
     if won >= 1000000000000:    # 1조 이상
         jo  = won // 1000000000000
         eok = (won % 1000000000000) // 100000000
@@ -265,6 +267,28 @@ def is_easy_mode(p=None) -> bool:
     이루는 헬퍼 — '보통' 난이도는 이 값이 False이므로(OVR은 보여도 편집은
     안 됨), 실질적으로 스탯 편집은 쉬움에서만 가능하다."""
     return get_difficulty(p) == "easy"
+
+
+# [2026-12-19 신설, 신민용 요청: "쉬움 모드에서 위에 재산 부분 파랗게 만들고 누르면 재산을 내가 추가할 수 있게"]
+# 쉬움 난이도 전용 치트 — 내 재산(my_player.total_assets, 천원 단위)에 더한다. 누적 수입(total_earnings)은 건드리지 않는다.
+# 상한은 SQLite 정수 한계(약 9.2×10^18)보다 넉넉히 낮게(10^18천원 = 10만 경원) — 이후 연봉·보너스가 더해져도 넘치지 않게.
+ASSET_CHEAT_MAX_K = 10 ** 18
+
+
+def add_assets_cheat(amount_k):
+    """쉬움 모드에서만 재산을 amount_k(천원)만큼 더한다. 반환: (성공 여부, 실제로 더한 천원, 더한 뒤 재산 천원 / 실패 사유)."""
+    p = get_player()
+    if not p or not is_easy_mode(p):
+        return False, 0, "쉬움 모드에서만 쓸 수 있습니다"
+    amount_k = int(amount_k)
+    if amount_k <= 0:
+        return False, 0, "더할 금액이 없습니다"
+    cur = int(p.get("total_assets", 0) or 0)
+    new = min(cur + amount_k, ASSET_CHEAT_MAX_K)
+    if new <= cur:
+        return False, 0, "재산이 이미 상한입니다"
+    update_player(total_assets=new)
+    return True, new - cur, new
 
 
 # [2026-11-16 신설, 신민용 리포트: "플레이어가 들어가면 원래 핵심이던 선수가 로테이션 등으로 바뀌어야 하는데 안 된다"]
@@ -1351,6 +1375,14 @@ def create_player(name: str, position: str, sub_role: str,
     #   디에고 코스타처럼 '출생국 ≠ 대표국'을 은퇴요약에서 구분하기 위함.
     conn.execute("UPDATE my_player SET origin_nat=?, origin_flag=? WHERE id=1",
                  (nationality, flag))
+
+    # [2026-12-19 가문 시스템] 가문 뿌리(플레이어) 행 — 처음 talent_cap을 여기서 고정한다(노화·출산으로 깎여도
+    # 자녀 재능 상속은 이 값 기준). 전용 표만 쓰고 난수를 쓰지 않는다.
+    try:
+        import family as _family
+        _family.ensure_player_root(conn, _start_year)
+    except Exception as _fe:
+        print(f"[FAMILY] 가문 뿌리 생성 실패(건너뜀): {_fe}")
 
     # [2026-08 신설] 이 선수만의 입단 가능 최소 나이(선택한 시작 나이+1) 저장.
     conn.execute("UPDATE my_player SET min_join_age=? WHERE id=1", (_min_join_age,))
@@ -4947,11 +4979,35 @@ def _age_curve_mult(age):
     return 1.0
 
 
+_LIVE_LOG_MOVED = [False]
+
+
 def _live_log_path():
     """live_sim.log의 절대 경로. 계측 로그를 다루는 세 함수(_live_debug/
-    _rotate_live_log/reset_live_log)가 경로를 한 곳에서만 만들게 한다."""
+    _rotate_live_log/reset_live_log)가 경로를 한 곳에서만 만들게 한다.
+
+    [2026-12-19 신민용 요청: "얘도 DB 폴더 안에 만들어지게"] 세이브 파일과 같은 DB/ 폴더(database.DB_DIR)에
+    만든다 — 예전엔 game_engine.py 옆(메인 폴더)이었다. DB_PATH가 아니라 DB_DIR 기준이라, 측정 도구가
+    DB_PATH를 임시 사본으로 바꿔 돌려도 로그는 늘 DB/live_sim.log 한 곳에 남는다(tools/time_probe 등이 거기서 읽음).
+    예전 위치에 남은 live_sim.log / live_sim.prev.log는 처음 한 번 DB/로 옮긴다(DB/에 같은 이름이 없을 때만)."""
     import os
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "live_sim.log")
+    _old = os.path.dirname(os.path.abspath(__file__))
+    try:
+        from database import DB_DIR as _dir
+    except Exception:
+        _dir = os.path.join(_old, "DB")
+    if not _LIVE_LOG_MOVED[0]:
+        _LIVE_LOG_MOVED[0] = True
+        try:
+            os.makedirs(_dir, exist_ok=True)
+            for _nm in ("live_sim.log", "live_sim.prev.log"):
+                _src, _dst = os.path.join(_old, _nm), os.path.join(_dir, _nm)
+                if os.path.abspath(_src) != os.path.abspath(_dst) and os.path.exists(_src) \
+                        and not os.path.exists(_dst):
+                    os.replace(_src, _dst)
+        except Exception:
+            pass                      # 옮기기에 실패해도(파일 잠김 등) 로그는 새 위치에 그대로 쓴다
+    return os.path.join(_dir, "live_sim.log")
 
 
 # [2026-09 신설, 신민용 지적: "새 게임 할 때 live_sim.log 삭제하고 다시
@@ -11442,6 +11498,14 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
             _my_loan.year_start_hook(new_year)
         except Exception as _le:
             print("my_loan.year_start_hook 오류(건너뜀):", _le)
+    # [2026-12-19 가문 시스템 1단계] 후손 결혼·임신(그해 1주차 판정)·출산(41주차) — 매주 부르지만 할 일이 없으면 바로
+    # 끝난다. 가족 표만 쓰고 전용 난수라 AI 세계에 영향 없음. 4주씩 건너뛰어도 "아직 안 한 판정·지난 출산"을 처리한다.
+    try:
+        import family as _family
+        _family.ensure_player_root()
+        _family.on_week(new_year, new_week)
+    except Exception as _fme:
+        print("family.on_week 오류(건너뜀):", _fme)
     # [2026-11-13 신민용 확정] 내 선수 이동 시점은 2주(프리시즌 오퍼 1주차 직후)·27주(겨울 오퍼 25~26주 직후) —
     # 시즌 시작 전에 미리 합류. 실행 순서(임대 → 예약 이적)·내용은 예전과 같다.
     from constants import MY_PRESEASON_MOVE_WEEK as _PMW2, MY_WINTER_MOVE_WEEK as _WMW2

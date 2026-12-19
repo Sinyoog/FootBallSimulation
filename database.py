@@ -43,7 +43,65 @@ if getattr(sys, "frozen", False):
 else:
     _APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
-DB_PATH = os.path.join(_APP_DIR, "game.db")
+# [2026-12-19] 세이브 파일을 프로젝트(또는 exe) 폴더 바로 밑이 아니라 DB/ 폴더에 모은다.
+# history.db(_history_db_path)·WAL/SHM·PK 이전 백업·게임 모드 JSON(mode/store.py)은 전부
+# DB_PATH를 기준으로 경로를 계산하므로 이 한 줄만 바꾸면 같이 DB/로 간다.
+# 파일 내용은 건드리지 않는다 — 경로만 바뀐다(세이브 안에 파일 경로를 저장하는 곳 없음).
+DB_DIR = os.path.join(_APP_DIR, "DB")
+DB_PATH = os.path.join(DB_DIR, "game.db")
+
+
+def _migrate_saves_to_db_dir():
+    """[2026-12-19] 예전 위치(_APP_DIR 바로 밑)의 세이브 파일을 DB/로 1회 옮긴다.
+
+    - 묶음 단위로 옮긴다: game.db와 그 -wal/-shm은 반드시 같이 움직여야 한다
+      (-wal에만 있고 아직 본 파일에 반영 안 된 커밋이 있을 수 있음). 묶음 중간에
+      실패하면(Windows에서 다른 프로그램이 파일을 잡고 있는 경우 등) 그 묶음에서
+      이미 옮긴 것을 원래 자리로 되돌린다.
+    - DB/에 같은 묶음의 본 파일이 이미 있으면 그 묶음은 건드리지 않는다(덮어쓰기 금지).
+    - os.replace(같은 디스크 안 이름 변경)라 바이트 하나 바뀌지 않는다.
+    """
+    import glob as _glob
+    try:
+        os.makedirs(DB_DIR, exist_ok=True)
+    except OSError as _e:
+        print(f"[세이브 이전] DB 폴더 생성 실패: {_e}", flush=True)
+        return
+    _bak = sorted(os.path.basename(p) for p in
+                  _glob.glob(os.path.join(_APP_DIR, "game.history.db.pre_pk_migration.bak*")))
+    groups = [
+        ["game.db", "game.db-wal", "game.db-shm"],
+        ["game.history.db", "game.history.db-wal", "game.history.db-shm"],
+        _bak,
+        ["game_mode_state.json"],
+        ["game_mode_presets.json"],
+        ["game_mode_teams.json"],
+    ]
+    for names in groups:
+        olds = [n for n in names if os.path.exists(os.path.join(_APP_DIR, n))]
+        if not olds:
+            continue
+        clash = [n for n in olds if os.path.exists(os.path.join(DB_DIR, n))]
+        if clash or os.path.exists(os.path.join(DB_DIR, names[0])):
+            print(f"[세이브 이전] DB 폴더에 이미 있어 건너뜀(예전 위치 파일 그대로 둠): {olds}", flush=True)
+            continue
+        moved = []
+        try:
+            for n in olds:
+                os.replace(os.path.join(_APP_DIR, n), os.path.join(DB_DIR, n))
+                moved.append(n)
+        except OSError as _e:
+            for n in reversed(moved):
+                try:
+                    os.replace(os.path.join(DB_DIR, n), os.path.join(_APP_DIR, n))
+                except OSError:
+                    pass
+            print(f"[세이브 이전] 이동 실패, 원위치({olds}): {_e}", flush=True)
+            continue
+        print(f"[세이브 이전] DB 폴더로 이동: {olds}", flush=True)
+
+
+_migrate_saves_to_db_dir()
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -3458,6 +3516,10 @@ def init_db(load=True):
         start_year INTEGER, start_week INTEGER, start_age INTEGER,
         end_year INTEGER DEFAULT 0, end_week INTEGER DEFAULT 0, exit_type TEXT DEFAULT '',
         tenure REAL DEFAULT 0, comp_amount INTEGER DEFAULT 0, dest_team_id INTEGER DEFAULT 0, cur_stage TEXT DEFAULT '')""")
+    # [2026-12-19 신설, 가문 시스템 1단계] 가문 표 4개(구성원·임신·사건·키) — 스키마는 family/core.py create_tables에.
+    # 본 DB(main)에 둔다 — 자동저장 때 세계와 함께 저장·복구되어 기록 DB와 어긋나지 않는다. reset_game_data 목록에도 있음.
+    from family.core import create_tables as _family_create_tables
+    _family_create_tables(c)
     c.execute("""CREATE TABLE IF NOT EXISTS my_player_season_stats(
         year INTEGER PRIMARY KEY, team_id INTEGER,
         matches INTEGER, goals INTEGER, assists INTEGER, rating REAL)""")
@@ -8760,6 +8822,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "ai_player_sub_positions",
               "my_player","injury_history","career_entries","promotion_log","trophy_log","awards",
               "my_youth_history",   # [2026-12-04 ③] 내 선수 가상 유스 기록
+              # [2026-12-19 가문 시스템] 가문 구성원·임신·사건·키(family/core.py) — 새 게임 create_player가 뿌리를 다시 만든다.
+              "family_members", "family_pregnancies", "family_events", "family_meta",
               "nat_retirement_log",
               "game_log","match_results","match_results_archive","match_details",
               "season_state","qual_results","offer_refused",
@@ -8840,6 +8904,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "user_team_plans",
               # [2026-10] 구단 구매 — 소유·예산·예산 기록도 같은 함정.
               "club_ownership", "club_budget", "club_budget_log",
+              # [2026-12-19] 구단 이름 바꾸기·대표 구단 — team_id 재사용 함정 동일(새 판에 바꾼 이름이 남지 않게).
+              "team_custom_names", "club_owner_featured",
               "spectator_match_details",   # [G2] 관전 기록
               # [2026-09 — ③-d] 대표팀 감독 재임 이력과 목표 스냅샷도 같은
               # 이유로 지운다. country_id/tournament_id 역시 새 게임에서
@@ -9339,6 +9405,46 @@ import re as _re
 _AI_CODE_IN_TEXT_RE = _re.compile(r"(?<![0-9A-Za-z])AI[0-9A-Z]{4,7}(?![0-9A-Za-z])")
 
 
+_FAMILY_CODE_IN_TEXT_RE = _re.compile(r"(?<![0-9A-Za-z])FAMILY[0-9]{2,}(?![0-9A-Za-z])")
+
+
+def _refresh_family_codes_in_texts(texts, conn=None):
+    """[2026-12-19] 가족 코드(FAMILY01)판 refresh_ai_codes_in_texts — 이름을 짓기 전에 저장된 경기 로그 줄의
+    "FAMILY01"을 지금 지어진 이름으로 바꿔 보여준다(저장된 글은 그대로). 가족 번호 = 플레이어를 뺀 가족 행의 순서."""
+    if not any(t and "FAMILY" in t for t in texts):
+        return texts
+    codes = set()
+    for t in texts:
+        if t and "FAMILY" in t:
+            codes.update(_FAMILY_CODE_IN_TEXT_RE.findall(t))
+    _own = conn is None
+    conn = conn or get_conn()
+    rep = {}
+    try:
+        fam = conn.execute("""SELECT f.ai_player_id, f.manager_id, f.custom_name,
+                                     (SELECT custom_name FROM ai_player_custom_names c WHERE c.player_id=f.ai_player_id),
+                                     (SELECT custom_name FROM manager_custom_names c WHERE c.manager_id=f.manager_id)
+                              FROM family_members f WHERE f.is_player=0 ORDER BY f.id""").fetchall()
+        for code in codes:
+            n = int(code[6:])
+            if n < 1 or n > len(fam) or code != f"FAMILY{n:02d}":
+                continue
+            pid, mid, own_name, pname, mname = fam[n - 1]
+            nm = (pname if pid else (mname if mid else own_name)) or ""
+            nm = nm.strip()
+            if nm and nm != code:
+                rep[code] = nm
+    except Exception:
+        rep = {}
+    finally:
+        if _own:
+            conn.close()
+    if not rep:
+        return texts
+    return [(_FAMILY_CODE_IN_TEXT_RE.sub(lambda m: rep.get(m.group(0), m.group(0)), t)
+             if (t and "FAMILY" in t) else t) for t in texts]
+
+
 def refresh_ai_codes_in_texts(texts, conn=None):
     """[2026-10 신설, 신민용 리포트: "경기 로그에 바꾼 이름이 아니라 AI0JP4로 뜬다"] 경기 로그·경기
     상세 문구는 저장하는 순간의 표시명(이름이 없으면 AI 코드)이 글자로 박힌다 — 그 뒤에 이름을 지어도
@@ -9346,6 +9452,7 @@ def refresh_ai_codes_in_texts(texts, conn=None):
     유일하고 id로 정확히 되돌릴 수 있음)를 지금 지어진 이름으로 바꿔 돌려준다. 이름이 아직 없는
     선수의 코드는 그대로. texts: 문자열 목록(None 허용) → 같은 길이의 새 목록."""
     texts = list(texts or [])
+    texts = _refresh_family_codes_in_texts(texts, conn)
     codes = set()
     for t in texts:
         if t and "AI" in t:
@@ -9382,13 +9489,41 @@ def refresh_ai_codes_in_texts(texts, conn=None):
              if (t and "AI" in t) else t) for t in texts]
 
 
+def family_default_name(player_id=None, manager_id=None, conn=None):
+    """[2026-12-19 신설, 신민용 확정: "가족 이름은 FAMILY01 식으로"] 이 선수(또는 감독)가 플레이어 가문 사람이면
+    가족 코드(FAMILY01 …)를, 아니면 None을 돌려준다 — 이름 칸을 비웠을 때 AI 코드·MG 코드 대신 이 이름으로
+    되돌리는 데 쓴다. 가족 표가 없는 세이브·오류는 None(예전과 같은 동작)."""
+    _own = conn is None
+    conn = conn or get_conn()
+    try:
+        if player_id:
+            r = conn.execute("SELECT id FROM family_members WHERE is_player=0 AND ai_player_id=? ORDER BY id LIMIT 1",
+                             (int(player_id),)).fetchone()
+        elif manager_id:
+            r = conn.execute("SELECT id FROM family_members WHERE is_player=0 AND manager_id=? ORDER BY id LIMIT 1",
+                             (int(manager_id),)).fetchone()
+        else:
+            r = None
+        if not r:
+            return None
+        from family.core import family_code
+        return family_code(int(r[0]), conn)
+    except Exception:
+        return None
+    finally:
+        if _own:
+            conn.close()
+
+
 def set_ai_player_custom_name(player_id: int, custom_name: str, conn=None):
     """[2026-08 신설, 신민용 요청] 사용자 지정 이름을 저장. 빈 문자열/
     공백만 있는 값이면 지정을 아예 지워서 원래 식별코드(AI+4자) 표시로
-    되돌린다(별도의 "초기화" 버튼 없이 이름 칸을 비우면 바로 리셋되게)."""
+    되돌린다(별도의 "초기화" 버튼 없이 이름 칸을 비우면 바로 리셋되게).
+
+    [2026-12-19] 플레이어 가문 사람이면 비웠을 때 AI 코드가 아니라 가족 코드(FAMILY01)로 되돌린다."""
     _own = conn is None
     conn = conn or get_conn()
-    custom_name = (custom_name or "").strip()
+    custom_name = (custom_name or "").strip() or (family_default_name(player_id=player_id, conn=conn) or "")
     if custom_name:
         conn.execute(
             """INSERT INTO ai_player_custom_names(player_id, custom_name) VALUES(?,?)
@@ -9526,7 +9661,8 @@ def set_manager_custom_name(manager_id: int, custom_name: str, conn=None):
         return
     _own = conn is None
     conn = conn or get_conn()
-    custom_name = (custom_name or "").strip()
+    # [2026-12-19] 플레이어 가문 사람(비선출 지도자)이면 비웠을 때 MG 코드가 아니라 가족 코드(FAMILY01)로
+    custom_name = (custom_name or "").strip() or (family_default_name(manager_id=manager_id, conn=conn) or "")
     if custom_name:
         conn.execute(
             """INSERT INTO manager_custom_names(manager_id, custom_name) VALUES(?,?)
@@ -11734,12 +11870,19 @@ def intl_breakout_slot_count(country, floor, conn=None):
             _vy_sql = _VY_bo.and_not_vp(conn, "team_id")
         except Exception:
             _vy_sql = ""
+        # [2026-12-19 가문] 가족 표에 연결된 AI 선수(모든 세대 후손)는 국가 등급별 정원에서 세지 않는다
+        _fam_sql = ""
+        try:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='family_members'").fetchone():
+                _fam_sql = " AND id NOT IN (SELECT ai_player_id FROM family_members WHERE ai_player_id IS NOT NULL)"
+        except Exception:
+            _fam_sql = ""
         row = conn.execute(
             "SELECT COUNT(*) AS n FROM ai_players WHERE true_nationality=? AND ("
             f"(ovr>=? AND {CAP_COUNT_OVR_SQL}>=?) OR "
             "(COALESCE(intl_breakout_year,0)>0 AND age<=? AND COALESCE(potential_ovr,0)>=? "
             "AND COALESCE(ovr_user_locked,0)=0"
-            f"{_vy_sql}))",
+            f"{_vy_sql})){_fam_sql}",
             (country, floor, floor, int(_C_bo.INTL_BREAKOUT_RESERVE_AGE), floor)).fetchone()
         return int(row[0]) if row else 0
     finally:

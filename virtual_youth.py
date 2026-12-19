@@ -868,12 +868,27 @@ def sa_intake(c, year):
         f"WHERE t.id IN ({ph})", sorted(v)).fetchall()}
     ctx = _gen_ctx(cur)
     n = 0
+    _fam_first = cur.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM ai_players").fetchone()[0]   # [2026-12-19 가문] 읽기만
     for vt in sorted(v):
         r = info.get(vt)
         if r is None:
             continue
         n += _sa_fill(cur, ctx, vt, r[1], r[2], r[3], r[4], r[5], year, roster[vt], lty=year)
     STATS["sa_intake"] += n
+    # [2026-12-19 가문 시스템 3단계] 방금 만든 15세 유스 신인 중 하나를 그 자리에서 16세가 되는 가문 아들로 바꾼다
+    # (행 추가·삭제 없음 = 인원 불변). 아들이 없으면 아무것도 안 하고, 게임 난수를 쓰지 않는다. 실패하면 이번 대체만 취소.
+    try:
+        import family as _family
+        cur.execute("SAVEPOINT family_youth_entry")
+        try:
+            _family.youth_entry(cur, year, _fam_first)
+            cur.execute("RELEASE SAVEPOINT family_youth_entry")
+        except Exception as _fe:
+            cur.execute("ROLLBACK TO SAVEPOINT family_youth_entry")
+            cur.execute("RELEASE SAVEPOINT family_youth_entry")
+            print(f"[FAMILY] 유스 진입 처리 실패(이번 대체 취소): {_fe}")
+    except Exception as _fe2:
+        print(f"[FAMILY] 유스 진입 훅 오류(건너뜀): {_fe2}")
     return n
 
 # ── [2026-11-26 VY_GEN_V3 — 신민용 확정 S1] 유스 생성 V3: U-18/U-21 분리, 15세 생성, 현재 OVR과 잠재력 분리 ──────────
