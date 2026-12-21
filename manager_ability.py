@@ -480,7 +480,7 @@ def aging_drop(age):
     return 0.0
 
 
-def progression_delta(age, ability, potential, job_req=None, perf=None, jobless_years=0):
+def progression_delta(age, ability, potential, job_req=None, perf=None, jobless_years=0, grow_mult=1.0):
     """한 감독의 한 해 능력 변화(반올림 전 실수). 반환: (변화량, 성장분, 노화분).
 
     · 60세 미만 + 재직: 성장 = 나이 기본값 × 자리 압력((요구 능력 − 능력) 차이)
@@ -488,6 +488,7 @@ def progression_delta(age, ability, potential, job_req=None, perf=None, jobless_
     · 재직자는 그 시즌 성적(−1~+1) × MANAGER_GROWTH_PERF_W
     · 장기 무직(MANAGER_GROWTH_JOBLESS_YEARS 이상)은 MANAGER_GROWTH_JOBLESS_DROP
     · 60세 이상은 합계가 0을 넘지 않는다. 오르는 쪽은 잠재력까지만.
+    · [2026-12-20 산하팀 감독 육성] grow_mult — 성장분(나이 기본값 × 자리 압력)에만 곱한다. 1.0이면 예전과 같다.
     """
     import constants as _C
     ab = float(ability or 0.0)
@@ -496,6 +497,8 @@ def progression_delta(age, ability, potential, job_req=None, perf=None, jobless_
     if age < _C.MANAGER_GROWTH_AGE_LIMIT and job_req is not None:
         grow = growth_base(age) * _interp(_C.MANAGER_GROWTH_PRESSURE_POINTS,
                                           float(job_req) - ab)
+        if grow_mult != 1.0:
+            grow *= float(grow_mult)
     age_d = aging_drop(age)
     d = grow + age_d
     if perf is not None:
@@ -565,16 +568,31 @@ def apply_yearly_progression(conn, year, club_season=None, mgr_rows=None, job_ab
     except Exception:
         pass
 
+    # [2026-12-20 산하팀 감독 육성 — constants.AFF_MGR_DEV_ENABLED 주석] 꺼져 있으면 아무것도 읽지 않는다(예전과 같음).
+    _aff_on = bool(getattr(_C, "AFF_MGR_DEV_ENABLED", False))
+    _aff_par, _aff_opened, _aff_rows, _aff_pot = {}, set(), [], []
+    _aff_k = float(getattr(_C, "AFF_MGR_GROWTH_MULT", 1.0))
+    _aff_share = float(getattr(_C, "AFF_MGR_POT_SHARE", 1.0))
+    if _aff_on:
+        _aff_par = {int(r[0]): int(r[1]) for r in conn.execute(
+            "SELECT id, parent_team_id FROM teams WHERE classification_status='AFFILIATE' "
+            "AND COALESCE(parent_team_id,0)>0")}
+        conn.execute("""CREATE TABLE IF NOT EXISTS aff_mgr_pot_open(
+                            manager_id INTEGER PRIMARY KEY, team_id INTEGER, parent_id INTEGER, year INTEGER,
+                            pot_before INTEGER, pot_after INTEGER, seat_req REAL, parent_req REAL)""")
+        _aff_opened = {int(r[0]) for r in conn.execute("SELECT manager_id FROM aff_mgr_pot_open")}
     ups = []
     summ = {"n": 0, "up": 0, "down": 0, "same": 0, "sum_delta": 0}
     for mid, by, status, js, ab, pot, rperf in rows:
         mid = int(mid)
         age = year - int(by or year)
         job_req, perf, jl = None, None, 0
+        seat_tid = None
         status = status or ""
         if mid in club_season:
             tid, perf = club_season[mid]
             job_req = job_ab.club(tid)
+            seat_tid = tid
         elif status == "nation" and mid in nat_country:
             job_req = job_ab.nation(nat_country[mid])
             if _basis == "season":
@@ -584,9 +602,31 @@ def apply_yearly_progression(conn, year, club_season=None, mgr_rows=None, job_ab
                 perf = float(rperf)         # 대회 평가 때 갱신된 누적 최근 성적
         elif status == "club" and mid in club_team:
             job_req = job_ab.club(club_team[mid])
+            seat_tid = club_team[mid]
         elif js and status == "free":
             jl = max(0, year - int(js))
-        d, _g, _a = progression_delta(age, ab, pot, job_req, perf, jl)
+        gm = 1.0
+        if (_aff_on and seat_tid is not None and int(seat_tid) in _aff_par
+                and club_team.get(mid) == int(seat_tid)
+                and not (mgr_rows is not None and mid in mgr_rows and mgr_rows[mid].get("_left"))):
+            # 그 시즌 현직 산하팀 감독(이번 오프시즌 거취 판정에서 떠나지 않은 사람)만.
+            _rp = job_ab.club(_aff_par[int(seat_tid)])
+            if _rp is not None:
+                if mid not in _aff_opened:
+                    # 첫 판정 직전 1회 — 잠재력 열기(난수 없음)
+                    _rs = float(job_req) if job_req is not None else float(_rp)
+                    _new_pot = int(round(max(float(pot), _rs + _aff_share * (float(_rp) - _rs))))
+                    _new_pot = max(int(pot), min(MANAGER_ABILITY_MAX, _new_pot))
+                    _aff_rows.append((mid, int(seat_tid), _aff_par[int(seat_tid)], year, int(pot), _new_pot,
+                                      round(_rs, 3), round(float(_rp), 3)))
+                    if _new_pot != int(pot):
+                        _aff_pot.append((_new_pot, mid))
+                    pot = _new_pot
+                    _aff_opened.add(mid)
+                job_req = _rp
+                gm = _aff_k
+                summ["aff_n"] = summ.get("aff_n", 0) + 1
+        d, _g, _a = progression_delta(age, ab, pot, job_req, perf, jl, grow_mult=gm)
         rng = random.Random(zlib.crc32(f"mgrow:{salt}:{mid}:{year}".encode("utf-8")))
         step = stochastic_round(d, rng)
         new = int(ab) + step
@@ -604,6 +644,12 @@ def apply_yearly_progression(conn, year, club_season=None, mgr_rows=None, job_ab
             summ["same"] += 1
     if ups:
         conn.executemany("UPDATE managers SET manager_ability=? WHERE id=?", ups)
+    if _aff_rows:
+        conn.executemany("INSERT OR IGNORE INTO aff_mgr_pot_open(manager_id, team_id, parent_id, year, pot_before, "
+                         "pot_after, seat_req, parent_req) VALUES(?,?,?,?,?,?,?,?)", _aff_rows)
+        summ["aff_opened"] = len(_aff_rows)
+    if _aff_pot:
+        conn.executemany("UPDATE managers SET manager_potential=? WHERE id=?", _aff_pot)
     LAST_PROGRESSION.clear()
     LAST_PROGRESSION.update(summ)
     return summ

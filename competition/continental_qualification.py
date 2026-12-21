@@ -320,7 +320,7 @@ def _conference_plan(n: int, cl: list, el: list, ecl_cap: int) -> list:
     return ecl
 
 
-def build_slot_plan(continent: str, n_countries: int, cl_cap: int, ec_cap: int) -> dict:
+def build_slot_plan(continent: str, n_countries: int, cl_cap: int, ec_cap: int, ecl_cap: int = None) -> dict:
     """그 대륙의 국가 순위별 슬롯표를 만든다(위 재설계 주석 참고).
 
     반환: {"champions":[국가1위,2위,...], "europa":[...], "conference":[...],
@@ -329,7 +329,8 @@ def build_slot_plan(continent: str, n_countries: int, cl_cap: int, ec_cap: int) 
     """
     n = max(1, int(n_countries))
     pad = lambda v: (list(v) + [0] * n)[:n]
-    ecl_cap = conference_team_cap(continent, n)
+    if ecl_cap is None:   # [2026-12-21] 조별리그 해(2024년까지 유럽)는 호출부가 32를 넘긴다
+        ecl_cap = conference_team_cap(continent, n)
     d_cl = min(n, max(4, round(n * QUAL_DEPTH_FRAC["champions"]), -(-cl_cap * 10 // 24)))
     d_el_base = min(n, max(d_cl + 1, round(n * QUAL_DEPTH_FRAC["europa"]),
                            -(-ec_cap * 10 // 18)))
@@ -437,6 +438,16 @@ def allocate_continental_slots(continent: str, season: int, year: int = None):
     # [2026-09 2차 수정] 컨퍼런스만 정원이 다르다 — 위 conference_team_cap
     # 주석 참고(3위~최하위 전원 최소 1장을 만족하는 정원).
     cf_cap = conference_team_cap(continent, len(countries))
+    # [2026-12-21 신민용 요청] 2024년 대회까지 3개 대회는 32팀 조별리그(competition_common.GROUP_FORMAT_* — 전 대륙,
+    # 남미·북미는 원래 32라 그대로, 유럽·아시아·아프리카만 36→32)
+    # — 정원만 32로 줄이고 배분 방식(build_slot_plan 곡선)은 그대로 둔다. 같은 곡선에 정원만 4 적게 넣으면
+    # 1장짜리 나라(국가 순위 하위)는 그대로 두고, 여러 장 받는 상위·중위 나라에서 1장씩 빠진다
+    # (챔스: 국가 순위 2·3위 4→3, 7위 3→2, 8위 2→1 — 게임 시작 순위로는 프랑스·독일·네덜란드·덴마크).
+    from competition.competition_common import uses_group_format, GROUP_FORMAT_TEAMS
+    if uses_group_format(year, continent):
+        cl_cap = min(cl_cap, GROUP_FORMAT_TEAMS)
+        el_cf_cap = min(el_cf_cap, GROUP_FORMAT_TEAMS)
+        cf_cap = min(cf_cap, GROUP_FORMAT_TEAMS)
     cap_by_comp = {"champions": cl_cap, "europa": el_cf_cap, "conference": cf_cap}
 
     # [2026-09 전면 재설계, 위 build_slot_plan 주석 참고] 대회별 커브를
@@ -445,7 +456,7 @@ def allocate_continental_slots(continent: str, season: int, year: int = None):
     # _europa_slots_from_rank / _conference_slots_from_rank / _cl.get_cl_slots
     # 는 다른 호출부(챔스 엔진의 "내 팀이 나가는지" 판정 등)가 계속 쓰므로
     # 지우지 않고 그대로 남겨둔다 — 이 배분에서만 쓰지 않는다.
-    _plan = build_slot_plan(continent, len(countries), cl_cap, el_cf_cap)
+    _plan = build_slot_plan(continent, len(countries), cl_cap, el_cf_cap, ecl_cap=cf_cap)
 
     out = {"champions": [], "europa": [], "conference": []}
     # 나라별 (순위표, 커서) — 아래 정원 보충 패스에서 재사용한다.

@@ -523,7 +523,7 @@ def offseason_pass(conn, year, verbose=False):
             if origin == "nonplayer":
                 try:
                     from family.core import take_youth_coach
-                    fam = take_youth_coach(conn, nat, year, fam_taken)
+                    fam = take_youth_coach(conn, nat, year, fam_taken, rq)   # [2026-12-20] rq = 재능 적합·나라별 상한
                 except Exception:
                     fam = None
                 if fam is not None:

@@ -8743,7 +8743,8 @@ class WorldBrowserWindow(QDialog):
         lay.addWidget(split, 1)
 
         self._refresh_player_nat_combo()
-        self._refresh_player_list()
+        if not getattr(self, "_skip_tab_initial_list", False):   # [2026-12-20] 가족 창 '기록실 가기'면 검색 뒤 한 번만
+            self._refresh_player_list()
         return w
 
     # ════════════════════════════════════════════════════════════════
@@ -9195,7 +9196,8 @@ class WorldBrowserWindow(QDialog):
 
         self._mgr_detail_id = None
         self._refresh_mgr_nat_combo()
-        self._refresh_manager_list()
+        if not getattr(self, "_skip_tab_initial_list", False):   # [2026-12-20] 가족 창 '기록실 가기'면 검색 뒤 한 번만
+            self._refresh_manager_list()
         return w
 
     # ── 감독 검색: 필터 콤보 연동(선수 검색과 같은 동작) ──
@@ -9330,8 +9332,9 @@ class WorldBrowserWindow(QDialog):
             return None
         return next((t["id"] for t in getattr(self, "_mgr_team_cache", []) if t["name"] == txt), None)
 
-    def _on_manager_filter_reset(self):
-        """선수 검색 필터 초기화와 같은 방식 — 신호를 막고 값만 되돌린 뒤 한 번만 재조회."""
+    def _on_manager_filter_reset(self, *_a, refresh=True):
+        """선수 검색 필터 초기화와 같은 방식 — 신호를 막고 값만 되돌린 뒤 한 번만 재조회.
+        [2026-12-20] refresh=False면 재조회는 부른 쪽이 마지막에 한 번만 한다(가족 창 '세계 축구 기록실 가기')."""
         widgets = (self.mgr_nat_cont_combo, self.mgr_nat_combo, self.mgr_country_combo,
                    self.mgr_grade_combo, self.mgr_attack_combo, self.mgr_buildup_combo,
                    self.mgr_press_combo, self.mgr_type_combo, self.mgr_foreign_combo,
@@ -9360,7 +9363,8 @@ class WorldBrowserWindow(QDialog):
             setattr(self, cache, [])
         self._mgr_filter_debounce.stop()
         self._refresh_mgr_nat_combo()
-        self._refresh_manager_list()
+        if refresh:
+            self._refresh_manager_list()
 
     def _manager_filter_kwargs(self):
         status = self.mgr_status_combo.currentData() or "active"
@@ -9723,7 +9727,13 @@ class WorldBrowserWindow(QDialog):
     # 현역/은퇴(선수)·지금 신분(지도자)만 맞추고, 검색칸에는 식별코드(나는 내 이름)를 넣는다.
     def open_search_player(self, player_id):
         if self._player_search_tab_idx is not None:
-            self.tabs.setCurrentIndex(self._player_search_tab_idx)
+            # [2026-12-20 신민용 리포트: 기록실 가기 딜레이] 탭을 처음 여는 경우 빌드 때의 전체 목록 조회를 건너뛴다
+            # (아래에서 검색어를 넣고 한 번만 조회).
+            self._skip_tab_initial_list = True
+            try:
+                self.tabs.setCurrentIndex(self._player_search_tab_idx)
+            finally:
+                self._skip_tab_initial_list = False
         if not hasattr(self, "player_search_box"):
             self.open_to_player(player_id)
             return
@@ -9736,7 +9746,9 @@ class WorldBrowserWindow(QDialog):
         self._player_filter_debounce.stop()
         for b in (self.player_status_active_btn, self.player_status_retired_btn):
             b.blockSignals(True)
-        self._on_player_filter_reset()                 # 필터 초기화(목록 한 번 다시 읽음)
+        # [2026-12-20 신민용 리포트: "가족 창에서 세계 축구 기록실 가기 딜레이"] 필터 초기화 때의 목록 재조회를 빼고
+        # 아래에서 검색어를 넣은 뒤 한 번만 읽는다(예전: 초기화 때 전체 목록 + 검색 결과 = 2번).
+        self._on_player_filter_reset(refresh=False)
         (self.player_status_retired_btn if retired else self.player_status_active_btn).setChecked(True)
         for b in (self.player_status_active_btn, self.player_status_retired_btn):
             b.blockSignals(False)
@@ -9757,14 +9769,18 @@ class WorldBrowserWindow(QDialog):
 
     def open_search_manager(self, manager_id):
         if self._manager_search_tab_idx is not None:
-            self.tabs.setCurrentIndex(self._manager_search_tab_idx)
+            self._skip_tab_initial_list = True             # [2026-12-20] 첫 빌드의 전체 목록 조회 건너뜀(아래서 한 번만)
+            try:
+                self.tabs.setCurrentIndex(self._manager_search_tab_idx)
+            finally:
+                self._skip_tab_initial_list = False
         if not hasattr(self, "mgr_search_box"):
             self.open_to_manager(manager_id)
             return
         from constants import ai_manager_code
         mid = int(manager_id)
         code = (wb.get_manager_brief(mid) or {}).get("code") or ai_manager_code(mid)
-        self._on_manager_filter_reset()
+        self._on_manager_filter_reset(refresh=False)     # [2026-12-20] 재조회는 아래에서 한 번만(예전 2번)
         for cb in (self.mgr_role_combo, self.mgr_status_combo):
             cb.blockSignals(True)
         self._recent_manager_prepick(f"#{mid}")        # 지금 신분(감독·수석·유스 감독)·상태(현직·무직·은퇴)로
@@ -10982,7 +10998,7 @@ class WorldBrowserWindow(QDialog):
                 combo.setEditText(item_text)
                 break
 
-    def _on_player_filter_reset(self):
+    def _on_player_filter_reset(self, *_a, refresh=True):
         """[2026-08 신설, 신민용 요청: "우측 끝에 필터 초기화 버튼 —
         누르면 필터 전체가 초기화"] 모든 필터 위젯을 기본값으로 되돌리고
         딱 한 번만 재조회한다(각 위젯 리셋마다 개별 신호가 튀지 않도록
@@ -11074,7 +11090,8 @@ class WorldBrowserWindow(QDialog):
         # 다시 채워야 한다(단순 setCurrentIndex(0)만으로는 목록 자체가
         # 이전 대륙 선택으로 좁혀진 채 남아있음).
         self._refresh_player_nat_combo()
-        self._refresh_player_list()
+        if refresh:                     # [2026-12-20] False면 부른 쪽이 마지막에 한 번만 재조회
+            self._refresh_player_list()
 
     # ── [2026-09 신설, 신민용 요청 43번] 나머지 검색 탭의 필터 초기화 ──
     # 선수 검색의 _on_player_filter_reset과 완전히 같은 원칙:

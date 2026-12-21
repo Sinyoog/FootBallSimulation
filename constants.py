@@ -1359,32 +1359,36 @@ HIGH_BREAK_PROB = 0.40
 #
 # [확률] 예전엔 상위 등급일수록 새 게임 랜덤 확률이 높았다(월드클래스
 # 15%가 최다) — 신민용 확정으로 9등급 전부 동일 확률(1/9)로 바꿨다.
+# [2026-12-20 신민용 확정 — 10단계] 월드클래스를 95~99로 좁히고 그 아래를 슈퍼스타 90~94 · 탑클래스(새로 추가) 83~89 ·
+# 엘리트 74~82로 다시 나눈다. 슈퍼스타는 기존 키(superstar)를 그대로 쓰고 범위만 바꾼다(기존 세이브 등급 값 유지 —
+# 이미 만든 선수는 고를 때의 등급 그대로). 쉬움·보통 무작위 = 10등급 각 1/10, 어려움 = TALENT_TIER_HARD_PROB(신 제외).
 TALENT_TIERS = {
     # [2026-08 확장, 신민용 지시] 신 등급도 talent_cap을 100 고정이 아니라
     # 100~105 사이에서 랜덤으로 뽑는다 — "신 등급이라고 다 100에서 끝나는
     # 게 아니라, 그중에서도 진짜 초월적인 개체는 105까지 간다"는 의도.
     # cap_min은 여전히 100이라 "신은 최소 100은 보장"은 그대로 유지된다.
-    "god":         {"prob": 1/9, "cap_min": 100, "cap_max": 105},
-    "worldclass":  {"prob": 1/9, "cap_min": 92,  "cap_max": 99},
-    "superstar":   {"prob": 1/9, "cap_min": 84,  "cap_max": 91},
-    "elite":       {"prob": 1/9, "cap_min": 74,  "cap_max": 83},
-    "pro":         {"prob": 1/9, "cap_min": 64,  "cap_max": 73},
-    "semipro":     {"prob": 1/9, "cap_min": 55,  "cap_max": 63},
-    "amateur":     {"prob": 1/9, "cap_min": 46,  "cap_max": 54},
-    "ordinary":    {"prob": 1/9, "cap_min": 37,  "cap_max": 45},
-    "untalented":  {"prob": 1/9, "cap_min": 28,  "cap_max": 36},
+    "god":         {"prob": 1/10, "cap_min": 100, "cap_max": 105},
+    "worldclass":  {"prob": 1/10, "cap_min": 95,  "cap_max": 99},
+    "superstar":   {"prob": 1/10, "cap_min": 90,  "cap_max": 94},
+    "topclass":    {"prob": 1/10, "cap_min": 83,  "cap_max": 89},
+    "elite":       {"prob": 1/10, "cap_min": 74,  "cap_max": 82},
+    "pro":         {"prob": 1/10, "cap_min": 64,  "cap_max": 73},
+    "semipro":     {"prob": 1/10, "cap_min": 55,  "cap_max": 63},
+    "amateur":     {"prob": 1/10, "cap_min": 46,  "cap_max": 54},
+    "ordinary":    {"prob": 1/10, "cap_min": 37,  "cap_max": 45},
+    "untalented":  {"prob": 1/10, "cap_min": 28,  "cap_max": 36},
 }
 
 # [신규] 재능 등급 한글/영문 표시명 — 새 게임 화면의 등급 선택 콤보박스와
 # 선수 패널의 뱃지가 이 하나의 표를 공유한다(표시 문구가 여러 곳에서
 # 따로 하드코딩되어 서로 어긋나는 걸 방지).
 TALENT_TIER_KO = {
-    "god": "신", "worldclass": "월드클래스", "superstar": "슈퍼스타",
+    "god": "신", "worldclass": "월드클래스", "superstar": "슈퍼스타", "topclass": "탑클래스",
     "elite": "엘리트", "pro": "프로", "semipro": "세미프로",
     "amateur": "아마추어", "ordinary": "평범", "untalented": "재능없음",
 }
 TALENT_TIER_EN = {
-    "god": "God", "worldclass": "World Class", "superstar": "Superstar",
+    "god": "God", "worldclass": "World Class", "superstar": "Superstar", "topclass": "Top Class",
     "elite": "Elite", "pro": "Professional", "semipro": "Semi-Pro",
     "amateur": "Amateur", "ordinary": "Ordinary", "untalented": "Untalented",
 }
@@ -1423,7 +1427,7 @@ def award_icon(award_type: str, fallback_map: dict = None) -> str:
     return "🏅"
 
 
-TALENT_TIER_ORDER = ["god", "worldclass", "superstar", "elite", "pro",
+TALENT_TIER_ORDER = ["god", "worldclass", "superstar", "topclass", "elite", "pro",
                      "semipro", "amateur", "ordinary", "untalented"]
 
 # [2026-08 신설, 난이도 시스템 13번] 어려움 난이도에서는 새 선수 생성 시 재능
@@ -1433,9 +1437,11 @@ TALENT_TIER_ORDER = ["god", "worldclass", "superstar", "elite", "pro",
 # 형태: 월드클래스5%/슈퍼스타12%/엘리트18%/프로20%/세미프로18%/아마추어12%/
 # 평범10%/재능없음5%.
 TALENT_TIER_ORDER_HARD = [t for t in TALENT_TIER_ORDER if t != "god"]
+# [2026-12-20 신민용 확정 — 10단계] 어려움: 월드클래스 4 · 슈퍼스타 6 · 탑클래스 14 · 엘리트 22 · 프로 25 · 세미프로 13 ·
+# 아마추어 8 · 평범 4 · 재능없음 4 (합 100, 신 0). 예전 8단계: 5/12/18/20/18/12/10/5.
 TALENT_TIER_HARD_PROB = {
-    "worldclass": 0.05, "superstar": 0.12, "elite": 0.18, "pro": 0.20,
-    "semipro": 0.18, "amateur": 0.12, "ordinary": 0.10, "untalented": 0.05,
+    "worldclass": 0.04, "superstar": 0.06, "topclass": 0.14, "elite": 0.22, "pro": 0.25,
+    "semipro": 0.13, "amateur": 0.08, "ordinary": 0.04, "untalented": 0.04,
 }
 
 # (구버전 호환) 예전 티어명을 새 티어로 매핑 — worldclass/elite/pro/semipro/
@@ -2823,6 +2829,25 @@ VY_SA_POT_WIN = 3
 #  · 후보 순서: 잠재력 높은 순 → 현재 OVR 높은 순 → 나이 많은 순 → 선수 id.
 #  · 인원 보충(_rebalance_squad_sizes)은 포지션 교체(pos_swap) 행도 대상. GK 행도 대상이지만 유스 GK가 없어 신인 그대로.
 VY_SA_SELECT_V3 = True   # [2026-12-01 본 게임 반영 — 10시즌 검증 통과 구성(EX) 기본 ON]
+# [2026-12-20 신민용 확정] 유스 신인 자리 대체(새 선발)의 자리 OVR 하한 상한 — 등록 등급의 1부만 하한 = min(리그 하한 − 3, 값).
+# S·SS급 1부 전력 외 수준(88)까지 유망주가 들어올 수 있게 한다(88~89를 선수단에 채우라는 뜻이 아니라 입구만 낮춤).
+# 하한을 낮추기만 한다(리그 하한 − 3이 이미 88 이하인 리그는 그대로). 신인 생성 범위·진로 시장은 건드리지 않음. 차후 확인.
+VY_ENTRY_LO_CAP = {"SS": 88, "S": 88}
+# [2026-12-20 유스 우선 공급 — 6판(10시즌 × 시드 2) 검증 구성: VY_V3_PARENT_FLOOR=True, VY_SEL_POT_CAP=False, VY_9B_PLACE=True]
+# 판정(결과 전 고정) 전부 통과: 필드 빈자리 유스 충원율 52%→63%, 유스팀 19~23세 적체 −47~49%, 29세 이하 은퇴율 −2.3~2.4%,
+# 무소속 0, 26명 초과 0.
+# [2026-12-20 신민용 확정] B2 제거·9-B 채택(아래 기본값 켬). 10-A(VY_V3_PARENT_FLOOR)는 처음엔 보류(끔)였다가
+# [2026-12-20 신민용 승인] 켬으로 바꿨다 — 지금 구성(10-A 켬 + B2 제거 + 9-B)은 위 6판 10시즌 검증 구성과 같다
+# (새 게임 1시즌 헤드리스 확인: 레알·바르사 유스 15세 OVR·잠재력 정상화, 오류·속도 변화 없음).
+# B2(18세 이상 유스 잠재력 ≤ 신인 행 잠재력) 사용 여부. True = 기존 그대로, False = 잠재력은 선발 순서로만
+# (잠재 95+ 신인 자리에는 잠재 95+ 유스만 — 이 보호는 스위치와 무관하게 유지).
+VY_SEL_POT_CAP = False
+# 9-B: 유스팀 19~23세 필드 선수를 매년 정원 여유가 있는 성인팀에 배치(virtual_youth.career_place_9b) — 자기 구단 B·C팀 →
+# 국내 → 같은 대륙 → 인접 대륙 → 세계. OVR 하한 = 보정 리그 하한 − 3(S·SS 1부는 VY_ENTRY_LO_CAP), 상한 = min(보정 상한 + 3,
+# 보정 하한 + 5), 등급 최대 인원 − VY_9B_HEADROOM까지만, 팀당 시즌 2명, 잠재력 상한 없음.
+VY_9B_PLACE = True
+VY_9B_AGES = (19, 23)
+VY_9B_HEADROOM = 1   # 9-B는 등급 최대 인원 − 1까지만 채운다(C~F급 24명, 그 외 25명)
 # [2026-11-28 신민용+GPT 확정 — V2 성인 진로 시장, 검증용 스위치: 기본 OFF] [같은 날 재설계 — 인원 보충 뒤 남은 빈자리만]
 # 켜면(V2 단독 모드이고 V3가 꺼져 있을 때만) 24세 정리 때 잠재력 85+ 필드 유스만 보류하고(나머지는 기존대로 정리), 보류 선수를
 # 신인 대체 후보에서 뺀 채 1차 인원 보충을 돌린 뒤, 남은 빈자리로 성인 구단을 찾아 주고, 못 찾은 보류 선수는 바로 정리한다
@@ -2961,6 +2986,9 @@ VY_V3_U21_MAX = 20
 # 하한 +2'(산하팀이 B팀 하나면 B팀 기준), 산하팀 없는 구단은 기존 범위 −8로 바꾼다. 우수·특급·현재 OVR은 그대로.
 # VY_GEN_V3가 켜져 있을 때만 의미가 있다.
 VY_V3_POT_NORMAL_LOW = False
+# [2026-12-20 10-A] 산하팀(B·C팀) 보유 구단 유스 생성에 모구단 한 부 아래 리그 하한을 최소 기준으로 보장(15세 OVR 중심·
+# 일반·우수 잠재력 범위). 특급·희귀 95+·75/20/5 비율 불변. 단독 적용은 보류였고 위 6판 검증 구성에 포함.
+VY_V3_PARENT_FLOOR = True   # [2026-12-20 신민용 승인 — 켬, 6판 검증 구성과 일치]
 VY_V3_NORMAL_LO = 10
 VY_V3_NORMAL_HI = 2
 VY_V3_NORMAL_NOAFF_SHIFT = 8
@@ -3266,7 +3294,10 @@ AGING_DECLINE = {
                      (46,50,0.70),(51,55,1.00),(56,999,1.50)],
     "worldclass":  [(29,31,1.00),(32,34,1.33),(35,37,1.33),(38,40,2.67),(41,45,4.00),
                      (46,50,5.00),(51,55,6.00),(56,999,7.00)],
-    "superstar":   [(29,31,1.50),(32,34,2.00),(35,37,2.30),(38,40,3.20),(41,45,3.50),
+    # [2026-12-20 10단계] superstar(90~94) = worldclass와 예전 superstar의 중간, topclass(83~89) = 예전 superstar(84~91) 값
+    "superstar":   [(29,31,1.25),(32,34,1.67),(35,37,1.82),(38,40,2.94),(41,45,3.75),
+                     (46,50,4.50),(51,55,5.25),(56,999,6.00)],
+    "topclass":    [(29,31,1.50),(32,34,2.00),(35,37,2.30),(38,40,3.20),(41,45,3.50),
                      (46,50,4.00),(51,55,4.50),(56,999,5.00)],
     # [2026-08 v3.5 재조정, 신민용+검토 확정: "elite~untalented 6개 등급이
     # 전부 38~40세에서 튀어 올랐다가 41세부터 오히려 낙폭이 다시 작아지는
@@ -3312,7 +3343,8 @@ MY_AGING_CURVE_A = True
 AGING_PROFILE_A = [(29, 30, 0.3), (31, 33, 0.5), (34, 35, 1.0), (36, 37, 1.1), (38, 38, 1.3), (39, 39, 1.5),
                    (40, 40, 1.7), (41, 41, 1.9), (42, 42, 2.1), (43, 43, 2.3), (44, 44, 2.5), (45, 50, 2.8),
                    (51, 55, 3.2), (56, 999, 3.6)]
-AGING_BASE_A = {"god": 0.39, "wc_top": 1.22, "worldclass": 1.76, "superstar": 2.50, "elite": 3.24, "pro": 3.43,
+# [2026-12-20 10단계] superstar 2.13(worldclass 1.76과 예전 superstar 2.50의 중간) · topclass 2.50(예전 superstar 값)
+AGING_BASE_A = {"god": 0.39, "wc_top": 1.22, "worldclass": 1.76, "superstar": 2.13, "topclass": 2.50, "elite": 3.24, "pro": 3.43,
                 "semipro": 4.44, "amateur": 4.56, "ordinary": 4.65, "untalented": 5.08}
 
 
@@ -7882,7 +7914,7 @@ O1_UP_MULT_MID_LO, O1_UP_MULT_FLOOR = 0.3, 0.15
 O1_FIRST_DOM_BASE = {1: 0.010, 2: 0.020}    # 첫 입단 — 자국 구단(부수별, 3부 이하 0.030)
 O1_FIRST_DOM_BASE_LOW = 0.030
 O1_FIRST_FOR_BASE = {"same_continent": 0.0003, "other": 0.0001}   # 첫 입단 — 해외 구단
-O1_TALENT_CLASS = {"god": "신급", "worldclass": "매우 높음", "superstar": "매우 높음",
+O1_TALENT_CLASS = {"god": "신급", "worldclass": "매우 높음", "superstar": "매우 높음", "topclass": "매우 높음",
                    "elite": "높음", "pro": "높음"}                # 나머지(세미프로 이하) = 일반
 O1_TALENT_DOM_MULT = {"일반": 1.0, "높음": 1.5, "매우 높음": 2.5, "신급": 4.0}
 O1_TALENT_FOR_MULT = {"일반": 0.0, "높음": 1.0, "매우 높음": 3.0, "신급": 8.0}
@@ -7929,9 +7961,9 @@ O1_DISPLAY_CAP = 16             # 오퍼 창 표시 상한(기존 창 크기 호
 #      나이 제한 없음(17세 차단 없음). 에이전트 영향은 이번 범위에 넣지 않는다.
 # False면 예전 O-1 첫 입단과 100% 동일.
 FJ2_ON = True
-FJ2_TARGET_BY_TALENT = {"god": 4.0, "worldclass": 4.0, "superstar": 4.0, "elite": 2.5, "pro": 2.5,
+FJ2_TARGET_BY_TALENT = {"god": 4.0, "worldclass": 4.0, "superstar": 4.0, "topclass": 4.0, "elite": 2.5, "pro": 2.5,
                         "semipro": 1.0, "amateur": 1.0, "ordinary": 1.0, "untalented": 1.0}
-FJ2_FOREIGN_PROB = {"elite": 0.01, "superstar": 0.03, "worldclass": 0.10, "god": 0.25}
+FJ2_FOREIGN_PROB = {"elite": 0.01, "topclass": 0.03, "superstar": 0.06, "worldclass": 0.10, "god": 0.25}   # [2026-12-20] 10단계
 FJ2_EARLY_SENIOR_TALENTS = ("worldclass", "god")
 FJ2_EARLY_SENIOR_MIN_OVR = 97
 FJ2_PROSPECT_MIN_AGE = 15   # MY_AGE16_RULES가 켜져 있으면 실제 하한은 MY_ADULT_JOIN_MIN_AGE(16)
@@ -8051,6 +8083,17 @@ NAT_V2_TITLE_NO_SACK = True              # 그해 주요 대회 우승이면 경
 #   정해지는 별도 난수라 전역 난수 흐름을 바꾸지 않는다. 끄면 예전과 같다(하한 99 상한은 켜고 끄는 것과 무관하게 항상).
 GK_RETIRE_FLOOR_P_ON = True
 GK_RETIRE_FLOOR_P = {"명문": 0.22, "S급1부": 0.17, "그외": 0.72}
+# [2026-12-21 ② 신민용 확정 (가)] 명문 SS·S 1부 GK 은퇴 대체 신인의 하한 확률만 따로 둔다.
+#   0.22는 "명문 필드 은퇴 자리의 22%가 신인으로 채워진다"는 2026-11 실측에 맞춘 값인데, 20시즌 실측으로는 그 비율이 5~7%로
+#   줄었다(GK는 85~90%가 신인). 같은 하한 노출 원칙으로 다시 맞추면 약 0.07. 다른 리그 명문 팀은 위 "명문" 0.22 그대로.
+#   None이면 끔(예전과 같음). 검증: 새 게임 20시즌 4판(12345·777·2024·31337) — GK 97+/95+ − 필드 +1.5/+2.8/−3.3/+2.8%p.
+GK_RETIRE_FLOOR_P_PRESTIGE_TOP = None
+# [2026-12-21 ② 신민용 확정 (가)] 승격 재구성(ai_lifecycle.apply_squad_turnover_after_movement)이 오버라이드 국가
+#   (COUNTRY_LEAGUE_OVR_OVERRIDE)에도 대륙·국가 보정을 더해 신인 목표 범위가 이중 보정되던 버그를 다른 신인 경로
+#   (은퇴 대체·스쿼드 보충·포지션 맞바꾸기)와 같게 고친다 — 2026-08-30 이중 보정 수정 때 하루 전에 생긴 이 함수만 빠졌다.
+#   신인 현재 OVR과 잠재력 하한이 같이 바뀐다(브라질·포르투갈 1부 승격 신인 약 −4~−6, 일본·모로코 +2~+4,
+#   승격팀 선수단 평균은 최대 약 0.5). False면 예전과 같다.
+PROMO_REBUILD_OVERRIDE_FIX = False
 # [2026-11-19 신설, 신민용 확정 — GK 교환 이적] ai_lifecycle._gk_swap_market 주석 참고.
 #   GK 3명 원칙 때문에 GK가 거의 안 움직여(연간 팀 이동률 0.1%) 5대리그 1부 주전 GK 공백이 채워지지 않았다.
 #   오프시즌 끝(_gk3_excess_move 직전)에 한 번, 5대리그 1부 GK 약점 팀이 다른 팀 GK와 1:1로 바꾼다(GK 인원 그대로).
@@ -8830,6 +8873,24 @@ ASSISTANT_PROMO_MIN_YEARS = 2            # 같은 팀 근무(연도 전환 기�
 ASSISTANT_PROMO_BASE = 0.35
 ASSISTANT_PROMO_FIT = (6.0, 8.0)
 ASSISTANT_PROMO_PRESTIGE_MULT = (1.0, 0.7, 0.4, 0.2)   # 명성 0·1·2·3
+# [2026-12-20 신민용 확정 — 산하팀 감독 → 자기 모구단 1군 내부 승격(드문 경로), 구현·단위 테스트 단계(기본 꺼짐)]
+#   산하팀 감독 성장은 바꾸지 않는다(기존 성장 규칙·원래 잠재력 그대로). 5시즌 12런에서 잠재력 개방·모구단 목표·×2 성장이
+#   다른 구단 1군 이직을 +23~65% 늘려(S1 불합격) 성장 변경은 전부 뺐다. 목표는 흔한 승격이 아니라 실제로 가끔 생기는 경로.
+#   ai_lifecycle._manager_turnover_run: 모구단 1군 공석마다 일반 시장(신인 자리 추첨 포함)보다 먼저 — 그 모구단의 현직
+#   산하팀 감독 중 재임 AFF_MGR_PROMO_MIN_YEARS년 이상 · 능력 ≥ 요구 능력 − AFF_MGR_PROMO_GAP인 사람을 먼저 거른 뒤 능력
+#   최고 1명(동점은 id 작은 쪽)만 심사. P = BASE × clamp((능력 − 요구 + GAP) / SPAN, 0, 1), 명문 배율 없음. 별도 시드
+#   (affpromo:salt:팀:연도) — 기존 공석 난수·전역 난수를 쓰지 않는다. 성공하면 기존 현직 이동과 같은 처리(산하팀 재임 종료
+#   'moved' → 그 자리 공석 대기열 → 이동 예산 −1 → 공통 부임 처리), 실패·적격자 없음이면 아무것도 바꾸지 않고 기존 시장 그대로.
+#   모의 계산(2002 저장본, 성장 변경 없음, 10년 30회): 내부 승격 약 0.45% — 세계 전체 연 1건 안팎.
+#   [2026-12-20 신민용 채택 — 기본 켬] 단위 테스트(끔 = 원본 동일·실패 경로 독립·승격 경로·선발 규칙·저장 무결성) 통과,
+#   5시즌 4런 R1 위반 0·내부 승격 3건(A 0·B 1·C 2). S1·S2는 세계 C만 대조군 범위 밖(불합격 기록 유지) — 원인 조사에서
+#   승격이 시장 지표를 직접 움직인 증거 없음(첫 승격 해엔 국소 변화뿐, 다음 해부터 세계 전체 경로가 갈라짐) → 원인 불명확한
+#   자연 변동으로 분류. 장기 관찰(승격 건수·규칙 위반)은 이후 전체 게임 검증에 포함. 끄면 원본과 완전히 같다.
+AFF_MGR_PROMO_ENABLED = True
+AFF_MGR_PROMO_MIN_YEARS = 2
+AFF_MGR_PROMO_GAP = 3.0
+AFF_MGR_PROMO_BASE = 0.35
+AFF_MGR_PROMO_SPAN = 8.0
 ASSISTANT_ROOKIE_SHARE = 0.60            # 신인 감독 자리 중 수석 출신(다른 팀 현직·무직) — 나머지는 은퇴 선수 직행(선출만)
 ASSISTANT_PICK_SIGMA = 8.0               # 수석 고르기: 능력이 자리 요구치에 가까울수록(가우스 폭)
 ASSISTANT_MGR_PICK_MAX_GAP = 10.0        # [C안 확정] 다른 팀·무직 수석을 감독으로: |감독 능력 − 자리 요구 능력| ≤ 이 값만 후보(바닥 가중 없음)

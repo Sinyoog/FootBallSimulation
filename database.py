@@ -4938,6 +4938,11 @@ def init_db(load=True):
         # 아니라 "국가대표를 그만두겠다는 선언"이라 커리어 기록(위
         # nat_retirement_log)에 남고, 은퇴/복귀 이력 자체가 의미를 갖는다.
         "ALTER TABLE my_player ADD COLUMN nat_retired INTEGER DEFAULT 0",
+        # [2026-12-20 신설, 신민용 요청] 프로 은퇴(게임은 계속) — 되돌릴 수 없음. 연도·주차·마지막 소속 팀 이름.
+        "ALTER TABLE my_player ADD COLUMN pro_retired INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN pro_retired_year INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN pro_retired_week INTEGER DEFAULT 0",
+        "ALTER TABLE my_player ADD COLUMN pro_retired_team TEXT DEFAULT ''",
         # 판매추진 상태 — 시작일/마지막오퍼일/이 기간 전용 거절횟수(일반
         # transfer_rejection_count와 의미가 달라 분리)/종료판정용 저점수
         # 연속주차 카운터.
@@ -5607,6 +5612,9 @@ def init_db(load=True):
         "ALTER TABLE my_player ADD COLUMN vy_aff_ok INTEGER DEFAULT 0",
         "ALTER TABLE my_player ADD COLUMN vy_wait_parent INTEGER DEFAULT 0",
         "ALTER TABLE my_player ADD COLUMN vy_wait_year INTEGER DEFAULT 0",
+        # [2026-12-21 신설, 신민용 요청: 플레이어 이름 변경] 처음 바꾸기 전 이름 — 이름을 열쇠로 쓰는 난수(오퍼·유스 관심
+        # ·매각 추진·유스 재능 추정)가 이름을 바꿔도 그대로이게(game_engine.rng_name). 비어 있으면 지금 이름을 쓴다.
+        "ALTER TABLE my_player ADD COLUMN seed_name TEXT DEFAULT ''",
         "ALTER TABLE intl_squad ADD COLUMN slot TEXT DEFAULT ''",
         # [2026-09 신설 — 감독 시스템 ③단계] 구단 목표를 팀에 저장한다.
         # 여태 my_player.club_ambition 한 칸뿐이라 "내 팀의 목표"만 존재했고,

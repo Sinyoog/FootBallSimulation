@@ -253,6 +253,99 @@ def _value_swap_pass(slot_filled, slots_only, value_fn, pos_of, has_sub, cap_fn=
     return swaps
 
 
+# [2026-12-21 성능 — 결과 동일, 신민용 요청 "1년 진행 딜레이" 1순위: 부포 맞교환 보정]
+# 포메이션 적합도(formation_fit_penalty_prepped)의 부포 경로는 포메이션 하나를 볼 때마다 _value_swap_pass를 새로 돌리며
+# (선수, 슬롯) 값을 value_fn → _pen → _mismatch_penalty / _sub_mult_pen 순으로 다시 계산했다 — 팀당 포메이션 23개,
+# 1년 52만 번. 이 값은 선수 묶음 (주포, OVR, 부포)와 슬롯 이름만으로 정해지는 순수 함수라(설정 상수가 같으면),
+# 묶음별로 한 번 구한 (미스매치, 유효값)을 모듈 전체에서 재사용한다. 계산식은 예전 _pen·value_fn 그대로다.
+# 맞교환 순서·비교식·상한 건너뛰기도 _value_swap_pass와 한 줄씩 같다(_fit_swap_pass) — 값을 꺼내는 곳만 다르다.
+# 설정(부포 감점·미스매치 표·V2·B안)이 바뀌면 통째로 버린다(_fit_rows의 서명 검사).
+_FIT_ROWS: dict = {}            # 선수 묶음 (주포, OVR, 부포) → {슬롯: (미스매치, OVR × (1 − 미스매치))}
+_FIT_SIG = [None]
+
+
+def _fit_rows():
+    import constants as _C
+    sig = (getattr(_C, "SUB_POSITIONS_ENABLED", False), _C.SUB_POS_OVR_COST, POSITION_MISMATCH_PENALTY[1],
+           getattr(_C, "SUB_POS_V2", False), getattr(_C, "SUB_POS_COST_MODE", "A"),
+           id(getattr(_C, "SUB_POS_COST_B", None)), id(getattr(_C, "POSITION_TIER_PCT", None)))
+    if sig != _FIT_SIG[0]:
+        _FIT_ROWS.clear()
+        _FIT_SIG[0] = sig
+    return _FIT_ROWS
+
+
+def _fit_cell(pl, slot_pos, row):
+    """예전 formation_fit_penalty_prepped의 _pen(pl, slot_pos)와 value_fn(pl[1] × (1 − _pen))을 그대로 계산해 row에 넣는다."""
+    _s = pl[2] if len(pl) > 2 else None
+    pen = (_sub_mult_pen(pl[1], pl[0], slot_pos) if (_s and _is_sub_slot(_s, slot_pos))
+           else _mismatch_penalty(pl[0], slot_pos))
+    v = row[slot_pos] = (pen, pl[1] * (1.0 - pen))
+    return v
+
+
+def _fit_swap_pass(slot_filled, slots_only, rows):
+    """_value_swap_pass(slot_filled, slots_only, value_fn=OVR × (1 − _pen), pos_of=pl[0],
+    has_sub=len(pl) > 2 and bool(pl[2]), cap_fn=pl[1])와 같은 일을 한다 — 값만 rows(묶음별 표)에서 꺼낸다."""
+    _cat = _POS_CATEGORY_GET
+    n = len(slots_only)
+    idx = [i for i in range(n)
+           if slot_filled[i] is not None
+           and _cat(slots_only[i], "ATK") != "GK"
+           and _cat(slot_filled[i][0], "ATK") != "GK"]
+    m = len(idx)
+    P = [slot_filled[i] for i in idx]
+    S = [slots_only[i] for i in idx]
+    H = [len(p) > 2 and bool(p[2]) for p in P]
+    if not any(H):
+        return 0
+    R = []
+    for p in P:
+        r = rows.get(p)
+        if r is None:
+            r = rows[p] = {}
+        R.append(r)
+    C = [p[1] for p in P]
+    V = []
+    for k in range(m):
+        x = R[k].get(S[k])
+        if x is None:
+            x = _fit_cell(P[k], S[k], R[k])
+        V.append(x[1])
+    T = [V[k] >= C[k] - 1e-12 for k in range(m)]
+    swaps = 0
+    for _round in range(3):
+        if all(T):
+            break
+        moved = False
+        for a in range(m):
+            for b in range(a + 1, m):
+                if not (H[a] or H[b]) or (T[a] and T[b]) or S[a] == S[b]:
+                    continue
+                pa, pb = P[a], P[b]
+                ra, rb = R[a], R[b]
+                x = ra.get(S[b])
+                if x is None:
+                    x = _fit_cell(pa, S[b], ra)
+                y = rb.get(S[a])
+                if y is None:
+                    y = _fit_cell(pb, S[a], rb)
+                na, nb = x[1], y[1]
+                if na + nb > V[a] + V[b] + 1e-9:
+                    P[a], P[b] = pb, pa
+                    R[a], R[b] = rb, ra
+                    H[a], H[b] = H[b], H[a]
+                    V[a], V[b] = nb, na
+                    C[a], C[b] = C[b], C[a]
+                    T[a], T[b] = V[a] >= C[a] - 1e-12, V[b] >= C[b] - 1e-12
+                    slot_filled[idx[a]], slot_filled[idx[b]] = pb, pa
+                    swaps += 1
+                    moved = True
+        if not moved:
+            break
+    return swaps
+
+
 def _any_sub_dict(slot_filled):
     for p in slot_filled:
         if p is not None and p.get("sub_pos"):
@@ -1174,8 +1267,12 @@ def formation_fit_penalty_prepped(prepped, slots_key, slots):
 
     # 1) 정확한 포지션 호환 매치
     # [2026-10 주포·부포] 부포 보유자(묶음 세 번째 값)만 개인 선호 순서. 예전 2개짜리 묶음도 그대로 받는다.
+    # [2026-12-21 성능 — 결과 동일] 슬롯 n개가 다 차면 남은 선수(벤치)는 1·2·3단계 어디서도 빈 슬롯을 못 찾으므로
+    # 거기서 멈춘다. _has_sub는 벤치 선수 때문에만 True가 되면 결과가 같다 — 맞교환은 배치된 선수 중 부포 보유자가
+    # 없으면 아무것도 안 하고(_fit_swap_pass), 부포 없는 선수의 미스매치는 두 경로가 같은 _mismatch_penalty다.
     _has_sub = False
     left = []
+    nfill = 0
     for pl in prepped:
         got = -1
         _sub = pl[2] if len(pl) > 2 else None
@@ -1188,10 +1285,13 @@ def formation_fit_penalty_prepped(prepped, slots_key, slots):
                 break
         if got >= 0:
             filled[got] = pl
+            nfill += 1
+            if nfill == n:
+                break
         else:
             left.append(pl)
 
-    if left:
+    if left and nfill < n:
         # 2) 카테고리 매치
         left2 = []
         for pl in left:
@@ -1220,19 +1320,28 @@ def formation_fit_penalty_prepped(prepped, slots_key, slots):
     if _has_sub:
         # [2026-10 주포·부포] 부포 슬롯은 OVR −1에 해당하는 미스매치. 맞교환 보정은 이 경로의 목적함수
         # (OVR × (1 − 미스매치), 주발 없음)로 따로 돈다 — 실제 경기 배치(_slot_value)와 독립.
-        def _pen(pl, slot_pos):
-            _s = pl[2] if len(pl) > 2 else None
-            return _sub_mult_pen(pl[1], pl[0], slot_pos) if (_s and _is_sub_slot(_s, slot_pos)) else _mp(pl[0], slot_pos)
-        _value_swap_pass(filled, slots, lambda pl, s: pl[1] * (1.0 - _pen(pl, s)), lambda pl: pl[0],
-                         lambda pl: len(pl) > 2 and bool(pl[2]), cap_fn=lambda pl: pl[1])
+        # [2026-12-21 성능 — 결과 동일] 값은 묶음별 표(_fit_rows)에서 — 위 _FIT_ROWS 주석.
+        _rows = _fit_rows()
+        _fit_swap_pass(filled, slots, _rows)
+        for slot_pos, pl in zip(slots, filled):
+            if pl is None:
+                continue
+            ovr = pl[1]
+            r = _rows.get(pl)
+            if r is None:
+                r = _rows[pl] = {}
+            x = r.get(slot_pos)
+            if x is None:
+                x = _fit_cell(pl, slot_pos, r)
+            weighted_penalty += ovr * x[0]
+            total_ovr += ovr
     else:
-        _pen = None
-    for slot_pos, pl in zip(slots, filled):
-        if pl is None:
-            continue
-        ovr = pl[1]
-        weighted_penalty += ovr * (_pen(pl, slot_pos) if _pen is not None else _mp(pl[0], slot_pos))
-        total_ovr += ovr
+        for slot_pos, pl in zip(slots, filled):
+            if pl is None:
+                continue
+            ovr = pl[1]
+            weighted_penalty += ovr * _mp(pl[0], slot_pos)
+            total_ovr += ovr
     if total_ovr <= 0:
         return 0.0
     return weighted_penalty / total_ovr

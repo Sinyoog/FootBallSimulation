@@ -1305,6 +1305,8 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
         _STAR_NAT_CTX["on"] = False   # [2026-10] STAR_NAT_IGNORE_QUOTA 구간 끝
         _STAR_NAT_CTX["protect"] = {}
         _foreign_floor_end()   # [2026-10] SEASON_FOREIGN_ADULT 구간 끝
+    if getattr(_C_youth_age, "VY_9B_PLACE", False):
+        _VY.career_place_9b(_VY._cur(c), year)   # [2026-12-20 유스 우선 공급 9-B] 19~23세 진로 배치 — 인원 보충(2차) 뒤·exit95 앞
     if getattr(_C_youth_age, "VY_EXIT95", False):
         import youth_paths as _YP
         _YP.run_exit95(c, year)   # [2026-12-01 실험] 95+ 유스 외부 진출 — B2 선발(1·2차 인원 보충)·전 세계 외국인 정원 보정이 모두 끝난 뒤
@@ -4975,6 +4977,11 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
             else:
                 _fl_cls = "그외"
             _fl_p = float((getattr(_CyY, "GK_RETIRE_FLOOR_P", {}) or {}).get(_fl_cls, 1.0))
+            # [2026-12-21 ② GK — 스위치 GK_RETIRE_FLOOR_P_PRESTIGE_TOP, constants 주석 참고] 명문 중 SS·S 1부만 별도 확률.
+            _fl_pt = getattr(_CyY, "GK_RETIRE_FLOOR_P_PRESTIGE_TOP", None)
+            if (_fl_pt is not None and _fl_cls == "명문" and _fl_ti
+                    and _fl_ti[1] == 1 and _fl_ti[0] in ("SS", "S")):
+                _fl_p = float(_fl_pt)
             import zlib as _zl_fl
             _fl_u = (_zl_fl.crc32(f"gkfloor:{r['id']}:{year}".encode("utf-8")) & 0xFFFFFFFF) / 4294967296.0
             _floor_on = _fl_u < _fl_p
@@ -15697,11 +15704,58 @@ def _v2_cleanup(c, year, aff, ladder, by_team, meta, over, size, cur_f, grp, _ok
     MY_YOUTH_AGE_DECISION.clear()
     _my_y = _my_youth_info(c, aff)
 
+    # [2026-12-21 성능 — 결과 동일, 신민용 요청 "1년 진행 딜레이"] 받을 팀(색인 idx_*, 산하팀 제외)의 인원(size)과
+    # 포지션 그룹 인원(grp)은 이 함수 안에서 늘기만 한다(줄어드는 쪽은 나가는 산하팀뿐). 그래서 한 번 꽉 찼거나
+    # (size ≥ smax) 그 그룹이 상한(YOUTH_POS_GROUP_CAP)에 닿은 팀은 그 그룹 선수에게 끝까지 _ok가 None이다.
+    # 정리 대상이 많아진 해(세계가 몇 년 돌아간 뒤)에는 선수마다 나라·대륙·세계 목록을 단계별로 여러 번 훑어
+    # _ok 호출이 연 1천만 번을 넘었다 — 대부분 이런 팀이었다.
+    # 그래서 포지션 그룹별로 "아직 받을 수 있는 팀"만 남긴 목록을 따로 들고(팀이 막히는 순간 그 팀이 든 목록에서만
+    # 지운다) 아래 조건일 때 그 목록을 훑는다:
+    #   · 탐색 상한이 없거나(③ 넓힌 재탐색), · 시작 위치 아래 남은 팀 수(i+1)가 상한(3000) 이하 — 이때는 걸음 수가
+    #     상한에 닿을 수 없어 결과에 영향이 없다. 그 밖(상한이 실제로 걸릴 수 있는 긴 목록)은 예전 목록 그대로 훑는다.
+    # 남은 팀의 순서가 같고 빠진 팀은 어차피 _ok가 None이라, 고르는 팀(처음 통과하는 팀)이 예전과 같다.
+    _gcap = _Cy.YOUTH_POS_GROUP_CAP
+    _flt = {}
+    _s_of = {t_: s_ for s_, t_ in idx_all}
+
+    def _blocked(t_, g_):
+        m_ = meta.get(t_)
+        return (m_ is None or size.get(t_, 0) >= m_["smax"]
+                or grp.get(t_, {}).get(g_, 0) >= _gcap.get(g_, 99))
+
+    def _filtered(idx, g_):
+        f = _flt.get((id(idx), g_))
+        if f is None:
+            fi = [e for e in idx if not _blocked(e[1], g_)]
+            f = _flt[(id(idx), g_)] = (fi, [e[0] for e in fi], idx)   # idx도 들고 있어 id가 재사용되지 않게
+        return f
+
+    def _drop_blocked(t_):
+        """t_가 방금 선수를 받았다 — 이제 막힌 그룹이 있으면 그 그룹 목록(세계·나라·대륙)에서 t_를 지운다."""
+        m_ = meta.get(t_)
+        e = (_s_of.get(t_), t_)
+        if m_ is None or e[0] is None:
+            return
+        for g_ in ("GK", "DF", "MF", "FW"):
+            if not _blocked(t_, g_):
+                continue
+            for orig in (idx_all, idx_cn.get(m_["cname"]), idx_ct.get(m_["cont"])):
+                f = _flt.get((id(orig), g_)) if orig is not None else None
+                if f is None:
+                    continue
+                k = bisect.bisect_left(f[0], e)
+                if k < len(f[0]) and f[0][k] == e:
+                    del f[0][k]
+                    del f[1][k]
+
     def _find(p, seller, margin, idx, keys, excl_cn=(), excl_ct=None, max_steps=3000):
         """1차 _find와 같은 규칙(주전 11번째 OVR ≤ 선수 OVR + margin인 팀 중 가장 높은 팀부터) +
         이미 앞 단계에서 본 나라·대륙은 건너뛴다(같은 구단 중복 탐색 방지)."""
         o = p["ovr"] or 0
         i = bisect.bisect_right(keys, o + margin) - 1
+        if idx and (max_steps is None or i + 1 <= max_steps):   # 상한이 결과에 영향 없는 탐색 — 위 주석
+            idx, keys = _filtered(idx, _POS_GROUP.get(p["position"], "FW"))[:2]
+            i = bisect.bisect_right(keys, o + margin) - 1
         steps = 0
         while i >= 0 and (max_steps is None or steps < max_steps):
             _s, t = idx[i]
@@ -15811,6 +15865,8 @@ def _v2_cleanup(c, year, aff, ladder, by_team, meta, over, size, cur_f, grp, _ok
             _gk = _POS_GROUP.get(p["position"], "FW")
             grp[t][_gk] = grp[t].get(_gk, 0) - 1
             grp.setdefault(bt, {})[_gk] = grp.get(bt, {}).get(_gk, 0) + 1
+            if bt not in aff:
+                _drop_blocked(bt)          # 받을 팀 인원·그룹 인원이 늘었다 → 막혔으면 목록에서 지운다(위 주석)
             over[t] -= 1
             if bt in aff:
                 over[bt] = over.get(bt, 0) + 1
@@ -17215,6 +17271,62 @@ def _manager_turnover_run(c, year, season=None):
     # [2026-12 수석코치 2단계] 내부 승격 · 수석 출신 신인 감독(assistant_coach 머리 주석). 꺼져 있으면 None.
     import assistant_coach as _AC
     _acx = _AC.MarketCtx(c, year, salt) if (queue and _AC.enabled()) else None
+    # [2026-12-20 산하팀 감독 → 모구단 내부 승격 — constants.AFF_MGR_PROMO_ENABLED 주석] 꺼져 있으면 아무것도 읽지 않는다.
+    _apm_on = bool(getattr(_Cpool, "AFF_MGR_PROMO_ENABLED", False)) and bool(queue)
+    _apm_kids = {}          # 모구단 -> [산하팀]
+    _apm_st = None
+    if _apm_on:
+        for _r in c.execute("SELECT id, parent_team_id FROM teams WHERE classification_status='AFFILIATE' "
+                            "AND COALESCE(parent_team_id,0)>0 ORDER BY id"):
+            _apm_kids.setdefault(int(_r[1]), []).append(int(_r[0]))
+        _apm_st = {"vac": 0, "with_aff_mgr": 0, "eligible": 0, "checked": 0, "promoted": 0, "rows": []}
+        _apm_yrs = int(getattr(_Cpool, "AFF_MGR_PROMO_MIN_YEARS", 2))
+        _apm_gap = float(getattr(_Cpool, "AFF_MGR_PROMO_GAP", 3.0))
+        _apm_base = float(getattr(_Cpool, "AFF_MGR_PROMO_BASE", 0.35))
+        _apm_span = float(getattr(_Cpool, "AFF_MGR_PROMO_SPAN", 8.0))
+
+    def _apm_try(tid_, req_):
+        """모구단 tid_ 공석의 내부 승격 심사 → 승격할 감독 id 또는 None. 상태를 바꾸지 않는다(호출 쪽이 처리).
+        자격(현직·재임 연수·능력 하한·재부임 금지·이번 시장 미부임)을 먼저 거른 뒤 능력 최고 1명(동점 id 작은 쪽)만
+        별도 시드 난수 1회로 판정 — 기존 공석 난수(vr)·전역 random을 쓰지 않는다."""
+        _apm_st["vac"] += 1
+        if req_ is None or tid_ in _mil_tids_mgr:
+            return None
+        pool_ = []
+        for at_ in _apm_kids.get(tid_, ()):
+            lk_ = cur_mgr.get(at_)
+            if not lk_:
+                continue
+            m_ = lk_["manager_id"]
+            if busy.get(m_) != at_ or m_ in taken or m_ not in mgrs or at_ in _mil_tids_mgr:
+                continue
+            pool_.append((m_, lk_))
+        if pool_:
+            _apm_st["with_aff_mgr"] += 1
+        el_ = []
+        for m_, lk_ in pool_:
+            if year - int(lk_.get("start_year") or year) < _apm_yrs:
+                continue
+            ab_ = float(mgrs[m_].get("manager_ability") or 0.0)
+            if ab_ <= 0.0 or ab_ < float(req_) - _apm_gap:
+                continue
+            if (tid_, m_) in _rehire_ban:
+                continue
+            el_.append((ab_, m_))
+        if not el_:
+            return None
+        _apm_st["eligible"] += 1
+        ab_, m_ = min(el_, key=lambda x_: (-x_[0], x_[1]))
+        fit_ = max(0.0, min(1.0, (ab_ - float(req_) + _apm_gap) / _apm_span))
+        p_ = _apm_base * fit_
+        _apm_st["checked"] += 1
+        hit_ = p_ > 0 and random.Random(zlib.crc32(f"affpromo:{salt}:{tid_}:{year}".encode("utf-8"))).random() < p_
+        if hit_:
+            _apm_st["promoted"] += 1
+            _apm_st["rows"].append([int(m_), int(busy[m_]), int(tid_), int(ab_), round(float(req_), 2),
+                                    round(ab_ - float(req_), 2), int(year - int(dict(cur_mgr[busy[m_]]).get("start_year") or year))])
+            return m_
+        return None
     # [2026-10 ⑤ 계측 — 순수 관찰, 난수·상태 불변] 51~200위(팀 OVR 순위) 클럽에 있는
     # 능력 90+ 현직 감독이 상위 50 공석에서 어느 단계에서 멈추는지 센다.
     # constants.MANAGER_MOVE_TRACE가 True일 때만(기본 False). 결과는 stats["mtrace"].
@@ -17425,7 +17537,23 @@ def _manager_turnover_run(c, year, season=None):
         # [⑤-1 변형] 외국인 쪽 공석이면 이미 뽑힌 국적 + 자국은 추가 칸에서 뺀다.
         _xs_excl = (set(_nat_plans[0]) | {_home}) if (_xs_here and _xs_mode == "foreign") else None
         chosen = None
-        if vr.random() >= rookie_p:
+        if _apm_on and tid in _apm_kids:
+            # [2026-12-20] 모구단 공석 — 일반 시장보다 먼저 자기 산하팀 감독 내부 승격 심사. 성공하면 아래 현직 이동과
+            # 같은 처리(산하팀 재임 종료 'moved' → 그 자리 공석 대기열 → 이동 예산 −1)를 하고 일반 시장을 건너뛴다.
+            _apm_mid = _apm_try(tid, _req_ab)
+            if _apm_mid is not None:
+                old_tid = busy.pop(_apm_mid)
+                old_link = cur_mgr.get(old_tid)
+                if old_link:
+                    ends.append((year, "moved", old_link["link_id"]))
+                queue.append(old_tid)
+                queue.sort(key=lambda x: -teams.get(x, {}).get("level", 0.0))
+                move_budget -= 1
+                stats["moved"] += 1
+                stats["aff_promoted"] = stats.get("aff_promoted", 0) + 1
+                chosen = _apm_mid
+                _ch_base, _ch_move = teams.get(old_tid, {}).get("level", 0.0), True
+        if chosen is None and vr.random() >= rookie_p:
             if _jt_on:
                 _jt_searched = True
             # 후보 창은 상한과 같다. 한 바퀴에서 아무도 못 구하면(후보가
@@ -18132,6 +18260,8 @@ def _manager_turnover_run(c, year, season=None):
         stats.update({"ac_mkt_" + k: v for k, v in _acx.stats.items()})
         if _acx.notes:          # [2026-12-18 유스 감독 2단계] 신인 자리 임명 출처(측정용 — 판정·난수 무관)
             stats["ac_mkt_notes"] = list(_acx.notes)
+    if _apm_st is not None:   # [2026-12-20 산하팀 감독 내부 승격] 측정용(판정·난수 무관)
+        stats["aff_promo"] = _apm_st
     _LAST_MANAGER_MARKET = stats
     return changed
 
@@ -18460,7 +18590,13 @@ def apply_squad_turnover_after_movement(rescale_jobs, year, turnover_frac=0.25,
         bonus = round(CONTINENT_OVR_BONUS.get(continent, 0) + COUNTRY_OVR_ADJ.get(cname, 0))
         rng = get_ovr_range(grade, tier, cname)
         if rng:
-            lo, hi = rng[0] + bonus, rng[1] + bonus
+            # [2026-12-21 ② 승격 재구성 이중 보정 — 스위치 PROMO_REBUILD_OVERRIDE_FIX, constants 주석 참고]
+            # 오버라이드 국가는 리그 범위에 이미 그 나라 보정이 들어 있다 — 은퇴 대체·스쿼드 보충과 같게 보정을 더하지 않는다.
+            if (getattr(_CyY, "PROMO_REBUILD_OVERRIDE_FIX", False)
+                    and cname in getattr(_CyY, "COUNTRY_LEAGUE_OVR_OVERRIDE", {})):
+                lo, hi = rng[0], rng[1]
+            else:
+                lo, hi = rng[0] + bonus, rng[1] + bonus
         else:
             lo, hi = 40, 55
         # [2026-09 신설, database.roll_potential_ovr 정의부 주석 참고] 이

@@ -60,14 +60,14 @@ def t1():
         mx, my = st.fmean(x), st.fmean(y)
         return sum((p - mx) * (q - my) for p, q in zip(x, y)) / len(x) / (st.pstdev(x) * st.pstdev(y))
     ca, cb, vc = corr(A, C), corr(B, C), st.pvariance(C)
-    check("T1 가문 쪽 부모 한 명과 상관 0.4·배우자와 무관·분산 1",
-          abs(ca - 0.4) < 0.01 and abs(cb) < 0.01 and abs(vc - 1) < 0.02,
+    check(f"T1 가문 쪽 부모 한 명과 상관 {F.FOOT_B}·배우자와 무관·분산 1",   # [2026-12-21] 0.4 → 0.6
+          abs(ca - F.FOOT_B) < 0.01 and abs(cb) < 0.01 and abs(vc - 1) < 0.02,
           f"가문 쪽 부모 {ca:.3f} 배우자 {cb:.3f} 분산 {vc:.3f}")
 
 
 # ── T2 상속 표 재현 ─────────────────────────────────────────────────────────────────────────────────────
 def t2():
-    exp = {70: (56, 1.4, 0.45), 90: (66, 5.3, 2.0), 99: (75, 14.8, 6.8)}
+    exp = {70: (61, 1.49, 0.37), 90: (74, 11.1, 4.25), 99: (87, 40.2, 22.7)}   # [2026-12-21] 계수 0.6 계산값(예전 0.4: 56/66/75)
     rng = random.Random(2)
     lines, ok = [], True
     for cap, (med, p90, p95) in exp.items():
@@ -88,14 +88,18 @@ def t2():
 # ── T3 지휘 재능 ────────────────────────────────────────────────────────────────────────────────────────
 def t3():
     rng = random.Random(3)
-    zs = [F.child_coach_z(rng.gauss(0, 1), rng) for _ in range(100000)]
+    # [2026-12-21] 지휘 재능 = 0.4 × 자기 타고난 축구 z + 잡음 — 축구 재능 평범 = 표준정규, 축구 재능 99급 본인 상위1% ≈ 19.2%
+    fz = [rng.gauss(0, 1) for _ in range(100000)]
+    zs = [F.child_coach_z(z, rng) for z in fz]
     zf = F.talent_cap_to_z(99)
     top = [F.child_coach_z(zf, rng) for _ in range(200000)]
     thr = F._ND.inv_cdf(0.99)
     p = sum(1 for z in top if z > thr) / len(top) * 100
-    check("T3 지휘 재능 평범 부모 = 표준정규, 최상위 아버지 상위1% ≈ 1.9%",
-          abs(st.fmean(zs)) < 0.01 and abs(st.pvariance(zs) - 1) < 0.02 and 1.6 <= p <= 2.3,
-          f"평균 {st.fmean(zs):.3f} 분산 {st.pvariance(zs):.3f} 상위1% {p:.2f}%")
+    mx, my = st.fmean(fz), st.fmean(zs)
+    cr = sum((a - mx) * (b - my) for a, b in zip(fz, zs)) / len(fz) / (st.pstdev(fz) * st.pstdev(zs))
+    check("T3 지휘 재능 = 자기 축구 재능과 상관 0.4·분산 1, 축구 재능 99급 본인 상위1% ≈ 19.2%",
+          abs(st.fmean(zs)) < 0.01 and abs(st.pvariance(zs) - 1) < 0.02 and abs(cr - F.COACH_R) < 0.01 and 18.4 <= p <= 20.0,
+          f"평균 {st.fmean(zs):.3f} 분산 {st.pvariance(zs):.3f} 상관 {cr:.3f} 상위1% {p:.2f}%")
 
 
 # ── T4 인생 계획 분포 ───────────────────────────────────────────────────────────────────────────────────
@@ -599,7 +603,7 @@ def t23():
     def ana(z, p):                                   # 계산값: 자녀 z ~ N(0.4z, 0.84)
         thr = F._ND.inv_cdf(F.POT_CDF[p - 2])
         return (1 - F._ND.cdf((thr - F.FOOT_B * z) / F.FOOT_NOISE)) * 100
-    targets = {99: (14.7, 6.85), 105: (21.4, 10.95)}
+    targets = {99: (40.24, 22.69), 105: (57.8, 38.02)}   # [2026-12-21] 계수 0.6 계산값(예전 0.4: 99 14.7/6.85 · 105 21.4/10.95)
     rng = random.Random(23)
     res, ok_t = {}, True
     for cap, (t90, t95) in targets.items():
@@ -634,7 +638,7 @@ def t23():
     kid_after = tuple(snap.execute("SELECT * FROM family_members WHERE id=?", (kid,)).fetchone())
     compat = (cap1 == 103 and abs(z1 - F.talent_cap_to_z(103)) < 1e-12 and z1 != old_z(99) and n_ev == 1
               and z2 == z1 and n_ev2 == 1 and kid_after == kid_before)
-    check("T23 재능 꼬리 C·D안 — 94 이하 그대로·99 = 14.7/6.85%·105 = 21.4/10.95%·역전 없음·끊김 없음·기존 세이브 z 1번 재계산",
+    check("T23 재능 꼬리 C·D안 — 94 이하 그대로·99 = 40.2/22.7%·105 = 57.8/38.0%(계수 0.6)·역전 없음·끊김 없음·기존 세이브 z 1번 재계산",
           same94 and ok_t and mono and cont and compat,
           f"94 이하 같음 {same94} · 99/105 (계산 90+,95+ / 20만 뽑기 90+,95+) {res} · 단조 {mono} · 94→95 {jump:.3f} · "
           f"세이브: 처음 재능 {cap1} z {old_z(99):.3f}→{z1:.3f} 재계산 {n_ev}번 · 다시 불러와도 {z2 == z1} · 자녀 그대로 {kid_after == kid_before}")

@@ -907,7 +907,8 @@ class NewPlayerDialog(QDialog):
             mark = " ← 현재 선택" if cur == t else ""
             lines.append(f"· {TALENT_TIER_KO[t]}: {cfg['cap_min']}~{cfg['cap_max']}{mark}")
         if cur is None:
-            lines.append("<br>🎲 랜덤 선택 시 9개 등급 중 균등 확률(각 1/9)로 추첨됩니다.")
+            lines.append(f"<br>🎲 랜덤 선택 시 {len(TALENT_TIER_ORDER)}개 등급 중 균등 확률(각 1/{len(TALENT_TIER_ORDER)})로 "
+                         "추첨됩니다(어려움은 신 제외 별도 확률).")
         return self._note_html("재능 등급 — 숨겨진 스탯 성장 상한", lines)
 
     def _note_for_position(self):

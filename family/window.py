@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """가문 시스템 7단계(+2026-12-19 개편) — 가족 창(한 개만).
 
-왼쪽 = 두 가지 보기: [목록](펼치고 접는 트리 목록, 처음엔 3세대까지 펼침) / [가계도](메인 화면처럼 선으로 이은 그림, 전체 세대).
-오른쪽 = 구성원마다 칸 나뉜 표(세계 축구 기록실처럼): 이름·관계·국적·나이·능력·신분·소속·부모·배우자·자녀,
+왼쪽 = 두 가지 보기: [목록](펼치고 접는 트리 목록 "이름 (성별)", 처음엔 3세대까지 펼침) / [가계도](메인 화면처럼 선으로 이은
+  그림, 전체 세대 — "가계도" 글자 오른쪽 [세로] 버튼으로 가로(세대 아래로)·세로(세대 오른쪽으로) 전환).
+오른쪽 = 구성원마다 칸 나뉜 표(세계 축구 기록실처럼): 이름·배우자(있을 때만)·관계·국적·나이·능력·신분·소속·부모·자녀,
   맨 아래 '세계 축구 기록실 가기' 버튼(기록실에서 그 사람을 검색한 결과 — 선수·지도자가 아니면 비활성).
   · "이름" 칸(파란색)을 누르면 이름 변경 — 저장 위치는 기록실과 같다(선수 → 기록실 선수 이름 변경 창,
     감독·유스 감독·수석 → 기록실 감독 이름 변경 창, 아직 선수·감독이 아닌 가족 → family.core.rename_member).
@@ -53,19 +54,53 @@ def relation_text(m):
     return gen_name(m["gen"]) + " · " + ("남" if m["sex"] == "M" else "여")
 
 
+def tree_label(m):
+    """[2026-12-20 신민용 요청] 목록 보기 한 줄 = "이름 (성별)" — 쌍둥이·나는 괄호 안에 이어 붙인다.
+    예: "김민수 (남)", "김지아 (여 · 쌍둥이)", "김철수 (남 · 나)"."""
+    tags = ["남" if m.get("sex") == "M" else "여"]
+    if m.get("twin") and not m.get("is_player"):
+        tags.append("쌍둥이")
+    if m.get("is_player"):
+        tags.append("나")
+    return f"{m['name']} ({' · '.join(tags)})"
+
+
+COACH_COLOR = "#ffcc66"      # 가계도 칸 '감독' 분류 색(FamilyGraph.KIND_COLORS)과 같은 색
+
+
+def ability_parts(m):
+    """'능력' 칸 = [(글자, 색 또는 None), ...] — 색이 있는 조각만 그 색으로 그린다(grid_rows는 글자만 이어 붙인다).
+    [2026-12-21 신민용 요청] 쉬움 모드에서만 숨은 재능을 보여준다:
+      · 선수 진로가 남은 아들 = "한계 OVR 87" / 현역 선수가 된 자녀 = "OVR 64 (한계 87)"
+      · 딸·지도자(일반) 진로 아들 = "감독 재능 72", 은퇴한 선수 = "은퇴 당시 OVR 80 · 감독 재능 72" — 감독 재능 숫자는 감독 색.
+    나(플레이어)·감독·코치 칸과 보통·어려움 모드는 예전 그대로."""
+    has_ab = m.get("ability") is not None and bool(m.get("ability_name"))
+    parts = [(f"{m['ability_name']} {m['ability']}", None)] if has_ab else []
+    if m.get("show_limit") and not m.get("is_player"):
+        lim, ct = m.get("limit"), m.get("coach_talent")
+        if lim:
+            if not has_ab:
+                parts = [(f"한계 OVR {lim}", None)]
+            elif m.get("ability_name") == "OVR":
+                parts = [(f"OVR {m['ability']} (한계 {lim})", None)]
+        if ct is not None:
+            parts += [((" · " if parts else "") + "감독 재능 ", None), (str(ct), COACH_COLOR)]
+    return parts or [("-", None)]
+
+
 def grid_rows(m):
     """표에 쓸 (항목, 값) — 화면·테스트 공용. 첫 줄은 항상 이름."""
-    ab = "-" if m.get("ability") is None or not m.get("ability_name") else f"{m['ability_name']} {m['ability']}"
-    rows = [("이름", m["name"] + ("  (쌍둥이)" if m.get("twin") else "")),
-            ("관계", relation_text(m)),
+    ab = "".join(t for t, _c in ability_parts(m))
+    rows = [("이름", m["name"] + ("  (쌍둥이)" if m.get("twin") else ""))]
+    if m.get("spouse"):                                   # [2026-12-20] 이름과 관계 사이 — 배우자가 없으면 줄 자체를 안 넣는다
+        rows.append(("배우자", m["spouse"]))
+    rows += [("관계", relation_text(m)),
             ("국적", m.get("nat") or "-"),
             ("나이", f"{m['age']}세" if m.get("age") is not None else "-"),
             ("능력", ab),
             ("신분", m.get("role") or m.get("status") or "-"),
             ("소속", m.get("team") or "-"),
             ("부모", m.get("parent_name") or "-")]
-    if m.get("spouse"):
-        rows.append(("배우자", m["spouse"]))
     rows.append(("자녀", ", ".join(m.get("children") or []) or "없음"))
     return rows
 
@@ -126,6 +161,16 @@ class MemberGrid(QTableWidget):
             vi.setToolTip(str(v))
             self.setItem(i, 0, ki)
             self.setItem(i, 1, vi)
+            if k == "능력":
+                _parts = ability_parts(m)
+                if any(c for _t, c in _parts):   # [2026-12-21] 감독 재능 숫자만 감독 색 — 그 칸은 글자 상자로 그린다
+                    import html as _html
+                    lb = QLabel("".join(f'<span style="color:{c};font-weight:bold;">{_html.escape(t)}</span>' if c
+                                        else _html.escape(t) for t, c in _parts))
+                    lb.setStyleSheet("color:#e0e0e0;background:transparent;padding:0 3px;font-size:12px;")
+                    lb.setToolTip(str(v))
+                    vi.setText("")
+                    self.setCellWidget(i, 1, lb)
         # [2026-12-19 신민용 요청] 자녀 아래 '세계 축구 기록실 가기' — 기록실에서 이 사람을 검색한 결과로
         br = len(self.rows)
         self.setSpan(br, 0, 1, 2)
@@ -174,27 +219,38 @@ class MemberGrid(QTableWidget):
 
 def node_lines(m):
     """[2026-12-19 신민용 요청] 가계도 칸 = 작은 표 5줄.
-    ("full", 이름) / ("pair", 나이, 큰 분류) / ("kv", "국적", 국적) / ("kv", "소속팀", 팀 또는 없음) / ("full", 위치 또는 -)"""
+    ("full", 이름) / ("pair", 나이, 큰 분류) / ("kv", "국적", 국적) / ("kv", "소속팀", 팀 또는 없음) / ("full", 위치 또는 -)
+    [2026-12-20 신민용 요청] 배우자가 있으면 ("kv", "배우자", "나이 · 국적") 한 줄을 더 넣는다(6줄) —
+    자리는 이름 · 나이|분류 바로 아래(이름 → 나이|분류 → 배우자 → 국적 …)."""
     kind = m.get("kind") or m.get("status") or ""
     nat = m.get("rep_nat") or (m.get("held_nats") or [None])[0] or (m.get("nat") or "-").split(" · ")[0]
     team = m.get("team_name") or "없음"
     loc = m.get("team_loc") or "-"
-    return [("full", m["name"]), ("pair", f"{m['age']}세" if m.get("age") is not None else "-", kind),
-            ("kv", "국적", nat or "-"), ("kv", "소속팀", team), ("full", loc)]
+    out = [("full", m["name"]), ("pair", f"{m['age']}세" if m.get("age") is not None else "-", kind)]
+    if m.get("spouse"):
+        out.append(("kv", "배우자", m["spouse"]))
+    return out + [("kv", "국적", nat or "-"), ("kv", "소속팀", team), ("full", loc)]
 
 
 class FamilyGraph(QWidget):
-    """[가계도 보기] 메인 화면 상자처럼 선으로 이은 그림 — 전체 세대. 칸 클릭 = 그 사람 선택."""
+    """[가계도 보기] 메인 화면 상자처럼 선으로 이은 그림 — 전체 세대. 칸 클릭 = 그 사람 선택.
+    [2026-12-20 신민용 요청] 두 가지 방향(칸 모양은 같음):
+      · 가로(기본) — 세대가 아래로 내려가고 형제는 좌우로 펼쳐진다(옆으로 넓어짐).
+      · 세로 — 세대가 오른쪽으로 뻗고 형제는 위아래로 쌓인다(아래로 길어짐)."""
     picked = pyqtSignal(int)
     NODE_W, NODE_H, HGAP, VGAP, PAD = 210, 5 * 18 + 1, 10, 26, 10
     ROW_H, KEY_W = 18, 52
-    KIND_COLORS = {"선수": "#7fd27f", "감독": "#ffcc66", "코치": "#6fc3ff", "은퇴": "#999999"}
+    # 세로 보기 — 세대(열) 사이 간격(선이 지나갈 자리) · 형제(줄) 사이 간격
+    COL_GAP, SIB_GAP = 30, 8
+    # [2026-12-20] 배우자 줄이 있는 칸은 6줄 — 세대 줄 간격은 가장 긴 칸(NODE_H) 기준, 칸 높이는 사람마다(줄 수)
+    KIND_COLORS = {"선수": "#7fd27f", "감독": "#ffcc66", "코치": "#6fc3ff", "은퇴": "#999999", "프로 은퇴": "#999999"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.members = []
         self.pos = {}
         self.sel = None
+        self.vertical = False
         self.setMouseTracking(True)
 
     def set_members(self, members):
@@ -202,8 +258,15 @@ class FamilyGraph(QWidget):
         self._layout()
         self.update()
 
+    def set_vertical(self, on):
+        on = bool(on)
+        if on != self.vertical:
+            self.vertical = on
+            self._layout()
+            self.update()
+
     def _layout(self):
-        """잎(자식 없는 사람)을 왼쪽부터 한 칸씩, 부모는 첫·끝 자식의 가운데 — 칸이 겹치지 않는다."""
+        """잎(자식 없는 사람)을 한 칸씩(가로 = 왼쪽부터, 세로 = 위부터), 부모는 첫·끝 자식의 가운데 — 칸이 겹치지 않는다."""
         kids = {}
         root = None
         for m in self.members:
@@ -228,6 +291,8 @@ class FamilyGraph(QWidget):
                     need = max(need, self.KEY_W + fm.horizontalAdvance(row[2]) + 14)
             need = max(need, bfm.horizontalAdvance(m["name"]) + 12)
         self.NODE_W = max(150, min(340, need))
+        self._nrows = {m["id"]: len(node_lines(m)) for m in self.members}
+        self.NODE_H = max(self._nrows.values() or [5]) * self.ROW_H + 1
         step = self.NODE_W + self.HGAP
         nxt = [0]
 
@@ -243,14 +308,28 @@ class FamilyGraph(QWidget):
             return x
         place(root)
         maxg = max(g for _x, g in self.pos.values())
-        w = int(max(1, nxt[0]) * step - self.HGAP + 2 * self.PAD)
-        h = int((maxg + 1) * (self.NODE_H + self.VGAP) - self.VGAP + 2 * self.PAD)
+        n = max(1, nxt[0])
+        if self.vertical:
+            # 세로: 칸 자리(x) = 줄 번호, 한 줄 높이 = 가장 긴 칸 + 형제 간격, 세대 = 열
+            self._vstep = self.NODE_H + self.SIB_GAP
+            for mid, (x, g) in list(self.pos.items()):
+                self.pos[mid] = (x / step, g)
+            w = int((maxg + 1) * (self.NODE_W + self.COL_GAP) - self.COL_GAP + 2 * self.PAD)
+            h = int(n * self._vstep - self.SIB_GAP + 2 * self.PAD)
+        else:
+            w = int(n * step - self.HGAP + 2 * self.PAD)
+            h = int((maxg + 1) * (self.NODE_H + self.VGAP) - self.VGAP + 2 * self.PAD)
         self.setFixedSize(max(w, 120), max(h, 60))
         self._kids = kids
 
     def rect_of(self, mid):
         x, g = self.pos[mid]
-        return QRect(int(self.PAD + x), int(self.PAD + g * (self.NODE_H + self.VGAP)), self.NODE_W, self.NODE_H)
+        h = getattr(self, "_nrows", {}).get(mid, 5) * self.ROW_H + 1
+        if self.vertical:
+            # 칸 가운데를 줄 가운데에 맞춘다(5줄·6줄 칸이 섞여도 부모-자식 선이 칸 가운데로 이어짐)
+            cy = self.PAD + x * self._vstep + self.NODE_H / 2.0
+            return QRect(int(self.PAD + g * (self.NODE_W + self.COL_GAP)), int(round(cy - h / 2.0)), self.NODE_W, h)
+        return QRect(int(self.PAD + x), int(self.PAD + g * (self.NODE_H + self.VGAP)), self.NODE_W, h)
 
     def paintEvent(self, _ev):
         if not self.pos:
@@ -267,8 +346,14 @@ class FamilyGraph(QWidget):
             if m["is_player"] or m["parent_id"] not in self.pos or m["id"] not in self.pos:
                 continue
             a, b = self.rect_of(m["parent_id"]), self.rect_of(m["id"])
-            my = (a.bottom() + b.top()) // 2
             p.setPen(pen)
+            if self.vertical:
+                mx = b.left() - self.COL_GAP // 2            # 세로선은 자식 칸 바로 왼쪽 같은 x
+                p.drawLine(a.right() + 1, a.center().y(), mx, a.center().y())
+                p.drawLine(mx, a.center().y(), mx, b.center().y())
+                p.drawLine(mx, b.center().y(), b.left() - 1, b.center().y())
+                continue
+            my = b.top() - self.VGAP // 2                # [2026-12-20] 칸 높이가 달라도 가로선은 자식 칸 바로 위 같은 높이
             p.drawLine(a.center().x(), a.bottom() + 1, a.center().x(), my)
             p.drawLine(a.center().x(), my, b.center().x(), my)
             p.drawLine(b.center().x(), my, b.center().x(), b.top() - 1)
@@ -358,7 +443,16 @@ class FamilyWindow(QDialog):
         left = QWidget(); lv = QVBoxLayout(left); lv.setContentsMargins(0, 0, 0, 0)
         top = QHBoxLayout()
         hl = QLabel("가계도"); hl.setStyleSheet("color:#dddddd;font-weight:bold;font-size:13px;")
-        top.addWidget(hl); top.addStretch(1)
+        top.addWidget(hl)
+        # [2026-12-20 신민용 요청] 가계도 보기일 때만 "가계도" 글자 오른쪽에 방향 버튼 — 누르면 세로(세대가 오른쪽으로 뻗음),
+        # 한 번 더 누르면 원래 가로. 칸 모양은 같다.
+        self.btn_orient = QPushButton("세로")
+        self.btn_orient.setCheckable(True)
+        self.btn_orient.setToolTip("세로: 세대가 오른쪽으로 뻗고 형제는 위아래로 쌓입니다\n한 번 더 누르면 원래 가로로 돌아갑니다")
+        self.btn_orient.clicked.connect(lambda on: self.set_orientation(on))
+        self.btn_orient.setVisible(False)
+        top.addWidget(self.btn_orient)
+        top.addStretch(1)
         self.btn_list = QPushButton("목록"); self.btn_graph = QPushButton("가계도")
         for b in (self.btn_list, self.btn_graph):
             b.setCheckable(True)
@@ -400,8 +494,65 @@ class FamilyWindow(QDialog):
         sp.setStretchFactor(0, 0); sp.setStretchFactor(1, 1)
         sp.setSizes([320, 820])
         self.splitter = sp
+        # [2026-12-20 신민용 요청] 창 왼쪽 가장자리를 끌면 왼쪽(목록·가계도)이, 오른쪽 가장자리를 끌면 오른쪽(가족 표)이
+        # 늘고 준다 — 늘어난(줄어든) 폭을 끈 쪽 칸에만 준다. 가운데 경계를 직접 끈 값은 그대로 기억한다.
+        self._prev_geo = None
+        self._split_prev = None
+        sp.splitterMoved.connect(lambda *_a: self._remember_split())
         lay.addWidget(sp)
         self.refresh()
+
+    # ── 창 가장자리별 크기 조절 ─────────────────────────────────────────
+    SPLIT_MIN = 150
+
+    def _remember_split(self):
+        sz = self.splitter.sizes()
+        if len(sz) == 2 and sum(sz) > 0:
+            self._split_prev = list(sz)
+        self._prev_geo = self.geometry()
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        QTimer.singleShot(0, self._remember_split)
+
+    def moveEvent(self, ev):
+        super().moveEvent(ev)
+        if self._prev_geo is not None and self.size() == self._prev_geo.size():
+            self._prev_geo = self.geometry()            # 크기는 그대로, 창만 옮김
+
+    def edge_split(self, prev_geo, geo, prev_sizes, total):
+        """창 크기가 바뀔 때 두 칸 폭 — 왼쪽 가장자리만 움직였으면 왼쪽 칸에, 오른쪽 가장자리만이면 오른쪽 칸에
+        늘어난 폭을 준다(줄면 그 칸이 준다, 한 칸이 SPLIT_MIN 밑이면 나머지를 다른 칸에서). 둘 다 움직였으면
+        (최대화·복원 등) 지금 비율대로. 화면·테스트 공용 계산."""
+        a, b = prev_sizes
+        d = total - (a + b)
+        left_moved = geo.left() != prev_geo.left()
+        right_moved = geo.right() != prev_geo.right()
+        if left_moved and not right_moved:
+            a += d
+        elif right_moved and not left_moved:
+            b += d
+        else:
+            a = round(total * a / max(1, a + b))
+            b = total - a
+        lo = min(self.SPLIT_MIN, total // 2)
+        if a < lo:
+            a, b = lo, total - lo
+        if b < lo:
+            a, b = total - lo, lo
+        return [a, b]
+
+    def _edge_resize(self):
+        geo = self.geometry()
+        prev, sizes = self._prev_geo, self._split_prev
+        total = sum(self.splitter.sizes())
+        if prev is None or not sizes or total <= 0 or geo.size() == prev.size():
+            self._prev_geo = geo
+            return
+        new = self.edge_split(prev, geo, sizes, total)
+        self.splitter.setSizes(new)
+        self._split_prev = new
+        self._prev_geo = geo
 
     # ── 보기 전환 ─────────────────────────────────────────────────────
     def set_view(self, mode):
@@ -409,11 +560,13 @@ class FamilyWindow(QDialog):
         self.stack.setCurrentIndex(1 if graph else 0)
         self.btn_list.setChecked(not graph)
         self.btn_graph.setChecked(graph)
+        self.btn_orient.setVisible(graph)
         if graph:
             # [2026-12-19 신민용 요청] 가계도 보기에서는 오른쪽 표를 한 줄(1열)로 줄이고 나머지 폭을 전부 그림에 준다
             tot = sum(self.splitter.sizes())
             right = CARD_MIN_W + 30                          # 표 1열 + 스크롤바
             self.splitter.setSizes([max(320, tot - right), right])
+            self._split_prev = self.splitter.sizes()
             focus = self._sel if self._sel in self.graph.pos else next(
                 (m["id"] for m in self.members if m["is_player"]), None)
             if focus in self.graph.pos:
@@ -422,8 +575,22 @@ class FamilyWindow(QDialog):
         else:
             tot = sum(self.splitter.sizes())
             self.splitter.setSizes([320, max(300, tot - 320)])
+            self._split_prev = self.splitter.sizes()
         self._cols = 0
         QTimer.singleShot(0, self._relayout_keep_sel)
+
+    def set_orientation(self, vertical):
+        """[2026-12-20] 가계도 방향 — True 세로 / False 가로. 고른 사람(없으면 나)이 보이게 스크롤을 맞춘다."""
+        vertical = bool(vertical)
+        self.btn_orient.blockSignals(True)
+        self.btn_orient.setChecked(vertical)
+        self.btn_orient.blockSignals(False)
+        self.graph.set_vertical(vertical)
+        focus = self._sel if self._sel in self.graph.pos else next(
+            (m["id"] for m in self.members if m["is_player"]), None)
+        if focus in self.graph.pos:
+            r = self.graph.rect_of(focus)
+            QTimer.singleShot(0, lambda: self.graph_scroll.ensureVisible(r.center().x(), r.center().y(), 120, 60))
 
     def _relayout_keep_sel(self):
         """보기를 바꿔 표 열 수가 달라진 뒤에도 고른 사람의 표가 보이게."""
@@ -436,6 +603,13 @@ class FamilyWindow(QDialog):
     def refresh(self):
         sv = self.scroll.verticalScrollBar().value()
         new = F.members_for_window() or []
+        try:   # [2026-12-21] 쉬움 모드에서만 한계 능력치 표시 — 난이도가 바뀌면 비교에서 달라져 다시 그린다
+            from game_engine import is_easy_mode
+            _easy = bool(is_easy_mode())
+        except Exception:
+            _easy = False
+        for _m in new:
+            _m["show_limit"] = _easy
         if new == self.members and self.cards:
             return                                       # 바뀐 게 없으면 다시 그리지 않는다(매일 갱신 대비)
         self.members = new
@@ -471,15 +645,13 @@ class FamilyWindow(QDialog):
         self.tree.clear()
         items = {}
         for m in self.members:
-            label = m["name"] + (" (쌍둥이)" if m.get("twin") else "")
+            it = QTreeWidgetItem([tree_label(m)])            # [2026-12-20] "이름 (성별)"
             if m["is_player"]:
-                it = QTreeWidgetItem([f"{m['name']} (나)"])
                 self.tree.addTopLevelItem(it)
             else:
                 par = items.get(m["parent_id"])
                 if par is None:
                     continue
-                it = QTreeWidgetItem([label])
                 par.addChild(it)
             it.setData(0, Qt.ItemDataRole.UserRole, m["id"])
             it.setToolTip(0, f"{relation_text(m)} · {m.get('role') or m.get('status') or ''}")
@@ -537,6 +709,7 @@ class FamilyWindow(QDialog):
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
+        self._edge_resize()                               # [2026-12-20] 끈 가장자리 쪽 칸만 늘고 줄게
         QTimer.singleShot(0, self._layout_cards)
 
     # ── 선택(목록·가계도·표 연동) ─────────────────────────────────────

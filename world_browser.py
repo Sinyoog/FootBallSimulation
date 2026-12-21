@@ -11116,8 +11116,10 @@ def get_cl_tournament_detail(tournament_id, entry_table="cl_entries",
     conn = get_conn(); c = conn.cursor()
 
     entries = [dict(r) for r in c.execute(
-        f"SELECT team_id, team_name, flag, country, grade FROM {entry_table} "
+        f"SELECT team_id, team_name, flag, country, grade, grp FROM {entry_table} "
         f"WHERE tournament_id=?", (tournament_id,)).fetchall()]
+    # [2026-12-21] 2024년까지 유럽 대회는 8개 조 조별리그 — 참가팀 행에 grp(조 이름)가 있으면 조별 표로 돌려준다.
+    _is_group = any(e.get("grp") for e in entries)
     # [2026-07 신설, 신민용 요청] 리그 스테이지 순위표 색칠(직행/플레이오프)에
     # 대륙별 컷 라인이 필요해서 continent도 같이 조회한다.
     t_row = c.execute(f"SELECT continent FROM {tournament_table} WHERE id=?", (tournament_id,)).fetchone()
@@ -11127,13 +11129,20 @@ def get_cl_tournament_detail(tournament_id, entry_table="cl_entries",
         "country": e["country"], "grade": e["grade"],
         "wins": 0, "draws": 0, "losses": 0, "gf": 0, "ga": 0} for e in entries}
 
+    group_matches = {}
     for m in c.execute(
             f"SELECT home_team_id, away_team_id, home_score, away_score "
             f"FROM {match_table} WHERE tournament_id=? AND stage='league' "
-            f"AND home_score>=0", (tournament_id,)).fetchall():
+            f"AND home_score>=0 ORDER BY week, id", (tournament_id,)).fetchall():
         h, a = league_tbl.get(m["home_team_id"]), league_tbl.get(m["away_team_id"])
         if not h or not a:
             continue
+        if _is_group:
+            _g = next((e["grp"] for e in entries if e["team_id"] == m["home_team_id"]), None) or "?"
+            group_matches.setdefault(_g, []).append(
+                {"home": h["name"], "away": a["name"],
+                 "home_country": h.get("country"), "away_country": a.get("country"),
+                 "home_score": m["home_score"], "away_score": m["away_score"]})
         h["gf"] += m["home_score"]; h["ga"] += m["away_score"]
         a["gf"] += m["away_score"]; a["ga"] += m["home_score"]
         if m["home_score"] > m["away_score"]:   h["wins"] += 1;  a["losses"] += 1
@@ -11176,7 +11185,21 @@ def get_cl_tournament_detail(tournament_id, entry_table="cl_entries",
                  "two_leg": any(_m["leg"] for _m in ko_by_stage[s])}
                 for s in _CL_KO_STAGE_ORDER if s in ko_by_stage]
 
-    return {"groups": {}, "league_standings": league_standings, "knockout": knockout,
+    groups, qualified = {}, set()
+    if _is_group:
+        _grp_of = {e["team_id"]: e.get("grp") or "?" for e in entries}
+        for r in league_standings:   # 이미 승점·득실·다득점 순 → 조 안 순서도 그대로
+            groups.setdefault(_grp_of.get(r["team_id"], "?"), []).append(r)
+        groups = dict(sorted(groups.items()))
+        if knockout:
+            for _m in knockout[0]["matches"]:
+                for _side in ("home_info", "away_info"):
+                    _nm = (_m.get(_side) or {}).get("team_name")
+                    if _nm:
+                        qualified.add(_nm)
+        league_standings = []
+    return {"groups": groups, "league_standings": league_standings, "knockout": knockout,
+            "qualified": qualified, "group_matches": group_matches,
             "continent": continent, "comp_kind": _comp_kind_from_entry_table(entry_table),
             # [2026-11-13] 챔스·유로파·컨퍼런스: 3·4위 대신 4강(예전 기록 포함) / 2경기 형식 대회 여부
             "semis_merge": match_table in _SEMIS_MERGE_TABLES, "two_leg": _two_leg}

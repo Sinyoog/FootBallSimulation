@@ -754,8 +754,8 @@ def _mil_close_callups():
     try:
         from game_engine import get_player
         _p = get_player()
-        if not _p or (_p.get("military_status") or "") != "serving":
-            return False
+        if not _p or ((_p.get("military_status") or "") != "serving" and not int(_p.get("pro_retired") or 0)):
+            return False   # [2026-12-20] 프로 은퇴한 선수도 복무 중과 같이 발탁을 닫는다
         _c = get_conn()
         try:
             _c.execute("UPDATE intl_tournaments SET my_selected=2 WHERE my_selected IN (1,3) AND status != 'done'")
@@ -775,7 +775,7 @@ def _mil_block_sel(my_sel):
         try:
             from game_engine import get_player
             _p = get_player()
-            if _p and (_p.get("military_status") or "") == "serving":
+            if _p and ((_p.get("military_status") or "") == "serving" or int(_p.get("pro_retired") or 0)):
                 return 2   # 2 = 미선발(나이 탈락 등과 같은 값) — 대회 자체는 내 나라 대회로 그대로 보인다
         except Exception:
             pass
@@ -1257,6 +1257,8 @@ def get_forced_commit():
     """
     from game_engine import get_state, get_player
     st = get_state(); p = get_player()
+    if p and int(p.get("pro_retired") or 0):   # [2026-12-20] 프로 은퇴 뒤에는 대표팀 확정 창도 없다
+        return None
     if not st or not p:
         return None
     if (p.get("intl_committed", "") or ""):

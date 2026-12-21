@@ -22,8 +22,8 @@ def check(name, ok, detail=""):
 def setup():
     tmp = tempfile.mkdtemp(prefix="family_win_")
     for f in ("game.db", "game.history.db"):
-        if os.path.exists(os.path.join(ROOT, f)):
-            shutil.copy(os.path.join(ROOT, f), os.path.join(tmp, f))
+        if os.path.exists(os.path.join(ROOT, "DB", f)):
+            shutil.copy(os.path.join(ROOT, "DB", f), os.path.join(tmp, f))
     os.chdir(tmp)
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     import database
@@ -106,7 +106,7 @@ def main():
     ok2 = (ids == exp and by[k_cm]["twin"] and by[k_ai]["twin"] and not by[k_as]["twin"]
            and by[g_civ]["parent_name"] == by[k_yc]["name"] and by[k_yc]["children"] == [by[g_ret]["name"],
                                                                                          by[g_civ]["name"], by[g_staff]["name"]]
-           and by[root]["spouse"] == "일본, 62세" and by[k_yc]["spouse"] == "잉글랜드, 35세"
+           and by[root]["spouse"] == "62세 · 일본" and by[k_yc]["spouse"] == "35세 · 잉글랜드"
            and [m["gen"] for m in ms] == [0, 1, 1, 1, 1, 2, 2, 2, 3])
     check("F2 세대 → 출생 → 쌍둥이 순서 · 부모·자녀·배우자(국적·나이)", ok2, f"순서 {ids} 기대 {exp}")
 
@@ -219,16 +219,49 @@ def main():
     gp.picked.emit(g_staff); app.processEvents()
     ok10 = (not overlap and len(rects) == len(w.members) and cols_graph == 1
             and nl_cm[1][2] == "감독" and nl_ai[1][2] == "선수" and node_lines(by[k_yc])[1][2] == "코치"
+            and node_lines(by[k_yc])[2] == ("kv", "배우자", "35세 · 잉글랜드") and node_lines(by[k_yc])[1][0] == "pair"
             and node_lines(by[k_as])[1][2] == "코치" and node_lines(by[g_ret])[1][2] == "은퇴"
             and [r[0] for r in nl_cm] == ["full", "pair", "kv", "kv", "full"]
             and nl_cm[0][1] == by[k_cm]["name"] and nl_cm[2][1] == "국적" and nl_cm[3][1] == "소속팀"
             and nl_civ[3][2] == "없음" and nl_civ[4][1] == "-" and nl_cm[4][1].endswith("부")
             and nl_cm[1][1].endswith("세")
             and w._sel == g_staff and w._items[g_staff].isSelected())
+    # F11 [2026-12-20] 배우자 — 표는 이름 바로 아래(이름과 관계 사이), 없으면 줄 없음 · 가계도 칸은 이름 아래 한 줄(6줄 칸)
+    gr_yc, gr_civ = [k for k, _v in grid_rows(by[k_yc])], [k for k, _v in grid_rows(by[g_civ])]
+    h5, h6 = gp.rect_of(g_civ).height(), gp.rect_of(k_yc).height()
+    ok11 = (gr_yc[:3] == ["이름", "배우자", "관계"] and gr_yc.count("배우자") == 1 and "배우자" not in gr_civ
+            and gr_civ[:2] == ["이름", "관계"] and len(node_lines(by[k_yc])) == 6 and len(node_lines(by[g_civ])) == 5
+            and h6 == 6 * gp.ROW_H + 1 and h5 == 5 * gp.ROW_H + 1 and gp.NODE_H == h6)
+    check("F11 배우자 — 표 이름·배우자·관계 순(없으면 줄 없음) · 가계도 칸 이름 → 나이|분류 → 배우자('나이 · 국적')",
+          ok11, f"표 {gr_yc[:3]} / 미혼 {gr_civ[:2]} · 칸 높이 {h6}/{h5} · 세대 간격 칸 {gp.NODE_H}")
     w.set_view("list"); [app.processEvents() for _ in range(4)]
     check("F10 가계도 보기 — 칸 = 작은 표 5줄(이름 / 나이|분류 / 국적 / 소속팀 / 위치), 겹침 없음, 오른쪽 표 1열, 칸 클릭 → 목록·표 선택",
           ok10 and w._cols > 1, f"겹침 {len(overlap)} · 칸 {len(rects)} · 가계도 때 표 {cols_graph}열 → 목록 때 {w._cols}열 · "
           f"감독 칸 {nl_cm} · 일반 칸 {nl_civ}")
+
+    # F12 [2026-12-20] 창 왼쪽 가장자리를 끌면 왼쪽 칸만, 오른쪽 가장자리를 끌면 오른쪽 칸만 늘고 준다(목록·가계도 보기 둘 다)
+    def drag(dl, dr):
+        g = w.geometry()
+        a0, b0 = w.splitter.sizes()
+        w.setGeometry(g.x() - dl, g.y(), g.width() + dl + dr, g.height())
+        [app.processEvents() for _ in range(4)]
+        a1, b1 = w.splitter.sizes()
+        return a1 - a0, b1 - b0
+    f12 = {}
+    for view in ("list", "graph"):
+        w.set_view(view); [app.processEvents() for _ in range(4)]
+        w._remember_split()
+        f12[view] = (drag(120, 0), drag(0, 90), drag(-60, 0), drag(0, -40))
+    w.set_view("list"); [app.processEvents() for _ in range(4)]
+    exp12 = ((120, 0), (0, 90), (-60, 0), (0, -40))
+    w2 = w.splitter.sizes()
+    w.splitter.moveSplitter(w2[0] + 50, 1); [app.processEvents() for _ in range(2)]   # 가운데 경계를 직접 끈 값 기억
+    mid = w.splitter.sizes()
+    d_after = drag(0, 70)
+    keep_mid = w.splitter.sizes()[0] == mid[0] and d_after == (0, 70)
+    check("F12 창 가장자리 — 왼쪽 끌면 왼쪽(목록·가계도) 칸, 오른쪽 끌면 오른쪽(가족 표) 칸만 · 가운데 경계 값 유지",
+          all(f12[v] == exp12 for v in f12) and keep_mid,
+          f"목록 {f12['list']} · 가계도 {f12['graph']} (기대 {exp12}) · 경계 끈 뒤 오른쪽 +70 → {d_after}, 왼쪽 {keep_mid}")
     w.close()
 
     # F7 창 한 개 · 주간 갱신 · 기존 세이브 로드 직후 가족 행

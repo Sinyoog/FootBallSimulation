@@ -5,11 +5,14 @@
   friendly   1대1 친선전 — 단판(무승부 허용 또는 연장+승부차기, 장소 중립·첫 번째 팀 홈·두 번째 팀 홈) 또는
              홈·원정 2경기(1차전·2차전 — 1차전 홈을 고른다, 합산 동점이면 2차전 연장 → 승부차기,
              원정 다득점 없음). [2026-12-14 신민용 요청]
-  league     리그 — 8~30팀(짝수), 홈·원정 2회전(기본) 또는 1회전. 승점 3-1-0.
-  cup        컵(토너먼트) — 4~200팀. 선발 OVR 순으로 상위 절반 시드는 본선(2의 거듭제곱)에 바로, 나머지는
+  league     리그 — 8~30팀(2026-12-21부터 홀수도 — 라운드마다 1팀 휴식), 홈·원정 2회전(기본) 또는 1회전. 승점 3-1-0.
+  cup        컵(토너먼트) — 4~300팀(2026-12-21 200 → 300). 선발 OVR 순으로 상위 절반 시드는 본선(2의 거듭제곱)에 바로, 나머지는
              예선 라운드부터(OVR 낮은 팀이 먼저) — cup_plan. 단판(기본) 또는 2레그, 결승 중립.
   champions  챔피언스리그 — 32팀 또는 36팀(champions_plan):
                32팀 = 남미(코파 리베르타도레스) 방식: 4팀×8조 홈·원정 → 조 1·2위 16강 → 토너먼트 2레그
+                      또는 [2026-12-21 신민용 요청] 유럽 2024 이전(UEFA 4×8) 방식 — 옵션 "32팀 형식"(cl32):
+                      조별리그는 같고, 16강은 조 1위 vs 다른 조 2위 추첨(같은 나라 피함, 2차전 조 1위 홈),
+                      카드는 UEFA 규정(3장째 정지·이후 2장마다·8강 종료 소멸)
                36팀 = 유럽 등 나머지 방식(본 게임 챔스와 같은 2024~ UEFA): 리그 스테이지 8경기 →
                       1~8위 직행 / 9~24위 플레이오프(2레그) / 25위~ 탈락 → 16강부터 2레그
              3·4위전·결승은 중립 단판.
@@ -59,7 +62,8 @@ from mode.match import play, player_lines, goal_events
 STAGE_NAME = {2: "결승", 4: "4강", 8: "8강", 16: "16강", 32: "32강", 64: "64강", 128: "128강"}
 _SETUP = object()                     # 흐름 제너레이터: "다음 라운드 대진 준비 완료(아직 안 치름)"
 MIN_TEAMS, MAX_TEAMS = 8, 30          # 리그
-CUP_MIN, CUP_MAX = 4, 200             # 컵 — [2026-12-13 신민용 요청] 100 → 200(예선 라운드는 cup_plan이 팀 수에 맞춰 늘린다)
+CUP_MIN, CUP_MAX = 4, 300             # 컵 — [2026-12-13] 100 → 200, [2026-12-21 신민용 요청] 200 → 300(예선 라운드는 cup_plan이 팀 수에 맞춰 늘린다)
+CL32_FORMATS = (("copa", "남미 — 코파 리베르타도레스"), ("uefa", "유럽 — UEFA 챔피언스리그 2024 이전 (4×8 조별리그)"))
 CHAMPIONS_SIZES = (32, 36)
 WORLDCUP_SIZES = (4, 8, 10, 12, 16, 24, 32, 48, 64)
 
@@ -69,11 +73,11 @@ def count_rule(mode):
     if mode == "friendly":
         return "2팀"
     if mode == "league":
-        return f"{MIN_TEAMS}~{MAX_TEAMS}팀(짝수)"
+        return f"{MIN_TEAMS}~{MAX_TEAMS}팀(홀수면 라운드마다 1팀 휴식)"
     if mode == "cup":
         return f"{CUP_MIN}~{CUP_MAX}팀(홀수도 가능)"
     if mode == "champions":
-        return "32팀(남미 방식) 또는 36팀(유럽 등 나머지 방식)"
+        return "32팀(남미 방식 또는 유럽 2024 이전 방식) 또는 36팀(유럽 등 나머지 방식)"
     return " · ".join(str(x) for x in WORLDCUP_SIZES) + "팀"
 
 
@@ -91,8 +95,7 @@ def check_count(mode, n):
             return False, f"{MIN_TEAMS - n}팀 더 필요합니다"
         if n > MAX_TEAMS:
             return False, f"최대 {MAX_TEAMS}팀입니다"
-        if n % 2:
-            return False, "팀 수가 짝수여야 합니다 — 1팀 더 넣거나 빼 주세요"
+        # [2026-12-21 신민용 요청] 홀수도 연다 — round_robin이 쉬는 자리(None)를 넣어 라운드마다 1팀이 쉰다.
         return True, ""
     if mode == "cup":
         if n < CUP_MIN:
@@ -150,8 +153,15 @@ def worldcup_plan(n):
                      + (" · 3·4위전" if third else "")}
 
 
-def champions_plan(n):
-    """[2026-12-12 신민용 확정] 32팀 = 남미 챔스 방식, 36팀 = 나머지(유럽 등) 챔스 방식."""
+def champions_plan(n, cl32=None):
+    """[2026-12-12 신민용 확정] 32팀 = 남미 챔스 방식, 36팀 = 나머지(유럽 등) 챔스 방식.
+    [2026-12-21 신민용 요청] 32팀은 cl32="uefa"면 유럽 2024 이전(UEFA 4×8) 방식 — 조별리그 구성은 남미와 같고,
+    16강 추첨(draw16)·카드 규정만 다르다. 값이 없으면(예전 저장 대회 포함) 남미 방식."""
+    if n == 32 and cl32 == "uefa":
+        return {"id": "cl:32u", "kind": "groups", "tournament": "UEFA 챔피언스리그 (2024 이전)", "sizes": [4] * 8,
+                "direct": 2, "extra": 0, "ko": 16, "double": True, "draw16": True,
+                "label": "UEFA 챔피언스리그 2024 이전 방식 — 4팀×8조 홈·원정 → 조 1·2위 → 16강 추첨"
+                         "(조 1위 vs 다른 조 2위, 같은 나라 피함) (토너먼트 홈·원정)"}
     if n == 32:
         return {"id": "cl:32", "kind": "groups", "tournament": "코파 리베르타도레스", "sizes": [4] * 8,
                 "direct": 2, "extra": 0, "ko": 16, "double": True,
@@ -223,13 +233,16 @@ _WC_RULES = {4: _CR.RULE_NL, 8: _CR.RULE_EURO, 10: _UNVERIFIED, 12: _CR.RULE_COP
              24: _CR.RULE_EURO, 32: RULE_WC_2010, 48: _CR.RULE_WC, 64: _CR.RULE_WC}
 
 
-def card_rule_for(mode, n):
-    """모드·팀 수 → 카드 규칙 dict(card_rules._r 모양) 또는 None(1대1 — 단판이라 출전정지 없음, 퇴장은 적용)."""
+def card_rule_for(mode, n, opt=None):
+    """모드·팀 수 → 카드 규칙 dict(card_rules._r 모양) 또는 None(1대1 — 단판이라 출전정지 없음, 퇴장은 적용).
+    opt: 대회 설정 — 챔스 32팀 유럽 방식(cl32="uefa")이면 UEFA 규정."""
     if mode == "friendly":
         return None
     if mode in ("league", "cup"):
         return RULE_LEAGUE
     if mode == "champions":
+        if n == 32 and (opt or {}).get("cl32") == "uefa":
+            return _CR.RULE_UEFA_CLUB          # [2026-12-21] 2018~2024 UEFA도 63조 같은 규정(3장·이후 2장마다·8강 종료 소멸)
         return _CR.RULE_UEFA_CLUB if n == 36 else _UNVERIFIED
     return _WC_RULES.get(n, _UNVERIFIED)
 
@@ -460,7 +473,7 @@ class Competition:
         if mode == "worldcup" and not self.opt.get("plan"):
             self.opt["plan"] = worldcup_plan(n)
         if mode == "champions" and not self.opt.get("plan"):
-            self.opt["plan"] = champions_plan(n)
+            self.opt["plan"] = champions_plan(n, self.opt.get("cl32"))
         plan = self.opt.get("plan")
         if plan is not None:
             plan.setdefault("kind", "league_stage" if "games" in plan else "groups")
@@ -489,7 +502,7 @@ class Competition:
         self.stage_out = set()     # 그중 리그 스테이지·조별리그에서 탈락한 팀
         self.awards = {}
         # [2026-12-12] 카드·징계(이 대회 안에서만) — 위 머리 주석
-        self.card_rule = card_rule_for(mode, n)
+        self.card_rule = card_rule_for(mode, n, self.opt)
         if mode == "friendly" and self.friendly_setup()[0] == 2:
             # [2026-12-14] 1차전·2차전 친선전 — 실제 2레그처럼 1차전 퇴장은 2차전 출전정지(경고 누적은 2경기라 해당 없음)
             self.card_rule = RULE_LEAGUE
@@ -598,7 +611,10 @@ class Competition:
 
     def total_rounds(self):
         """리그 전체 라운드 수(그 밖의 모드는 None — 단계 이름으로 표시)."""
-        return (len(self.teams) - 1) * league_cycles(self.opt) if self.mode == "league" else None
+        if self.mode != "league":
+            return None
+        n = len(self.teams)
+        return (n - 1 if n % 2 == 0 else n) * league_cycles(self.opt)   # [2026-12-21] 홀수 = 라운드마다 1팀 휴식 → n라운드
 
     def _ko_size(self):
         if self.mode == "cup":
@@ -1081,6 +1097,8 @@ class Competition:
         그 밖: 조 순위·성적으로 1~Q 시드를 매기고 시드 대진(1-Q, 2-(Q-1) …), 첫 판 같은 조 대결은 옆 대진과 바꿔 피한다."""
         Q = plan["ko"]
         G = len(plan["sizes"])
+        if plan.get("draw16") and plan["direct"] == 2 and not plan["extra"] and Q == 2 * G:
+            return self._draw_r16_uefa(quals)
         if plan["direct"] == 2 and not plan["extra"] and G % 2 == 0 and Q == 2 * G:
             first = {gi: t for pos, gi, t, _k in quals if pos == 1}
             second = {gi: t for pos, gi, t, _k in quals if pos == 2}
@@ -1102,6 +1120,32 @@ class Competition:
                         slots[i + 1], slots[j + 1] = slots[j + 1], slots[i + 1]
                         break
         return slots
+
+    def _draw_r16_uefa(self, quals):
+        """[2026-12-21] UEFA 2024 이전 16강 추첨 — 조 1위 vs 다른 조 2위(같은 조 금지), 같은 나라는 되도록 피한다.
+        대진 자리(8강 이후 대진)도 추첨으로 섞는다. 조 1위가 상위 시드(2차전 홈)."""
+        first = [(gi, t) for pos, gi, t, _k in quals if pos == 1]
+        second = [(gi, t) for pos, gi, t, _k in quals if pos == 2]
+        first.sort(); second.sort()
+
+        def cty(t):
+            return (self.teams[t].entry.get("country") or "") if 0 <= t < len(self.teams) else ""
+        best, best_c = None, None
+        for _try in range(300):
+            order = second[:]
+            self.rng.shuffle(order)
+            if any(f[0] == s[0] for f, s in zip(first, order)):
+                continue
+            conf = sum(1 for f, s in zip(first, order) if cty(f[1]) and cty(f[1]) == cty(s[1]))
+            if best_c is None or conf < best_c:
+                best, best_c = order, conf
+            if conf == 0:
+                break
+        if best is None:          # 같은 조를 못 피하는 일은 없지만(조 2개 이상) 안전하게 — 한 칸씩 밀어 짝짓는다
+            best = second[1:] + second[:1]
+        ties = [(f[1], s[1]) for f, s in zip(first, best)]
+        self.rng.shuffle(ties)
+        return [x for tie in ties for x in tie]
 
     # ── 녹아웃 ──
     @staticmethod

@@ -21,8 +21,8 @@ def check(name, ok, detail=""):
 def setup():
     tmp = tempfile.mkdtemp(prefix="family_world_")
     for f in ("game.db", "game.history.db"):
-        if os.path.exists(os.path.join(ROOT, f)):
-            shutil.copy(os.path.join(ROOT, f), os.path.join(tmp, f))
+        if os.path.exists(os.path.join(ROOT, "DB", f)):
+            shutil.copy(os.path.join(ROOT, "DB", f), os.path.join(tmp, f))
     os.chdir(tmp)
     import database
     database.DB_PATH = os.path.join(tmp, "game.db")
@@ -86,14 +86,13 @@ def main():
           and all(r["age"] == 16 for r in rows.values())
           and rows[pids[0]]["nationality"] == "대한민국" and rows[pids[2]]["nationality"] == "미국령 버진아일랜드"
           and all(ms[i]["career_status"] == "youth" for i in (s1, s2, s3))
-          and names[pids[0]] == "테스민준" and names[pids[1]] == F.family_code(s2, c)
-          and names[pids[2]] == F.family_code(s3, c)
+          and names[pids[0]] == "테스민준" and names[pids[1]] is None and names[pids[2]] is None
           and F.display_name(ms[s1], c) == "테스민준"
-          and F.display_name(ms[s2], c) == F.family_code(s2, c))
+          and F.display_name(ms[s2], c) == __import__("constants").ai_player_code(pids[1]))
     after = {r[0]: tuple(r) for r in c.execute("SELECT * FROM ai_players ORDER BY id")}
     changed = sorted(i for i in after if after[i] != snap.get(i))
     ok = ok and changed == sorted(pids) and set(after) == set(snap)
-    check("W1 16세 진입: 신인 1:1 대체(인원 불변)·U-15 구단 우선·나이 16·국적·이름(지은 이름, 없으면 FAMILY 코드)", ok,
+    check("W1 16세 진입: 신인 1:1 대체(인원 불변)·U-15 구단 우선·나이 16·국적·이름(지은 이름만, 나머지 AI 코드)", ok,
           f"진입 {done}명, 선수 수 {n_before}→{n_after}, 팀 {[rows[p]['team_id'] for p in pids]} (U-15 구단 {vt_pref}), "
           f"잠재력 {[rows[p]['potential_ovr'] for p in pids]}, 국적 {[rows[p]['nationality'] for p in pids]}, "
           f"바뀐 AI 행 {len(changed)}개(아들 3명뿐)")
@@ -169,17 +168,11 @@ def main():
     a4 = F.display_name(mw, c)
     F.rename_member(cw, "막내딸", c)
     a5 = F.display_name(F._row(c, "SELECT * FROM family_members WHERE id=?", (cw,)), c)
-    a6 = D.family_default_name(player_id=m2["ai_player_id"], conn=c)
-    D.set_ai_player_custom_name(m2["ai_player_id"], "", c)            # 기록실에서 비우면 → AI 코드가 아니라 FAMILY 코드
-    a7 = (c.execute("SELECT custom_name FROM ai_player_custom_names WHERE player_id=?", (m2["ai_player_id"],)).fetchone()
-          or [None])[0]
-    check("W8 이름 변경 동기화(가문 ↔ 기록실, 비우면 FAMILY 코드, 연결 전에도 FAMILY 코드)",
-          (a1, a2, a3, a4, a5, a6, a7) == ("가문둘째", "기록실이름", F.family_code(s2, c), F.family_code(cw, c), "막내딸",
-                                           F.family_code(s2, c), F.family_code(s2, c))
-          and a4.startswith("FAMILY") and a3 != ai_player_code(m2["ai_player_id"]),
-          f"{a1} / {a2} / {a3} / {a4} / {a5} / {a6} / {a7}")
+    check("W8 이름 변경 동기화(가문 ↔ 기록실, 비우면 AI 코드, 연결 전 FM 코드)",
+          (a1, a2, a3, a4[:2], a5) == ("가문둘째", "기록실이름", ai_player_code(m2["ai_player_id"]), "FM", "막내딸"),
+          f"{a1} / {a2} / {a3} / {a4} / {a5}")
 
-    # W9 22세 진로 — 지도자 약 20%(상위 1% ≈ 58%) · 관계자 10% · 일반인, 대표 국적, 한 번만
+    # W9 22세 진로 — [2026-12-20] 지도자 99%(지휘 재능과 무관) · 관계자 0.5% · 일반인 0.5%, 대표 국적, 한 번만
     key = F.family_key(c)
     ids = []
     for i in range(6000):
@@ -197,10 +190,10 @@ def main():
     p_top = sum(r["career_status"] == "coach_wait" for r in top) / len(top)
     p_all = sum(r["career_status"] == "coach_wait" for r in rest) / len(rest)
     p_staff = sum(r["career_status"] == "staff" for r in rest) / len(rest)
-    ok9 = abs(p_top - 0.5825) < 0.04 and abs(p_all - 0.20) < 0.02 and abs(p_staff - 0.10) < 0.015 \
+    ok9 = abs(p_top - 0.99) < 0.006 and abs(p_all - 0.99) < 0.006 and abs(p_staff - 0.005) < 0.004 \
         and all(r["rep_nat"] == "대한민국" for r in rs) and random.getstate() == st0
     c.execute(f"DELETE FROM family_members WHERE id BETWEEN {ids[0]} AND {ids[-1]}")
-    check("W9 22세 진로(지도자 평균 20%·상위1% 58%·관계자 10%)", ok9,
+    check("W9 22세 진로(지도자 99%·상위1%도 99%·관계자 0.5%)", ok9,
           f"상위1% 지도자 {p_top:.3f} / 전체 지도자 {p_all:.3f} / 관계자 {p_staff:.3f}")
 
     # W10 유스 감독 진입 — 비선출 신규 자리만 1:1 대체(감독 수·자리·다른 사람 그대로), 연결·지은 이름 이전

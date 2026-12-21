@@ -434,11 +434,11 @@ class ScheduleWindow(QDialog):
             # 올림픽이 꺼져 있고 기록도 없으면 대분류 자체를 만들지 않는다(아래 _oly_defs).
             *self._oly_sched_defs(),
             ("🏆 챔피언스리그", [
-                ("리그 스테이지", lambda: self._make_champions_tab("groups"), False),
+                (self._cont_league_tab_label(), lambda: self._make_champions_tab("groups"), False),
                 ("본선", lambda: self._make_champions_tab("ko"), False),
             ]),
             ("🥈 유로파리그", [
-                ("리그 스테이지", lambda: self._make_champions_tab(
+                (self._cont_league_tab_label(), lambda: self._make_champions_tab(
                     "groups", engine=europa_engine, comp_title="유로파리그",
                     header_color="#F28C28"), False),
                 ("본선", lambda: self._make_champions_tab(
@@ -446,7 +446,7 @@ class ScheduleWindow(QDialog):
                     header_color="#F28C28"), False),
             ]),
             ("🥉 컨퍼런스리그", [
-                ("리그 스테이지", lambda: self._make_champions_tab(
+                (self._cont_league_tab_label(), lambda: self._make_champions_tab(
                     "groups", engine=conference_engine, comp_title="컨퍼런스리그",
                     header_color="#A3C940"), False),
                 ("본선", lambda: self._make_champions_tab(
@@ -1644,6 +1644,19 @@ class ScheduleWindow(QDialog):
 
     # ── 챔피언스리그 탭 ──────────────────────────
 
+    def _cont_league_tab_label(self):
+        """[2026-12-21] 대륙대항전 첫 단계 탭 이름 — 2024년까지 유럽은 "조별리그", 그 밖은 "리그 스테이지"."""
+        try:
+            from game_engine import get_state, get_player
+            from competition.competition_common import uses_group_format
+            from competition import champions_engine as _cle
+            st_, p_ = get_state(), get_player()
+            if st_ and p_ and uses_group_format(st_["current_year"], _cle._my_continent(p_)):
+                return "조별리그"
+        except Exception:
+            pass
+        return "리그 스테이지"
+
     def _make_champions_tab(self, mode="groups", engine=None, comp_title="챔피언스리그",
                              header_color="#ffcc00", cup_name_fallback=None):
         """[2026-08 확장, 신민용 요청: 유로파/컨퍼런스도 같은 화면 재사용]
@@ -1761,7 +1774,9 @@ class ScheduleWindow(QDialog):
             my_tid_g = league_info["my_team_id"]
             direct_cut = league_info["direct_cut"]
             playoff_cut = league_info["playoff_cut"]
-            lbl_g = QLabel("◼ 리그 스테이지")
+            # [2026-12-21] 2024년까지 유럽 대회는 조별리그 — 내 조 4팀 표(league_info["group"])
+            _grp_lbl = league_info.get("group")
+            lbl_g = QLabel(f"◼ 조별리그 {_grp_lbl}조" if _grp_lbl else "◼ 리그 스테이지")
             lbl_g.setStyleSheet("color:#00cc44;font-weight:bold;font-size:12px;")
             left_lay.addWidget(lbl_g)
 
@@ -1818,8 +1833,11 @@ class ScheduleWindow(QDialog):
             _enable_plain_copy(gt)
             left_lay.addWidget(gt)
 
-            hint = QLabel(f"🟢1~{direct_cut}위 직행  🟡{direct_cut+1}~{playoff_cut}위 플레이오프  "
-                          f"🔵내 팀  ⬜{playoff_cut+1}위 이하 광탈")
+            if _grp_lbl:
+                hint = QLabel(f"🟢1~{direct_cut}위 16강 진출  🔵내 팀  ⬜{direct_cut+1}위 이하 탈락")
+            else:
+                hint = QLabel(f"🟢1~{direct_cut}위 직행  🟡{direct_cut+1}~{playoff_cut}위 플레이오프  "
+                              f"🔵내 팀  ⬜{playoff_cut+1}위 이하 광탈")
             hint.setStyleSheet("color:#666;font-size:10px;margin-top:4px;")
             left_lay.addWidget(hint)
             left_lay.addStretch()
@@ -1834,8 +1852,11 @@ class ScheduleWindow(QDialog):
             right_lay.addWidget(lbl_sched)
 
             fixture_rows = []
+            _grp_ids = {r["team_id"] for r in rows} if _grp_lbl else None   # 조별리그면 내 조 경기만
             for m in matches:
                 if m.get("stage_raw") != "league":
+                    continue
+                if _grp_ids is not None and (m["home_id"] not in _grp_ids or m["away_id"] not in _grp_ids):
                     continue
                 home_nm = m["home_name"] + (f" ({m['home_league']})" if m.get("home_league") else "")
                 away_nm = m["away_name"] + (f" ({m['away_league']})" if m.get("away_league") else "")

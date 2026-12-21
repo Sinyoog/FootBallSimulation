@@ -86,6 +86,7 @@ class _Pool:
         # [2026-11-30 VY_SA_SELECT_V3] 새 선발 — 16~17세 특급 판정에 특급 명단을 쓴다. 자리 높이는 팀별 캐시.
         self.v3sel = sel_v3()
         self.seat = {}
+        self.seat_cap = {}   # [2026-12-20] seat_lo 캐시(팀 → 입구 하한 상한 또는 None)
         self.talent = {}
         if self.v3sel and TRACE:
             try:
@@ -293,6 +294,22 @@ class _Pool:
             self.seat[tid] = v
         return v
 
+    def seat_lo(self, cur, tid, fl):
+        """[2026-12-20 신민용 확정] 자리 OVR 하한 = 리그 하한 − SEL_LO. 다만 constants.VY_ENTRY_LO_CAP에 등록된 등급의 1부는
+        min(그 값, 등록값) — S·SS급 1부의 유망주 입구를 88로(전력 외 수준). 하한을 낮추기만 하고 올리지는 않는다."""
+        lo = fl - SEL_LO
+        cap = getattr(_C, "VY_ENTRY_LO_CAP", None)
+        if not cap:
+            return lo
+        v = self.seat_cap.get(tid, False)
+        if v is False:
+            from constants import get_country_league_grade
+            r = cur.execute("SELECT l.tier, cn.name FROM teams t JOIN leagues l ON l.id = t.league_id "
+                            "JOIN countries cn ON cn.id = l.country_id WHERE t.id=?", (tid,)).fetchone()
+            v = cap.get(get_country_league_grade(r[1])) if (r and (r[0] or 1) == 1) else None
+            self.seat_cap[tid] = v
+        return lo if v is None else min(lo, int(v))
+
     def _v3_age_ok(self, e, tc, foreign):
         """나이 자격 — 18세 이상은 그대로. 16~17세(풀에 15세 이하는 없다)는 특급이면서 내국인 자리이고 유스팀 나라가 그 자리
         나라일 때만(국외 판정은 선수 국적이 아니라 유스팀 나라 기준). OVR ≥ 리그 하한 조건은 _v3_ok에서 본다."""
@@ -323,7 +340,7 @@ class _Pool:
                 continue
             if not self._v3_ok(e, tc, fl, lo, hi, p95, foreign, h18, hu):
                 continue
-            if not _pot_ok(e[9], rpot, e[5]):   # 18세 이상 잠재력 조건
+            if getattr(_C, "VY_SEL_POT_CAP", True) and not _pot_ok(e[9], rpot, e[5]):   # 18세 이상 잠재력 조건(B2, constants.VY_SEL_POT_CAP)
                 continue
             k = (e[9], e[4], e[5], -e[0])
             if bk is None or k > bk:
@@ -343,7 +360,7 @@ class _Pool:
             return None, None
         _k, fl, ceil, _lid = self.seat_info(cur, tid)
         hi, h18, hu = _sel_hi(ceil)
-        lo = fl - SEL_LO
+        lo = self.seat_lo(cur, tid, fl)
         if nat == tc:
             e = self._best_v3(self._window("dom", self.dom, (tc, pos), lo, hi), tc, fl, lo, hi, p95, False, h18, hu, pot)
             stage = "domestic"
@@ -369,7 +386,7 @@ class _Pool:
             return "리그 없음"
         _k, fl, ceil, _lid = self.seat_info(cur, tid)
         hi, h18, hu = _sel_hi(ceil)
-        lo = fl - SEL_LO
+        lo = self.seat_lo(cur, tid, fl)
         foreign = nat != tc
         allp = self.world.get(pos, ())
         if not allp:
@@ -389,7 +406,7 @@ class _Pool:
         c4 = [e for e in c3 if bp < 95 or e[9] >= 95]
         if not c4:
             return "95+"
-        c4 = [e for e in c4 if _pot_ok(e[9], pot, e[5])]
+        c4 = [e for e in c4 if not getattr(_C, "VY_SEL_POT_CAP", True) or _pot_ok(e[9], pot, e[5])]
         if not c4:
             return "잠재력"
         if all(e[0] in self.used for e in c4):

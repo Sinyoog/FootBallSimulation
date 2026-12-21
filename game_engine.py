@@ -275,6 +275,47 @@ def is_easy_mode(p=None) -> bool:
 ASSET_CHEAT_MAX_K = 10 ** 18
 
 
+# [2026-12-21 신설, 신민용 요청: "플레이어 패널 이름 옆 변경 버튼 — 플레이어 이름 변경"]
+# 이름은 my_player.name 한 곳에만 있고 화면·기록(가계도·세계 축구 기록실·경기 명단·수상 기록)은 매번 여기서 읽으므로
+# 바꾸면 지난 기록까지 새 이름으로 보인다. 이미 쓰인 로그 문장은 그대로.
+# 단, 이름이 난수 열쇠에도 들어간다(오퍼 추첨 _draw_key·유스 관심 dkey·유스 재능 추정·매각 추진 _key) — 이름만 바꿔서
+# 같은 주의 오퍼를 다시 뽑는 일이 없게, 처음 바꿀 때 원래 이름을 seed_name에 남기고 열쇠는 그 값(rng_name)으로 만든다.
+# 월드 salt(이름이 재료)도 바꾸기 전에 한 번 확정해 둔다(이미 meta에 있으면 그대로).
+PLAYER_NAME_MAX_LEN = 40
+
+
+def rng_name(p):
+    """난수 열쇠에 쓰는 내 이름 — 이름을 바꾼 적이 있으면 처음 이름(seed_name), 아니면 지금 이름."""
+    p = p or {}
+    return (p.get("seed_name") or "") or (p.get("name") or "")
+
+
+def rename_my_player(new_name):
+    """내 선수 이름 바꾸기. 반환 (성공 여부, 메시지)."""
+    p = get_player()
+    if not p:
+        return False, "선수가 없습니다"
+    nm = " ".join((new_name or "").split())
+    if not nm:
+        return False, "이름을 입력하세요"
+    if len(nm) > PLAYER_NAME_MAX_LEN:
+        return False, f"이름은 {PLAYER_NAME_MAX_LEN}자까지입니다"
+    old = p.get("name") or ""
+    if nm == old:
+        return False, "지금 이름과 같습니다"
+    try:
+        from database import get_world_salt
+        get_world_salt()
+    except Exception:
+        pass
+    kw = {"name": nm}
+    if not (p.get("seed_name") or ""):
+        kw["seed_name"] = old
+    update_player(**kw)
+    add_log(f"✏️ 이름 변경: {old} → {nm}", "event")
+    return True, nm
+
+
 def add_assets_cheat(amount_k):
     """쉬움 모드에서만 재산을 amount_k(천원)만큼 더한다. 반환: (성공 여부, 실제로 더한 천원, 더한 뒤 재산 천원 / 실패 사유)."""
     p = get_player()
@@ -1181,7 +1222,8 @@ def create_player(name: str, position: str, sub_role: str,
     _peak_by_tier = {
         "god":         (24, 26),
         "worldclass":  (23, 25),
-        "superstar":   (22, 24),
+        "superstar":   (23, 24),     # [2026-12-20 10단계] 90~94 — worldclass와 예전 superstar 사이
+        "topclass":    (22, 24),     # 83~89 — 예전 superstar(84~91) 값
         "elite":       (21, 23),
         "pro":         (19, 21),
         "semipro":     (18, 20),
@@ -1207,7 +1249,10 @@ def create_player(name: str, position: str, sub_role: str,
     elif talent_tier == "worldclass":
         target = random.randint(40, 48); dev = random.randint(7, 11)
         mx_add = (44, 58)
-    elif talent_tier == "superstar":
+    elif talent_tier == "superstar":                  # [2026-12-20 10단계] 90~94 — worldclass와 예전 superstar의 중간
+        target = random.randint(38, 46); dev = random.randint(7, 11)
+        mx_add = (43, 57)
+    elif talent_tier == "topclass":                   # 83~89 — 예전 superstar(84~91) 값 그대로
         target = random.randint(37, 45); dev = random.randint(7, 12)
         mx_add = (42, 56)
     elif talent_tier == "elite":
@@ -10687,7 +10732,7 @@ def _find_sale_push_candidates(conn, p, my_tid, grades, ovr_lo, ovr_hi, cur_year
     except Exception:
         _mil = frozenset()
     rows = [r for r in rows if r["cls"] != "AFFILIATE" and r["id"] not in _mil and r["id"] != _pend]
-    _key = (get_world_salt(), "sale_push", p.get("name") or "", cur_year, cur_week)
+    _key = (get_world_salt(), "sale_push", rng_name(p), cur_year, cur_week)   # [2026-12-21] 이름 변경과 무관
 
     def _grp(r):
         if r["cid"] == origin["country_id"]:
@@ -15156,10 +15201,17 @@ def merge_nat_retirement_trophy_rows(trophies, p=None):
     trophy_log를 세는 다른 곳에 섞이지 않게). 성적 목록은 적힌 순서(=시간순)이고 주차가 없어, 그 해 성적 줄 뒤
     (다음 해 줄 앞)에 넣는다. 줄 표식: "_nat_retire": True, tier 0, competition "국가대표", league_name = 결과."""
     rows = my_nat_retirement_rows(p)
-    if not rows:
-        return list(trophies or [])
     pend = [{"year": r["year"], "team_name": r["country"], "competition": "국가대표", "league_name": r["result"],
              "tier": 0, "_nat_retire": True, "_nat_action": r["action"]} for r in rows]
+    # [2026-12-20] 프로 은퇴 — 같은 모양의 줄(기간: 그 연도 | 팀/국가: 마지막 소속 | 대회: 프로 | 결과: 프로 은퇴)
+    _pp = p if p is not None else get_player()
+    if _pp and int(_pp.get("pro_retired") or 0) == 1:
+        pend.append({"year": _pp.get("pro_retired_year"), "team_name": _pp.get("pro_retired_team") or "-",
+                     "competition": "프로", "league_name": "프로 은퇴", "tier": 0, "_nat_retire": True,
+                     "_pro_retire": True, "_nat_action": "프로 은퇴"})
+        pend.sort(key=lambda r: r["year"] or 0)
+    if not pend:
+        return list(trophies or [])
     out = []
     for t in trophies or []:
         ty = t.get("year") or 0
@@ -25568,6 +25620,86 @@ def my_military_retire_info(p=None):
     return (int(p.get("military_retire_pending") or 0) == 1, (p.get("military_enlist_year") or 0) + 1)
 
 
+# ── [2026-12-20 신설, 신민용 요청] 프로 은퇴 — 선수 생활만 끝내고 게임은 계속(가족·구단 운영 등) ──────────────
+# 취소할 수 없다. 은퇴하면 소속 팀·유스·임대 관계가 끝나고(커리어 팀 기록 = "은퇴"), 팀 입단·오퍼·유스 제안·
+# 국가대표 발탁·입대 카드·강제 입대가 모두 닫힌다. 커리어 '성적'에 "프로 은퇴" 줄(merge_nat_retirement_trophy_rows),
+# 가족 창(가계도)에 "프로 은퇴"로 표시. 은퇴 가능 시기는 기존 은퇴(새 게임) 버튼과 같다 — 팀이 있으면 프리시즌(1~3주)·
+# 시즌 종료 뒤(44~52주), 팀이 없으면 언제든. 복무 중에는 할 수 없다.
+def is_pro_retired(p=None):
+    p = p if p is not None else get_player()
+    return bool(p) and int(p.get("pro_retired") or 0) == 1
+
+
+def pro_retire_status(p=None):
+    """프로 은퇴를 지금 할 수 있나 — {ok, reason}. reason: ok / no_player / already / military / season."""
+    p = p if p is not None else get_player()
+    if not p:
+        return {"ok": False, "reason": "no_player"}
+    if is_pro_retired(p):
+        return {"ok": False, "reason": "already"}
+    if _my_is_serving(p):
+        return {"ok": False, "reason": "military"}
+    if p.get("current_team_id"):
+        from constants import SEASON_PHASES as _SPr
+        wk = (get_state() or {}).get("current_week") or 1
+        (a, b), (c_, d) = _SPr["preseason1"], _SPr["postseason"]
+        if not (a <= wk <= b or c_ <= wk <= d):
+            return {"ok": False, "reason": "season"}
+    return {"ok": True, "reason": "ok"}
+
+
+def pro_retire_my_player():
+    """프로 은퇴 처리(한 번, 되돌릴 수 없음). 반환: {ok, reason, year, week, team}. 게임 난수를 쓰지 않는다."""
+    p = get_player()
+    st = pro_retire_status(p)
+    if not st["ok"]:
+        return dict(st)
+    s0 = get_state() or {}
+    year, week = s0.get("current_year"), s0.get("current_week") or 1
+    team_name = ""
+    if p.get("current_team_id"):
+        _c = get_conn()
+        try:
+            r = _c.execute("SELECT name FROM teams WHERE id=?", (p["current_team_id"],)).fetchone()
+            team_name = (r[0] if r else "") or ""
+        finally:
+            _c.close()
+        if not p.get("pending_join_transfer_json"):
+            _ensure_career_entry(p, s0)               # 이번 주에 막 입단해 열린 커리어 줄이 아직 없으면 먼저 만든다
+        _save_career_entry(p, year, week, allow_insert=False, exit_type="은퇴")
+    # 유스 소속·이동 대기 정리(보상금 없음 — 성인팀 입단이 아니다)
+    if p.get("vy_team_id") or p.get("vy_wait_parent"):
+        try:
+            import my_youth as _MYV
+            if p.get("vy_team_id"):
+                _yc = _MYV._cur()
+                try:
+                    _MYV._hist_close(_yc, p["vy_team_id"], year, week, "은퇴", p.get("vy_tenure") or 0.0)
+                    _yc.commit()
+                finally:
+                    _yc.close()
+        except Exception as e:
+            print(f"[프로 은퇴] 유스 기록 정리 오류: {e}")
+        update_player(vy_team_id=0, vy_stage="", vy_since_year=0, vy_stage_since_year=0, vy_tenure=0.0,
+                      vy_aff_ok=0, vy_wait_parent=0, vy_wait_year=0, vy_callup_team=0, vy_callup_year=0)
+    update_player(current_team_id=0, current_league_id=0, salary=0, contract_years=0, contract_end_year=0,
+                  manager_relation=50, apply_attempts_used=0,
+                  loan_from_team_id=0, loan_from_league_id=0, loan_from_tier=0, loan_end_year=0,
+                  pro_retired=1, pro_retired_year=year, pro_retired_week=week, pro_retired_team=team_name,
+                  # 예약돼 있던 이적·임대·완전 이적·판매도 모두 취소(은퇴 뒤 팀에 다시 들어가지 않게)
+                  pending_join_transfer_json="", pending_loan_json="", pending_loan_buy_json="",
+                  pending_sale_transfer_json="")
+    clear_pending_offer_state()
+    try:
+        import intl_engine as _ie
+        _ie._mil_close_callups()          # 은퇴 뒤에는 남아 있던 발탁(출전 확정·대기)도 닫는다
+    except Exception:
+        pass
+    add_log(f"🏁 {year}년 {week}주차  프로 선수 은퇴" + (f" — 마지막 소속 {team_name}" if team_name else "")
+            + f" ({p.get('age')}세)", "event", year, week)
+    return {"ok": True, "reason": "ok", "year": year, "week": week, "team": team_name}
+
+
 def set_my_military_retire_reservation(on: bool) -> bool:
     """[2026-10 신민용 확정: "복무 중 은퇴는 복무 끝날 때까지 하고 은퇴"] 복무 중 은퇴 버튼은
     즉시 은퇴가 아니라 '제대하면 은퇴' 예약/취소다. 복무 중이 아니면 False."""
@@ -25687,6 +25819,8 @@ def my_player_military_offer_teams(p=None, n=None, forced=False):
                                   korea_reference_levels)
     p = _my_military_check_exemption(p or get_player())   # [2026-10] 면제 조건을 채웠으면 카드 없음
     if not p or not military_enabled() or _my_mil_status(p) != MILITARY_STATUS_UNSERVED:
+        return []
+    if is_pro_retired(p):                # [2026-12-20] 프로 은퇴 뒤에는 입대 카드 없음
         return []
     if (p.get("age") or 0) < MILITARY_PLAYER_OFFER_MIN_AGE:
         return []
@@ -25911,6 +26045,8 @@ def _my_military_year_end(p, year):
     from constants import (MILITARY_STATUS_SERVING, MILITARY_STATUS_UNSERVED, MILITARY_FORCED_AGE)
     from military_service import military_enabled, get_military_team_ids
     if not p or not military_enabled():
+        return
+    if is_pro_retired(p):                # [2026-12-20] 프로 은퇴한 선수는 입대·강제 입대 대상이 아니다
         return
     # [2026-12-11] 이번 시즌 12월에 한 입대 예약 — 어떤 경로로 끝나든 여기서 한 번 읽고 지운다(다음 시즌에 남지 않게).
     _resv = my_military_reservation(year)
@@ -29127,6 +29263,8 @@ def _C_MYV_E():
 def generate_offers(count=5, force=False) -> list:
     """[2026-11-16 O-1] 오퍼 생성은 전역 난수 상태를 소비하지 않는다(시작 전 상태를 저장해 끝나면 되돌림) —
     오퍼를 몇 개 만들든 이적·경기·선수 생성 등 다른 시스템의 난수 결과가 바뀌지 않게. 본체는 _generate_offers_impl."""
+    if is_pro_retired():                 # [2026-12-20] 프로 은퇴 뒤에는 오퍼·입단 제안이 없다
+        return []
     _st = random.getstate()
     try:
         return _generate_offers_impl(count=count, force=force)
@@ -29300,7 +29438,7 @@ def _generate_offers_impl(count=5, force=False) -> list:
     _st_o1 = get_state() or {}
     _wkey = offer_window_key(_st_o1.get("current_year"), _st_o1.get("current_week")) \
         or f"{_st_o1.get('current_year')}:{_st_o1.get('current_week')}"
-    _draw_key = (get_world_salt(), _wkey, _O1_DRAW_SALT, p.get("name") or "", p.get("current_year") or 0)
+    _draw_key = (get_world_salt(), _wkey, _O1_DRAW_SALT, rng_name(p), p.get("current_year") or 0)   # [2026-12-21] 이름 변경과 무관
 
     # 내 리그 맥락(프로): 소속팀 리그, 무소속이면 마지막 소속팀 리그
     _ref_tid = my_tid

@@ -294,8 +294,17 @@ def plan_cont_goals(conn, year):
                                                       (tour_id,))})
             n = len(ents)
             order = sorted(ents, key=lambda t: (-(strength.get(t) or 0.0), t))
+            # [2026-12-21] 조별리그 형식(2024년까지 유럽)은 조 통과 = 16강 진출이라 "리그 스테이지 통과" 목표가 없다.
+            try:
+                _grp = conn.execute(f"SELECT 1 FROM {kind}_entries WHERE tournament_id=? AND grp IS NOT NULL "
+                                    f"AND grp<>'' LIMIT 1", (tour_id,)).fetchone() is not None
+            except Exception:
+                _grp = False
             for i, t in enumerate(order):
-                ins.append((year, t, kind, tour_id, cont_goal(i + 1, n), i + 1, n))
+                _goal = cont_goal(i + 1, n)
+                if _grp and _goal == "리그 스테이지 통과":
+                    _goal = ""
+                ins.append((year, t, kind, tour_id, _goal, i + 1, n))
     if ins:
         conn.executemany("INSERT OR IGNORE INTO team_season_cont_goal(year, team_id, comp, tournament_id, goal, "
                          "srank, n) VALUES (?,?,?,?,?,?,?)", ins)

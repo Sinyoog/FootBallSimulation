@@ -30,6 +30,12 @@ CL_PLAYOFF_POOL_BY_CONTINENT 세 딕셔너리로 대륙별로 관리한다(유�
   (아시아/아프리카는 참가 규모가 절반이라 1~4위 직행/5~12위 플레이오프/
    13~18위 광탈로 축소되고, 그만큼 빨리 끝나 8강부터 시작한다)
 
+[2026-12-21 신민용 요청] 2024년 대회까지 전 대륙(챔스·유로파·컨퍼런스)은 32팀 8개 조(조당 4팀)
+홈·원정 6경기 조별리그 → 각 조 1·2위 16강(플레이오프 없음). 2025년 대회부터 지금의 리그 스테이지
+(유럽·아시아·아프리카 36팀, 남미·북미 32팀 8경기).
+형식 판정·조 추첨·조별 마감은 competition_common.GROUP_FORMAT_* / finalize_group_stage, 정원(32)은
+continental_qualification.allocate_continental_slots가 정한다.
+
 [알려진 단순화] 실제 UEFA 스위스 방식은 세부 실력 밴드로 대진을 짜고
 (각 팀이 밴드별로 정해진 수만큼 상대) 플레이오프/16강도 2경기 홈+원정
 합산이지만, 이 엔진은 기존 조별리그 방식과 마찬가지로 단판 승부 구조를
@@ -367,7 +373,7 @@ CL_CUP_NAME = {
 # CL_LEAGUE_WEEKS/CL_END_WEEK/_STAGE_ORDER와 완전히 동일한 값을 그대로
 # 참조한다(값 복제가 아니라 같은 객체를 담아서, 나중에 위 상수들이
 # 바뀌면 cfg도 자동으로 같이 바뀜).
-from competition.competition_common import CompetitionConfig
+from competition.competition_common import CompetitionConfig, stage_ko_of   # [2026-12-21] 조별리그 단계 이름
 CHAMPIONS_CFG = CompetitionConfig(
     match_table="cl_matches",
     entry_table="cl_entries",
@@ -499,7 +505,7 @@ def get_my_cl_match(week, day=None, p=None, st=None):
         "league_name": t["name"],         # 대회명 (UI 호환 위해 league_name 키 사용)
         "stage": m["stage"],
         # [2026-11-13] 홈·원정 2경기면 "16강 1차전"/"16강 2차전"
-        "stage_ko": _stage_label(STAGE_KO.get(m["stage"], m["stage"]), _leg_of(m)),
+        "stage_ko": _stage_label(stage_ko_of(CHAMPIONS_CFG, m, m["stage"]), _leg_of(m)),
         "leg": _leg_of(m),
         "grp": m["grp"] if "grp" in m.keys() else "",
         "opp": oe["team_name"] if oe else "?",
@@ -893,7 +899,7 @@ def sim_my_cl_match_as_ai(week, p, reason="injury", day=None):
     import controlled_matches as _cm_abs
     finalize_ties(CHAMPIONS_CFG, t)   # [2026-11-13] 2차전이면 합산·진출팀 기록
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
-                              (_stage_label(f"{t.get('name') or '챔피언스리그'} {STAGE_KO.get(m['stage'], '')}", _leg)
+                              (_stage_label(f"{t.get('name') or '챔피언스리그'} {stage_ko_of(CHAMPIONS_CFG, m, '')}", _leg)
                                if _leg else (t.get("name") or "챔피언스리그")), "cl",
                               week=week, day=m.get("day") or day,
                               reason=reason,
@@ -1176,7 +1182,7 @@ def simulate_my_cl_match(week, p, day=None):
     update_player(stress=ns, happiness=nh)
 
     # ── 로그 (리그전과 동일하게: 헤더 클릭 → 상세 창) ──
-    stage_ko = STAGE_KO.get(m["stage"], "")
+    stage_ko = stage_ko_of(CHAMPIONS_CFG, m, "")
     my_tid = p.get("current_team_id", 0)
     rs = {"win": "승", "draw": "무", "loss": "패"}.get(my_result, "")
     pso_txt = ""
@@ -1533,6 +1539,9 @@ def get_my_cl_league_standings(year):
     t = _my_cl_tournament(p, year)
     if not t:
         return None
+    from competition.competition_common import is_group_tournament, my_group_view
+    if is_group_tournament(CHAMPIONS_CFG, t):   # [2026-12-21] 2024년까지 유럽 조별리그 — 내 조 4팀만
+        return my_group_view(CHAMPIONS_CFG, t, my_tid)
     rows = get_cl_league_standings(t["id"])
     if not rows:
         return None
@@ -1592,11 +1601,11 @@ def get_my_champions_matches(year):
             "home_league": _league(m["home_team_id"]), "away_league": _league(m["away_team_id"]),
             "home_score": m["home_score"], "away_score": m["away_score"],
             "pso_winner": pso_name, "pso_score": m["pso_score"],
-            "stage": STAGE_KO.get(m["stage"], m["stage"]), "week": m["week"],
+            "stage": stage_ko_of(CHAMPIONS_CFG, m, m["stage"]), "week": m["week"],
             "stage_raw": m["stage"], "grp": m["grp"] if "grp" in m.keys() else "",
             # [2026-11-13] 홈·원정 2경기 — 대진표는 (stage_raw, slot)으로 1·2차전을 한 칸으로 묶는다.
             "leg": _leg_of(m), "slot": m["slot"],
-            "stage_label": _stage_label(STAGE_KO.get(m["stage"], m["stage"]), _leg_of(m)),
+            "stage_label": _stage_label(stage_ko_of(CHAMPIONS_CFG, m, m["stage"]), _leg_of(m)),
         })
     return out
 
@@ -1685,7 +1694,7 @@ def get_my_cl_matches():
             "position": m["my_position"], "team": my_name, "team_flag": my_flag,
             "comp": m["comp"],
             # [2026-11-13] 커리어 경기 목록: "16강 1차전"/"16강 2차전"(예전 단판 기록은 그대로 "16강")
-            "stage": _stage_label(STAGE_KO.get(m["stage"], m["stage"]), _leg_of(m)),
+            "stage": _stage_label(stage_ko_of(CHAMPIONS_CFG, m, m["stage"]), _leg_of(m)),
             "opp": opp_name, "opp_flag": opp_flag,
             "goals": m["my_goals"], "assists": m["my_assists"],
             "saves": m["my_saves"], "conceded": op_s,

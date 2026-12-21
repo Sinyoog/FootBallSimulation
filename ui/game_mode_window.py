@@ -585,8 +585,11 @@ class GameModeWindow(QDialog):
             cb.stateChanged.connect(lambda _s: self._refresh_setup())
             self.opt_lay.addWidget(cb, 1, 1)
             self._opt["third_place"] = cb
+        elif k == "champions":
+            # [2026-12-21 신민용 요청] 32팀은 남미(코파 리베르타도레스) / 유럽 2024 이전(UEFA 4×8) 중 고른다 — 32팀일 때만 보인다.
+            combo(0, "32팀 형식", [(t, v) for v, t in C.CL32_FORMATS], "cl32")
         # [2026-12-12 신민용 확정] 컵·챔스·월드컵 형식은 팀 수로 정해진다 — 고르는 칸 대신 지금 팀 수의 형식을 보여 준다.
-        row = self.opt_lay.rowCount() if k == "cup" else 0
+        row = self.opt_lay.rowCount() if k in ("cup", "champions") else 0
         if k in ("cup", "champions", "worldcup"):
             self.opt_lay.addWidget(QLabel("형식"), row, 0)
             self.format_lbl = QLabel("")
@@ -598,7 +601,16 @@ class GameModeWindow(QDialog):
         self.opt_lay.setColumnStretch(1, 1)
 
     def _sync_opt_visibility(self):
-        """[2026-12-14] 1대1 친선전 — 단판이면 장소·무승부 칸, 1차전·2차전이면 1차전 홈 칸만 보인다."""
+        """[2026-12-14] 1대1 친선전 — 단판이면 장소·무승부 칸, 1차전·2차전이면 1차전 홈 칸만 보인다.
+        [2026-12-21] 챔스 — "32팀 형식" 칸은 참가 팀이 32팀일 때만 보인다."""
+        if self.mode == "champions" and self._opt:
+            try:
+                show = len(self.entries) == 32
+                self._opt["cl32"].setVisible(show)
+                self._opt_labels["cl32"].setVisible(show)
+            except (KeyError, RuntimeError):
+                pass
+            return
         if self.mode != "friendly" or not self._opt:
             return
         try:
@@ -622,7 +634,7 @@ class GameModeWindow(QDialog):
             return f"가능한 팀 수: {C.count_rule(self.mode)}"
         if self.mode == "cup":
             return C.cup_plan(n)["label"]
-        plan = C.champions_plan(n) if self.mode == "champions" else C.worldcup_plan(n)
+        plan = C.champions_plan(n, self._options().get("cl32")) if self.mode == "champions" else C.worldcup_plan(n)
         return plan["label"] if plan else ""
 
     def _refresh_format_label(self):
@@ -659,11 +671,12 @@ class GameModeWindow(QDialog):
                          "2차전에서 연장 → 승부차기. 1차전 퇴장은 2차전 출전정지.",
             "league": "모든 팀이 서로 맞붙는 리그. 승점 → 득실차 → 다득점 → 승자승 순으로 순위를 정합니다.",
             "cup": "녹아웃 토너먼트. 선발 OVR 상위 절반은 본선에 바로, 나머지는 OVR 낮은 팀부터 예선을 치릅니다(부전승 없음).",
-            "champions": "32팀은 남미(코파 리베르타도레스) 방식 — 4팀×8조 홈·원정 → 16강, 36팀은 유럽 등 나머지 방식 — "
-                         "리그 스테이지 8경기 → 직행·플레이오프(2경기)·탈락. 토너먼트 2경기, 3·4위전·결승은 중립 단판.",
+            "champions": "32팀은 남미(코파 리베르타도레스) 또는 유럽 2024 이전(UEFA) 방식 — 4팀×8조 홈·원정 → 16강, "
+                         "36팀은 유럽 등 나머지 방식 — 리그 스테이지 8경기 → 직행·플레이오프(2경기)·탈락. "
+                         "토너먼트 2경기, 결승은 중립 단판.",
             "worldcup": "팀 수마다 그 규모의 실제 국제대회 방식 — 조별리그 → 토너먼트 단판(연장·승부차기). 전 경기 중립.",
         }
-        _cr = C.card_rule_for(self.mode, len(self.entries))
+        _cr = C.card_rule_for(self.mode, len(self.entries), self._options())
         self._sync_opt_visibility()
         rkey = self.mode
         if self.mode == "friendly" and (self._options().get("legs") == 2):

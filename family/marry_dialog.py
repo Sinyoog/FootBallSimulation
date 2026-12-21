@@ -2,7 +2,7 @@
 """가문 시스템 — 플레이어 결혼 후보 창(2026-12-19 확정).
 
 결혼하기를 누르면 후보 3~5명(국적·나이)이 뜬다. "새로운 배우자 찾기"는 후보를 새로 뽑는다(횟수 제한 없음).
-후보 중 적어도 1명은 내 국적, 1명은 지금 뛰는 리그 나라 국적. 후보 자료는 family.core.player_spouse_candidates,
+[2026-12-20] 후보 국적 자리: 내 고향 · 지금 뛰는 리그 나라(없으면 빠짐) · 내 고향 · 대륙 주변국 · 상황에 따라 먼 나라(유럽·북미·남미). 후보 자료는 family.core.player_spouse_candidates,
 결혼 처리는 family.core.player_marry(고른 국적·출생 연도를 넘김) — 이 파일에는 판정 규칙이 없다."""
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
@@ -20,6 +20,7 @@ QPushButton { padding:6px 14px; border-radius:4px; font-size:12px; font-weight:b
 QPushButton:disabled { color:#777; background:#2a2a2a; }
 """
 COLS = ["국적", "나이", "나이 차이", "임신 가능", "비고"]
+SLOT_NOTES = {"home": "내 국적", "league": "지금 뛰는 나라", "neighbor": "같은 대륙", "far": "먼 나라"}
 
 
 def gap_text(spouse_by, my_by):
@@ -88,11 +89,7 @@ class MarryDialog(QDialog):
             pass
         self.tbl.setRowCount(len(cands))
         for i, c in enumerate(cands):
-            note = []
-            if c["nat"] == self.data.get("mine"):
-                note.append("내 국적")
-            if c["nat"] == self.data.get("league") and self.data.get("league") != self.data.get("mine"):
-                note.append("지금 뛰는 나라")
+            note = [SLOT_NOTES[c["slot"]]] if c.get("slot") in SLOT_NOTES else []
             vals = [c["nat"], f"{c['age']}세", gap_text(c["birth_year"], my_by) if my_by else "-",
                     fertile_text(c, self.data.get("year")), " · ".join(note)]
             for j, t in enumerate(vals):

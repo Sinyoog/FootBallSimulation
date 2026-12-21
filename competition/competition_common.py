@@ -1840,6 +1840,205 @@ def finalize_ties(cfg, t, conn=None):
     return n
 
 
+# ═════════════════════════════════════════════════════════════════════
+# [2026-12-21 신설, 신민용 요청: "챔스가 36팀 리그 스테이지로 돼 있는데 실제로는 24/25부터 그랬던 거다 —
+# 2025년 이전에는 4×8 조별리그(경기는 6번)로, 유로파·컨퍼런스도 마찬가지"]
+# 유럽 챔피언스리그·유로파리그·컨퍼런스리그는 2024년 대회까지 32팀 8개 조(조당 4팀) 홈·원정 6경기,
+# 각 조 1·2위가 16강(플레이오프 없음). 2025년 대회부터는 지금처럼 36팀 리그 스테이지.
+# [2026-12-21 신민용 확정: "다른 대륙들도 그렇게 — 남미는 원래 32팀이니 6경기 → 25년 이후 8경기로 경기 수만"]
+# 아시아·아프리카·남미·북미도 같은 규칙. 아시아·아프리카는 36→32(정원은 allocate_continental_slots), 남미·북미는
+# 원래 32팀이라 정원은 그대로이고 2024년까지 조별리그 6경기 → 2025년부터 32팀 리그 스테이지 8경기(지금 형식).
+#   · 판정은 대회를 만들 때 한 번(연도·대륙) — 만들어진 뒤에는 참가팀 행의 grp(조 이름)로 읽는다.
+#     그래서 이미 36팀으로 만들어진 대회(패치 전 세이브)는 끝까지 리그 스테이지로 진행된다.
+#   · 경기 행은 stage='league' 그대로 쓰고 grp만 채운다 — 순위·탈락·발롱도르 단계 판정·계수 등
+#     'league'를 "토너먼트 전 단계"로 읽는 코드가 전부 그대로 맞는다.
+#   · 조별리그 6경기는 리그 스테이지 8주(8~15주) 안에 8·9·11·12·14·15주로 편다 — 마감 주(15주)와
+#     16강(18·19주)은 리그 스테이지와 같고, 비는 PO 주(16·17주)는 쉬는 주가 된다.
+# ═════════════════════════════════════════════════════════════════════
+GROUP_FORMAT_ENABLED = True
+GROUP_FORMAT_LAST_YEAR = 2024            # 이 해 대회까지 조별리그(2025년부터 리그 스테이지)
+GROUP_FORMAT_CONTINENTS = ("유럽", "아시아", "아프리카", "남미", "북미")
+GROUP_FORMAT_TEAMS = 32
+GROUP_SIZE = 4
+GROUP_ADVANCE = 2                        # 조 1·2위 진출
+GROUP_MD_WEEKS = (8, 9, 11, 12, 14, 15)  # 1~6차전 주
+GROUP_STAGE_KO = "조별리그"
+# 조 안 대진 — 앞 3차전, 뒤 3차전은 홈·원정만 바꾼다(팀마다 홈 3·원정 3).
+_GROUP_ROUNDS = (((0, 1), (2, 3)), ((3, 0), (1, 2)), ((0, 2), (3, 1)))
+_GROUP_LETTERS = "ABCDEFGHIJKLMNOP"
+
+
+def uses_group_format(year, continent) -> bool:
+    """이 연도·대륙 대륙대항전을 새로 만들 때 조별리그 형식인가."""
+    if not GROUP_FORMAT_ENABLED or not year:
+        return False
+    try:
+        return int(year) <= GROUP_FORMAT_LAST_YEAR and continent in GROUP_FORMAT_CONTINENTS
+    except (TypeError, ValueError):
+        return False
+
+
+_GROUP_T_CACHE: dict = {}
+
+
+def is_group_tournament(cfg, t) -> bool:
+    """이미 만들어진 대회(t: 행 또는 id)가 조별리그 형식인가 — 참가팀 행에 grp가 있으면 조별리그."""
+    tid = t["id"] if isinstance(t, dict) or hasattr(t, "keys") else t
+    if not tid:
+        return False
+    key = (cfg.entry_table, int(tid))
+    if key in _GROUP_T_CACHE:
+        return _GROUP_T_CACHE[key]
+    conn = get_conn()
+    try:
+        r = conn.execute(f"SELECT 1 FROM {cfg.entry_table} WHERE tournament_id=? AND grp IS NOT NULL "
+                         f"AND grp<>'' LIMIT 1", (tid,)).fetchone()
+    except Exception:
+        r = None
+    finally:
+        conn.close()
+    _GROUP_T_CACHE[key] = bool(r)
+    return bool(r)
+
+
+def stage_ko_of(cfg, m, default=""):
+    """경기 행 m의 단계 이름 — 조별리그 형식 대회의 'league' 경기(grp 있음)는 "조별리그"."""
+    try:
+        st = m["stage"]
+    except (KeyError, IndexError, TypeError):
+        return default
+    if st == "league":
+        try:
+            if m["grp"]:
+                return GROUP_STAGE_KO
+        except (KeyError, IndexError, TypeError):
+            pass
+    return cfg.stage_ko.get(st, default)
+
+
+def draw_groups(entries):
+    """entries(전력순 정렬, 길이 = 조 수 × 4)를 포트 4개로 나눠 조 추첨 — 같은 나라는 되도록 다른 조.
+    반환: [[entry, entry, entry, entry], ...] (조 순서 = A, B, ...; 조 안 순서 = 포트 순)."""
+    n_groups = len(entries) // GROUP_SIZE
+    groups = [[] for _ in range(n_groups)]
+    for pot_i in range(GROUP_SIZE):
+        pot = entries[pot_i * n_groups:(pot_i + 1) * n_groups]
+        best, best_c = None, None
+        for _try in range(60):
+            order = pot[:]
+            random.shuffle(order)
+            conf = sum(1 for gi, e in enumerate(order)
+                       if any(x["country"] == e["country"] for x in groups[gi]))
+            if best_c is None or conf < best_c:
+                best, best_c = order, conf
+            if conf == 0:
+                break
+        for gi, e in enumerate(best):
+            groups[gi].append(e)
+    return groups
+
+
+def group_match_rows(groups):
+    """조 추첨 결과 → [(조 이름, 주, 홈 entry, 원정 entry), ...] (조당 6경기 = 홈·원정)."""
+    out = []
+    for gi, g in enumerate(groups):
+        letter = _GROUP_LETTERS[gi]
+        for half in (0, 1):
+            for rd_i, rd in enumerate(_GROUP_ROUNDS):
+                wk = GROUP_MD_WEEKS[half * 3 + rd_i]
+                for a, b in rd:
+                    h, aw = (g[a], g[b]) if half == 0 else (g[b], g[a])
+                    out.append((letter, wk, h, aw))
+    return out
+
+
+def get_group_standings(cfg, tid):
+    """조별리그 형식 대회의 조별 순위 — {조: [행...]} (행 형식은 get_league_standings와 같다 + grp)."""
+    rows = get_league_standings(cfg, tid)
+    out = {}
+    for r in rows:   # get_league_standings가 이미 승점·득실·다득점 순으로 정렬해 둔다 → 조 안 순서도 그대로
+        out.setdefault(r.get("grp") or "?", []).append(r)
+    return dict(sorted(out.items()))
+
+
+def _draw_group_r16(winners, runners):
+    """조 1위(winners: [(조, team_id, country)]) vs 다른 조 2위 — 같은 나라도 되도록 피한다."""
+    best, best_c = None, None
+    for _try in range(200):
+        order = runners[:]
+        random.shuffle(order)
+        bad = sum(1 for w, r in zip(winners, order) if w[0] == r[0])
+        if bad:
+            continue
+        conf = sum(1 for w, r in zip(winners, order) if w[2] and w[2] == r[2])
+        if best_c is None or conf < best_c:
+            best, best_c = order, conf
+        if conf == 0:
+            break
+    if best is None:   # 같은 조를 못 피하는 경우는 조가 1개뿐일 때뿐 — 그대로 짝짓는다
+        best = runners[:]
+    return list(zip(winners, best))
+
+
+def finalize_group_stage(cfg, t, start_knockout_fn=None):
+    """조별리그 마감 — 각 조 1·2위 진출(1위 vs 다른 조 2위, 2차전은 1위 홈), 3·4위 탈락."""
+    from game_engine import add_log, get_player
+    tid = t["id"]
+    groups = get_group_standings(cfg, tid)
+    p = get_player()
+    my_tid = p.get("current_team_id", 0) if p else 0
+
+    winners, runners, eliminated = [], [], []
+    for g, rows in groups.items():
+        for i, r in enumerate(rows):
+            item = (g, r["team_id"], r.get("country") or "")
+            if i == 0:
+                winners.append(item)
+            elif i < GROUP_ADVANCE:
+                runners.append(item)
+            else:
+                eliminated.append((g, i, r))
+
+    conn = get_conn(); c = conn.cursor()
+    for _g, _i, r in eliminated:
+        c.execute(f"UPDATE {cfg.entry_table} SET alive=0 WHERE tournament_id=? AND team_id=?",
+                  (tid, r["team_id"]))
+    pairs = _draw_group_r16(winners, runners)
+    first_stage = first_stage_for(len(pairs) * 2)
+    _two = is_two_leg(cfg, t)
+    for slot, (w, r) in enumerate(pairs):
+        if _two:
+            insert_tie(c, cfg, tid, first_stage, slot, w[1], r[1], my_tid, cfg.ko_leg_weeks[first_stage])
+            continue
+        wk = cfg.round_weeks.get(first_stage, cfg.round_weeks["R16"])
+        is_my = 1 if my_tid in (w[1], r[1]) else 0
+        c.execute(f"""INSERT INTO {cfg.match_table}
+                     (tournament_id, stage, week, home_team_id, away_team_id,
+                      home_score, away_score, is_my, slot, my_team_id)
+                     VALUES(?,?,?,?,?,-1,-1,?,?,?)""",
+                  (tid, first_stage, wk, w[1], r[1], is_my, slot, my_tid if is_my else 0))
+    c.execute(f"UPDATE {cfg.tournament_table} SET status='ko', first_stage=? WHERE id=?", (first_stage, tid))
+    conn.commit()
+    conn.close()
+
+    add_log(f"🏆 {t['name']} 조별리그 종료 → 각 조 1·2위 {cfg.stage_ko.get(first_stage, first_stage)} 진출", "event")
+    if my_tid:
+        mine = next(((g, i, r) for g, i, r in eliminated if r["team_id"] == my_tid), None)
+        if mine:
+            g, i, r = mine
+            record_my_exit(cfg, t, f"조별리그 {g}조 {i + 1}위 ({r['w']}승{r['d']}무{r['l']}패, {r['pts']}점)")
+
+
+def my_group_view(cfg, t, my_tid):
+    """[UI] 조별리그 형식 대회에서 내 팀이 속한 조 순위표 — get_my_league_standings 반환 형식(+group)."""
+    groups = get_group_standings(cfg, t["id"])
+    for g, rows in groups.items():
+        if any(r["team_id"] == my_tid for r in rows):
+            return {"standings": rows, "my_team_id": my_tid, "group": g, "format": "group",
+                    "direct_cut": GROUP_ADVANCE, "playoff_cut": GROUP_ADVANCE}
+    return None
+
+
 def first_stage_for(n):
     """champions_engine._first_stage_for와 완전히 동일."""
     if n >= 32:
@@ -1888,6 +2087,7 @@ _entry_cache: dict = {}
 
 def clear_entry_cache():
     _entry_cache.clear()
+    _GROUP_T_CACHE.clear()   # [2026-12-21] 조별리그 형식 판정 캐시도 같이(새 게임에서 대회 id가 다시 쓰일 수 있다)
 
 
 def entry(cfg, tid, team_id):
@@ -1931,10 +2131,19 @@ def build_tournament(cfg, year, continent, entries, my_tid, team_cap, games):
     name = cfg.competition_name_by_continent.get(continent, cfg.award_prefix)
 
     entries.sort(key=lambda e: e["ovr"], reverse=True)
-    n = len(entries) - (len(entries) % 2)
-    n = min(n, team_cap)
+    # [2026-12-21] 2024년 대회까지 유럽은 32팀 8개 조 조별리그(위 GROUP_FORMAT_* 주석). 조가 2개 이상 안
+    # 나오면(참가팀 8팀 미만) 예전처럼 리그 스테이지로 만든다.
+    group_fmt = uses_group_format(year, continent)
+    if group_fmt:
+        n = min(len(entries), team_cap, GROUP_FORMAT_TEAMS)
+        n -= n % GROUP_SIZE
+        if n // GROUP_SIZE < 2:
+            group_fmt = False
+    if not group_fmt:
+        n = len(entries) - (len(entries) % 2)
+        n = min(n, team_cap)
     entries = entries[:n]
-    if n < games + 1:
+    if not group_fmt and n < games + 1:
         return None
 
     my_in = 1 if (my_tid and any(e["team_id"] == my_tid for e in entries)) else 0
@@ -1948,30 +2157,53 @@ def build_tournament(cfg, year, continent, entries, my_tid, team_cap, games):
               (year, continent, name, "league", my_in, my_reg_tid, my_in))
     tid = c.lastrowid
 
-    entry_rows = [(tid, e["team_id"], e["team_name"], e["flag"],
-                   e["country"], e["grade"], e["ovr"]) for e in entries]
-    c.executemany(f"""INSERT INTO {cfg.entry_table}
-                         (tournament_id, team_id, team_name, flag, country,
-                          grade, ovr, alive)
-                         VALUES(?,?,?,?,?,?,?,1)""", entry_rows)
+    if group_fmt:
+        # [2026-12-21] 포트 4개(전력순 8팀씩) 조 추첨 → 조당 홈·원정 6경기. 경기 행은 stage='league' + grp.
+        groups = draw_groups(entries)
+        grp_of = {e["team_id"]: _GROUP_LETTERS[gi] for gi, g in enumerate(groups) for e in g}
+        entry_rows = [(tid, e["team_id"], e["team_name"], e["flag"],
+                       e["country"], e["grade"], e["ovr"], grp_of.get(e["team_id"])) for e in entries]
+        c.executemany(f"""INSERT INTO {cfg.entry_table}
+                             (tournament_id, team_id, team_name, flag, country,
+                              grade, ovr, alive, grp)
+                             VALUES(?,?,?,?,?,?,?,1,?)""", entry_rows)
+        match_rows = []
+        for letter, wk, home, away in group_match_rows(groups):
+            is_my = 1 if my_tid in (home["team_id"], away["team_id"]) else 0
+            match_rows.append((tid, "league", wk, home["team_id"], away["team_id"], is_my,
+                               my_tid if is_my else 0, letter))
+        c.executemany(f"""INSERT INTO {cfg.match_table}
+                                 (tournament_id, stage, week,
+                                  home_team_id, away_team_id,
+                                  home_score, away_score, is_my, slot, my_team_id, grp)
+                                 VALUES(?,?,?,?,?,-1,-1,?,0,?,?)""", match_rows)
+        _GROUP_T_CACHE[(cfg.entry_table, int(tid))] = True
+    else:
+        entry_rows = [(tid, e["team_id"], e["team_name"], e["flag"],
+                       e["country"], e["grade"], e["ovr"]) for e in entries]
+        c.executemany(f"""INSERT INTO {cfg.entry_table}
+                             (tournament_id, team_id, team_name, flag, country,
+                              grade, ovr, alive)
+                             VALUES(?,?,?,?,?,?,?,1)""", entry_rows)
 
-    w0 = cfg.league_weeks[0]
-    match_rows = []
-    for rd_idx, home, away in league_phase_pairs(entries, games, my_tid):
-        wk = w0 + rd_idx
-        is_my = 1 if my_tid in (home["team_id"], away["team_id"]) else 0
-        # [2026-09 신설] "그 경기 당시 내 팀"을 경기 행에 같이 박는다 —
-        # cup_matches.my_team_id와 완전히 같은 원칙(database.py 주석 참고).
-        # 대회 단위 my_team_id는 이적 시 갱신되므로(resync_my_registration)
-        # 과거 경기의 홈/원정 판정 기준으로 쓸 수 없다.
-        match_rows.append((tid, "league", wk,
-                   home["team_id"], away["team_id"], is_my,
-                   my_tid if is_my else 0))
-    c.executemany(f"""INSERT INTO {cfg.match_table}
-                             (tournament_id, stage, week,
-                              home_team_id, away_team_id,
-                              home_score, away_score, is_my, slot, my_team_id)
-                             VALUES(?,?,?,?,?,-1,-1,?,0,?)""", match_rows)
+        w0 = cfg.league_weeks[0]
+        match_rows = []
+        for rd_idx, home, away in league_phase_pairs(entries, games, my_tid):
+            wk = w0 + rd_idx
+            is_my = 1 if my_tid in (home["team_id"], away["team_id"]) else 0
+            # [2026-09 신설] "그 경기 당시 내 팀"을 경기 행에 같이 박는다 —
+            # cup_matches.my_team_id와 완전히 같은 원칙(database.py 주석 참고).
+            # 대회 단위 my_team_id는 이적 시 갱신되므로(resync_my_registration)
+            # 과거 경기의 홈/원정 판정 기준으로 쓸 수 없다.
+            match_rows.append((tid, "league", wk,
+                       home["team_id"], away["team_id"], is_my,
+                       my_tid if is_my else 0))
+        c.executemany(f"""INSERT INTO {cfg.match_table}
+                                 (tournament_id, stage, week,
+                                  home_team_id, away_team_id,
+                                  home_score, away_score, is_my, slot, my_team_id)
+                                 VALUES(?,?,?,?,?,-1,-1,?,0,?)""", match_rows)
+        _GROUP_T_CACHE[(cfg.entry_table, int(tid))] = False
     c.execute(f"UPDATE {cfg.tournament_table} SET status='league', first_stage='league' WHERE id=?",
               (tid,))
     if getattr(cfg, "ko_leg_weeks", None):
@@ -2026,7 +2258,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                 m["home_team_id"], m["away_team_id"],
                 home_adv=(0.0 if _g2_neutral else _home_advantage()), extra_time=_et,
                 agg_home=_agg[0], agg_away=_agg[1],
-                comp_name=stage_label(f"{t['name']} {cfg.stage_ko.get(m['stage'], '')}".strip(), _leg),
+                comp_name=stage_label(f"{t['name']} {stage_ko_of(cfg, m, '')}".strip(), _leg),
                 kind={"유로파리그": "europa", "컨퍼런스리그": "conference", "슈퍼컵": "supercup"}.get(
                     cfg.award_prefix, "cl"),
                 week=m.get("week"), day=m.get("day"), targets=_g2_t,
@@ -2115,7 +2347,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
     if m["is_my"]:
         my_tid = p.get("current_team_id", 0) if p else 0
         if my_tid in (m["home_team_id"], m["away_team_id"]):
-            stage_ko = stage_label(cfg.stage_ko.get(m["stage"], ""), _leg)
+            stage_ko = stage_label(stage_ko_of(cfg, m, ""), _leg)
             pso_txt = f"  (승부차기 {pso_score})" if pso_winner else ""
             if _leg == 2:   # [2026-11-13] 2차전은 합산 스코어도 같이
                 pso_txt = f"  (합계 {_agg[0] + hs}-{_agg[1] + as_})" + pso_txt
@@ -2140,6 +2372,7 @@ def get_league_standings(cfg, tid):
     tbl = {e["team_id"]: {"team_id": e["team_id"], "team_name": e["team_name"],
                           "flag": e["flag"], "ovr": e["ovr"],
                           "country": e["country"] if "country" in e.keys() else "",
+                          "grp": e.get("grp") or "",   # [2026-12-21] 조별리그 형식 대회의 조 이름(아니면 '')
                           "p": 0, "w": 0, "d": 0, "l": 0, "gf": 0, "ga": 0, "pts": 0}
            for e in entries}
     for m in matches:
@@ -2168,6 +2401,9 @@ def finalize_league_phase(cfg, t, direct_cut, po_pool, playoff_week, start_knock
     자기 team_cap 등을 이미 partial로 바인딩해서 넘긴다(순환 의존 회피)."""
     from game_engine import add_log, get_player
     tid = t["id"]
+    if is_group_tournament(cfg, t):   # [2026-12-21] 2024년까지 유럽 — 조 1·2위 16강
+        finalize_group_stage(cfg, t, start_knockout_fn)
+        return
 
     rows = get_league_standings(cfg, tid)
     direct = rows[:direct_cut]
@@ -2725,7 +2961,7 @@ def get_my_match(cfg, week, day=None, p=None, st=None):
         "league_name": t["name"],
         "stage": m["stage"],
         # [2026-11-13] 홈·원정 2경기면 "16강 1차전"/"16강 2차전" — 메인 일정·다음 일정·경기 화면이 이 값을 쓴다.
-        "stage_ko": stage_label(cfg.stage_ko.get(m["stage"], m["stage"]), leg_of(m)),
+        "stage_ko": stage_label(stage_ko_of(cfg, m, m["stage"]), leg_of(m)),
         "leg": leg_of(m),
         "grp": m["grp"] if "grp" in m.keys() else "",
         "opp": oe["team_name"] if oe else "?",
@@ -2782,7 +3018,7 @@ def sim_my_match_as_ai(cfg, week, p, get_my_match_fn, reason="injury", day=None)
     _kind = {"유로파리그": "europa", "컨퍼런스리그": "conference", "슈퍼컵": "supercup"}.get(cfg.award_prefix, "cup")
     finalize_ties(cfg, t)   # [2026-11-13] 2차전이면 합산·진출팀 기록
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
-                              (stage_label(f"{t.get('name') or cfg.award_prefix} {cfg.stage_ko.get(m['stage'], '')}", _leg)
+                              (stage_label(f"{t.get('name') or cfg.award_prefix} {stage_ko_of(cfg, m, '')}", _leg)
                                if _leg else (t.get("name") or cfg.award_prefix)), _kind,
                               week=week, day=m.get("day") or day,
                               reason=reason,
@@ -3053,7 +3289,7 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
         nh = max(0, nh - 4)
     update_player(stress=ns, happiness=nh)
 
-    stage_ko = cfg.stage_ko.get(m["stage"], "")
+    stage_ko = stage_ko_of(cfg, m, "")
     my_tid = p.get("current_team_id", 0)
     rs = {"win": "승", "draw": "무", "loss": "패"}.get(my_result, "")
     pso_txt = ""
@@ -3120,6 +3356,8 @@ def get_my_league_standings(cfg, year, direct_cut, playoff_pool):
     t = my_tournament(cfg, p, year)
     if not t:
         return None
+    if is_group_tournament(cfg, t):   # [2026-12-21] 조별리그 — 내 조 4팀만
+        return my_group_view(cfg, t, my_tid)
     rows = get_league_standings(cfg, t["id"])
     if not rows:
         return None
@@ -3243,11 +3481,11 @@ def get_my_matches_for_schedule(cfg, year):
             "home_league": _league(m["home_team_id"]), "away_league": _league(m["away_team_id"]),
             "home_score": m["home_score"], "away_score": m["away_score"],
             "pso_winner": pso_name, "pso_score": m["pso_score"],
-            "stage": cfg.stage_ko.get(m["stage"], m["stage"]), "week": m["week"],
+            "stage": stage_ko_of(cfg, m, m["stage"]), "week": m["week"],
             "stage_raw": m["stage"], "grp": m["grp"] if "grp" in m.keys() else "",
             # [2026-11-13] 홈·원정 2경기 — 대진표는 (stage_raw, slot)으로 1·2차전을 한 칸으로 묶는다.
             "leg": leg_of(m), "slot": m["slot"],
-            "stage_label": stage_label(cfg.stage_ko.get(m["stage"], m["stage"]), leg_of(m)),
+            "stage_label": stage_label(stage_ko_of(cfg, m, m["stage"]), leg_of(m)),
         })
     return out
 
@@ -3390,7 +3628,7 @@ def get_my_matches(cfg):
             "position": m["my_position"], "team": my_name, "team_flag": my_flag,
             "comp": m["comp"],
             # [2026-11-13] 커리어 경기 목록: "16강 1차전"/"16강 2차전"(예전 단판 기록은 그대로)
-            "stage": stage_label(cfg.stage_ko.get(m["stage"], m["stage"]), leg_of(m)),
+            "stage": stage_label(stage_ko_of(cfg, m, m["stage"]), leg_of(m)),
             "opp": opp_name, "opp_flag": opp_flag,
             "goals": m["my_goals"], "assists": m["my_assists"],
             "saves": m["my_saves"], "conceded": op_s,

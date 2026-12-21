@@ -806,14 +806,17 @@ class CenterPanel(QWidget):
         # 몇 번이든 켰다 껐다 할 수 있고, 그 번복 이력 전체가 그대로
         # 커리어 성적(career_window._intl_tab)에 남는다.
         self.btn_nat_retire = QPushButton("🏳 국가대표 은퇴 OFF"); self.btn_nat_retire.setObjectName("actBtn")
-        self.btn_retire = QPushButton("🚪 은퇴");     self.btn_retire.setObjectName("actBtn")
+        # [2026-12-20 신민용 요청] 예전 "은퇴" 버튼(커리어 마감 창)은 "새 게임"으로 이름만 바꾸고(누르면 예전 은퇴 창 그대로),
+        # "은퇴"는 프로 은퇴(선수 생활만 끝, 게임은 계속 — 되돌릴 수 없음) 버튼으로 새로 만든다.
+        self.btn_pro_retire = QPushButton("🚪 은퇴");  self.btn_pro_retire.setObjectName("actBtn")
+        self.btn_retire = QPushButton("🏁 새 게임");  self.btn_retire.setObjectName("actBtn")
         self.btn_world  = QPushButton("🌍 세계 기록실"); self.btn_world.setObjectName("actBtn")
         # [2026-12-12 신민용 요청: "게임 모드 버튼은 세계 기록실 안이 아니라 메인 화면 세계 기록실 우측에"]
         # (세계 기록실 탭 줄에 있던 버튼은 뺐다 — 그 창 검색칸에서 엔터를 누르면 이 버튼이 눌리던 버그도 같이 사라짐)
         self.btn_game_mode = QPushButton("🎮 게임 모드"); self.btn_game_mode.setObjectName("actBtn")
         for b in [self.btn_agent, self.btn_offer_toggle, self.btn_sale_push_toggle,
                   self.btn_loan_push_toggle,
-                  self.btn_nat_auto_decline, self.btn_nat_retire, self.btn_retire, self.btn_world,
+                  self.btn_nat_auto_decline, self.btn_nat_retire, self.btn_pro_retire, self.btn_retire, self.btn_world,
                   self.btn_game_mode]:
             row2.addWidget(b)
         row2.addStretch()
@@ -847,6 +850,7 @@ class CenterPanel(QWidget):
         self.btn_nat_auto_decline.clicked.connect(self._do_toggle_nat_auto_decline)
         self.btn_nat_retire.clicked.connect(self._do_toggle_nat_retire)
         self.btn_retire.clicked.connect(self._do_retire)
+        self.btn_pro_retire.clicked.connect(self._do_pro_retire)
         self.btn_world.clicked.connect(self._do_world_browser)
         self.btn_game_mode.clicked.connect(self._do_game_mode)
 
@@ -1628,9 +1632,9 @@ class CenterPanel(QWidget):
         can_retire = True
         self.btn_retire.setEnabled(can_retire)
         # [2026-10] 복무 중 은퇴 예약 상태를 버튼에 표시
-        self.btn_retire.setText("🚪 은퇴(예약됨)" if (p.get("military_status") == "serving"
+        self.btn_retire.setText("🏁 새 게임(예약됨)" if (p.get("military_status") == "serving"
                                                     and int(p.get("military_retire_pending") or 0) == 1)
-                                else "🚪 은퇴")
+                                else "🏁 새 게임")
         has_team = bool(p.get("current_team_id"))
         self.btn_standing.setEnabled(has_team)
         self.btn_schedule.setEnabled(has_team)
@@ -1756,6 +1760,23 @@ class CenterPanel(QWidget):
                     "클릭하면 국가대표팀에서 은퇴합니다 — 앞으로 발탁 제안을 받지 "
                     "않고, 커리어 기록에 '국대 은퇴'가 남습니다. 언제든 다시 눌러 "
                     "은퇴를 취소(복귀)할 수 있지만, 1년에 한 번만 변경 가능합니다.")
+
+        # [2026-12-20 신설] 프로 은퇴 버튼 / 은퇴한 뒤에는 입단·오퍼·국가대표·에이전트 관련 버튼을 모두 닫는다.
+        _pro_ret = bool(int(p.get("pro_retired") or 0))
+        if _pro_ret:
+            self.btn_pro_retire.setEnabled(False)
+            self.btn_pro_retire.setText("🚪 은퇴함")
+            self.btn_pro_retire.setToolTip(f"{p.get('pro_retired_year')}년에 프로 선수 생활을 마쳤습니다(되돌릴 수 없음).")
+            for _b in (self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_agent, self.btn_offer_toggle,
+                       self.btn_sale_push_toggle, self.btn_loan_push_toggle, self.btn_nat_auto_decline,
+                       self.btn_nat_retire):
+                _b.setEnabled(False)
+                _b.setToolTip("프로 은퇴한 선수입니다")
+        else:
+            self.btn_pro_retire.setText("🚪 은퇴")
+            self.btn_pro_retire.setEnabled(True)
+            self.btn_pro_retire.setToolTip("프로 선수 생활을 마칩니다(되돌릴 수 없음) — 게임은 계속됩니다. "
+                                           "팀이 있으면 프리시즌·시즌 종료 뒤에, 팀이 없으면 언제든 가능합니다.")
 
         # 모드 토글 버튼: 묶음 진행 중(_step_idx>0)엔 전환 불가 → 회색 비활성.
         # 전환 가능할 때(묶음 시작 전)는 파란색으로 강조.
@@ -2478,6 +2499,7 @@ class CenterPanel(QWidget):
         # 여전히 정상적으로 뜬다).
         from game_engine import preseason_offer_open as _pre_open_r   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한]
         if (p["age"] >= _min_join_age and not p.get("current_team_id") and not p.get("vy_team_id")
+                and not int(p.get("pro_retired") or 0)          # [2026-12-20] 프로 은퇴 뒤엔 입단 안내 없음
                 and _pre_open_r(week) and not getattr(self, "_skip_join_lock", False)
                 and self._join_reminder_shown_week != week):
             self._join_reminder_shown_week = week
@@ -2678,7 +2700,8 @@ class CenterPanel(QWidget):
         _pss, _pse = _SP4["preseason1"]
         from game_engine import preseason_offer_open as _pre_open4   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한] 입단 안내도 1주차만
         if _pre_open4(new_week) and p2.get("age",0) >= _eff_mja4(p2) and not p2.get("current_team_id") \
-                and not p2.get("vy_team_id"):     # [2026-12-04 유스 흐름 A] 유스 소속은 입단 안내 대신 자동 오퍼 창
+                and not p2.get("vy_team_id") \
+                and not int(p2.get("pro_retired") or 0):     # [2026-12-04 유스 흐름 A] 유스 소속은 입단 안내 대신 자동 오퍼 창 · [2026-12-20] 프로 은퇴 제외
             # 새 시즌 프리시즌 진입 → 작년 '전부 결렬→1년 훈련' 보류를 해제하고
             #   올해 다시 입단(오퍼)에 도전하게 한다.
             self._skip_join_lock = False
@@ -3044,7 +3067,8 @@ class CenterPanel(QWidget):
         new_week = st2.get("current_week", 0) if st2 else 0
         from game_engine import preseason_offer_open as _pre_open_y   # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한]
         if (_pre_open_y(new_week) and p2.get("age", 0) >= _min_join_age_y
-                and not p2.get("current_team_id") and not p2.get("vy_team_id")):   # [2026-12-04 유스 흐름 A]
+                and not p2.get("current_team_id") and not p2.get("vy_team_id")    # [2026-12-04 유스 흐름 A]
+                and not int(p2.get("pro_retired") or 0)):                         # [2026-12-20] 프로 은퇴 제외
             self._skip_join_lock = False
             self._join_used = False
             self.btn_join.setEnabled(True)
@@ -4629,6 +4653,9 @@ class CenterPanel(QWidget):
         """소속 없음일 때만 수동 팀 입단 (프리시즌 1~3주차)."""
         p = get_player()
         if not p: return
+        if int(p.get("pro_retired") or 0):   # [2026-12-20] 프로 은퇴 뒤에는 입단 창이 닫혀 있다
+            show_toast(self, "⚠  프로 은퇴한 선수는 팀에 입단할 수 없습니다")
+            return
         if p.get("current_team_id"):
             show_toast(self, "⚠  소속 팀이 있을 때는 오퍼를 기다리세요")
             return
@@ -5132,6 +5159,78 @@ class CenterPanel(QWidget):
 
     def _on_agent_done(self, dlg):
         if self.main_win: self.main_win.refresh_all()
+
+    def _do_pro_retire(self):
+        """[2026-12-20 신설, 신민용 요청] 프로 은퇴 — 선수 생활만 끝내고 게임은 계속. 되돌릴 수 없다.
+        은퇴 가능 시기는 새 게임(예전 은퇴) 버튼과 같다. 은퇴하면 열려 있던 입단·에이전트 창을 닫고 관련 버튼을 모두 막는다."""
+        from game_engine import pro_retire_status, pro_retire_my_player
+        stt = pro_retire_status()
+        if not stt["ok"]:
+            from constants import SEASON_PHASES as _SPp
+            _a, _b = _SPp["preseason1"]
+            _c, _d = _SPp["postseason"]
+            msg = {"already": "⚠  이미 프로 은퇴했습니다",
+                   "military": "⚠  복무 중에는 프로 은퇴할 수 없습니다 — 제대한 뒤에 가능합니다",
+                   "season": f"⚠  은퇴는 시즌 종료 후({_c}주차~) 또는 새 시즌 {_a}~{_b}주차에 가능합니다"}.get(stt["reason"])
+            if msg:
+                show_toast(self, msg, "#cc6600", 1900)
+            return
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFrame
+        p = get_player() or {}
+        nm, age = p.get("name", "선수"), p.get("age", "")
+        dlg = QDialog(self)
+        dlg.setWindowTitle("프로 은퇴 확인")
+        dlg.setMinimumWidth(380)
+        dlg.setStyleSheet(_DIALOG_STYLE)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        hdr = QLabel("🚪 프로 은퇴")
+        hdr.setStyleSheet("color:#e0a020; font-size:16px; font-weight:bold;")
+        lay.addWidget(hdr)
+        card = QFrame(); card.setObjectName("dlgCard")
+        cl = QVBoxLayout(card); cl.setContentsMargins(14, 14, 14, 14); cl.setSpacing(6)
+        cl.addWidget(QLabel(
+            f"<span style='color:#ddd; font-size:14px'>"
+            f"<b style='color:#fff'>{nm}</b>{(' (' + str(age) + '세)') if age else ''} 선수의<br>"
+            f"프로 선수 생활을 여기서 마칠까요?</span>"))
+        info = QLabel("게임은 계속됩니다(가족·구단 운영 등). 소속 팀을 떠나고, 팀 입단·오퍼·국가대표 발탁이 모두 닫히며, "
+                      "커리어에 은퇴한 해가 기록됩니다.")
+        info.setStyleSheet("color:#bbbbbb; font-size:12px;")
+        info.setWordWrap(True)
+        cl.addWidget(info)
+        warn = QLabel("⚠ 프로 은퇴는 되돌릴 수 없습니다.")
+        warn.setStyleSheet("color:#cc7766; font-size:12px;")
+        warn.setWordWrap(True)
+        cl.addWidget(warn)
+        lay.addWidget(card)
+        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
+        b_no = QPushButton("계속 선수 생활"); b_no.setObjectName("dlgOk")
+        b_yes = QPushButton("🏁 은퇴하기");   b_yes.setObjectName("dlgNo")
+        b_no.clicked.connect(dlg.reject); b_yes.clicked.connect(dlg.accept)
+        btn_row.addWidget(b_no, 1); btn_row.addWidget(b_yes, 1)
+        lay.addLayout(btn_row)
+        b_no.setDefault(True)
+        ok = dlg.exec()
+        dlg.deleteLater()
+        if ok != QDialog.DialogCode.Accepted:
+            return
+        res = pro_retire_my_player()
+        if not res.get("ok"):
+            show_toast(self, "⚠  지금은 프로 은퇴할 수 없습니다", "#cc6600", 1800)
+            return
+        # 입단 관련 창 닫기(에이전트 창은 모달이 아니라 열려 있을 수 있다)
+        for _attr in ("_agent_dlg",):
+            _w = getattr(self, _attr, None)
+            if _w is not None:
+                try:
+                    _w.close()
+                except RuntimeError:
+                    pass
+                setattr(self, _attr, None)
+        self._join_used = True
+        show_toast(self, f"🏁 {res['year']}년 프로 선수 생활을 마쳤습니다 — 게임은 계속됩니다", "#666666", 2400)
+        if self.main_win:
+            self.main_win.refresh_all()
 
     def _do_retire(self):
         # [2026-10 병역, 신민용 확정: "복무 중 은퇴는 복무 끝날 때까지 하고 은퇴"] 복무 중엔

@@ -245,7 +245,7 @@ def est_talent(p, vt, year, age, ovr, salt=None, sd_mult=1.0):
         from database import get_world_salt
         salt = get_world_salt()
     cap = (p or {}).get("talent_cap") or ovr
-    key = (salt, "myv_est", (p or {}).get("name") or "", year, vt)
+    key = (salt, "myv_est", ge.rng_name(p), year, vt)   # [2026-12-21] 이름을 바꿔도 같은 열쇠(game_engine.rng_name)
     u1 = max(ge._o1_u(*key, 1), 1e-12)
     u2 = ge._o1_u(*key, 2)
     err = est_sd(age) * math.sqrt(-2.0 * math.log(u1)) * math.cos(2.0 * math.pi * u2)
@@ -473,6 +473,12 @@ def youth_offer_age_ok(p):
 
 def generate_youth_offers(p=None, adult=None):
     """유스 오퍼 + 자기 구단 제안(콜업·산하팀). 전역 random 미사용(해시만). 반환: 오퍼 dict 목록(표시 상한 적용)."""
+    try:                                  # [2026-12-20] 프로 은퇴 뒤에는 유스 제안이 없다
+        import game_engine as _ge_r
+        if _ge_r.is_pro_retired(p):
+            return []
+    except Exception:
+        pass
     import random
     st = random.getstate()
     try:
@@ -508,7 +514,7 @@ def _gen(p=None, adult=None):
         st_g = ge.get_state() or {}
         wkey = ge.offer_window_key(st_g.get("current_year"), st_g.get("current_week")) \
             or f"{st_g.get('current_year')}:{st_g.get('current_week')}"
-        dkey = (get_world_salt(), wkey, "myv", p.get("name") or "", p.get("current_year") or 0)
+        dkey = (get_world_salt(), wkey, "myv", ge.rng_name(p), p.get("current_year") or 0)   # [2026-12-21] 이름 변경과 무관
         own_vt = p.get("vy_team_id") or 0
         feas = []
         # [2026-12-05 변경, 신민용 승인 — 유스 관심 정규화·실력 배율] 관심 P = min(1, T × 범위 × 노출 × 실력 배율 ÷ N).

@@ -1213,7 +1213,7 @@ class RetireWindow(QDialog):
 
             if t.get("_nat_retire"):
                 # [2026-12-01] 국가대표 은퇴 / 은퇴 취소
-                team_str, comp_str, result = tname, "국가대표", lname
+                team_str, comp_str, result = tname, (t.get("competition") or "국가대표"), lname   # [2026-12-20] 프로 은퇴 줄은 대회 "프로"
                 color = "#66cc88" if t.get("_nat_action") == "은퇴 취소" else "#ff8844"
             elif tier_t and tier_t > 0 and not _is_personal_award(t):
                 # 리그 우승: 팀 (국가) / 리그 (N부) / 우승

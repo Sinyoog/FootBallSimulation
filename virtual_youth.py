@@ -586,7 +586,8 @@ def career_market_b(cur, year):
     ph = ",".join("?" * len(v))
     par = {r[0]: r[1] for r in cur.execute("SELECT id, parent_team_id FROM teams WHERE id IN (%s)" % ph,
                                            tuple(sorted(v))).fetchall()}
-    ys = cur.execute(f"SELECT id, team_id, ovr, position, sub_role, nationality FROM ai_players WHERE team_id IN ({ph}) "
+    # [2026-12-20] age는 이적 기록(player_age)용으로만 더 읽는다 — 정렬·배치 판정에는 쓰지 않는다.
+    ys = cur.execute(f"SELECT id, team_id, ovr, position, sub_role, nationality, age FROM ai_players WHERE team_id IN ({ph}) "
                      "AND age > ? AND position != 'GK' ORDER BY ovr DESC, id", (*sorted(v), MAX_AGE)).fetchall()
     if not ys:
         return 0
@@ -628,13 +629,35 @@ def career_market_b(cur, year):
         if nat and is_roster_foreign(nat, t["cn"]):
             t["fq"] += 1
     order = lambda lst: sorted(lst, key=lambda tid: (-T[tid]["hi"], tid))
+    # [2026-12-21 성능 — 결과 동일] 이미 26명인 팀은 이 함수 안에서 인원이 줄지 않으므로(늘기만 한다) ok()를 절대
+    # 통과하지 못한다 — 처음부터 탐색 목록에서 뺀다. 남은 팀의 순서는 그대로라 고르는 팀도 그대로다.
     by_cn = defaultdict(list)
     for tid, t in T.items():
-        by_cn[t["cn"]].append(tid)
+        if t["n"] < 26:
+            by_cn[t["cn"]].append(tid)
     by_cn = {k: order(x) for k, x in by_cn.items()}
-    allt = order(list(T))
+    allt = order([tid for tid, t in T.items() if t["n"] < 26])
+    # [2026-12-21 성능 — 결과 동일] 해외 탐색 3단계 목록은 선수의 대륙(hc)만으로 정해진다(allt·팀 나라는 함수 안에서
+    # 바뀌지 않음) — 예전엔 선수마다 전 세계 팀을 세 번 훑어 새로 만들었다. 대륙별로 한 번만 만든다.
+    _stage_cache = {}
+    _EMPTY = []
+    # [2026-12-21 성능 — 결과 동일] ok()는 t["lo"] <= ovr <= t["hi"]를 요구한다. t["lo"] = 리그 하한−3, t["hi"] =
+    # min(상한+3, 리그 하한+5) ≤ t["lo"]+8 이라, t["hi"]가 ovr+8보다 크면 t["lo"] > ovr로 반드시 떨어지고 t["hi"] < ovr
+    # 이면 당연히 떨어진다. 목록은 (-hi, id) 순이므로 t["hi"]가 [ovr, ovr+8]인 연속 구간만 훑어도 처음 통과하는 팀이
+    # 같다(구간 밖 팀은 ok()가 늘 거짓, ok·qok는 부수 효과 없음).
+    import bisect as _bs
+    _keys = {}
+    _BAND = 8   # = (리그 하한+5) − (리그 하한−3)
+
+    def _band(lst, o):
+        k = _keys.get(id(lst))
+        if k is None:
+            k = _keys[id(lst)] = (lst, [-T[x]["hi"] for x in lst])
+        k = k[1]
+        return lst[_bs.bisect_left(k, -(o + _BAND)):_bs.bisect_right(k, -o)]
     upd = []
-    for pid, vt, ovr, pos, sub, nat in ys:
+    logs = []   # [2026-12-20] 이적 기록 — 아래 함수 끝 주석 참고
+    for pid, vt, ovr, pos, sub, nat, age in ys:
         cell = CL.cells_of(pos, sub)[0]
         ptid = par.get(vt)
 
@@ -649,16 +672,19 @@ def career_market_b(cur, year):
                 return False
             return not (t["quota"] is not None and is_roster_foreign(nat, t["cn"]) and t["fq"] + 1 > t["quota"])
 
-        dst = next((tid for tid in by_cn.get(nat, []) if ok(tid)), None)
+        dst = next((tid for tid in _band(by_cn.get(nat, _EMPTY), ovr) if ok(tid)), None)
         dom = dst is not None
         if dst is None:
             hc = cont_of.get(nat, "")
-            nb = _CMB_NEIGH.get(hc, ())
-            stages = [[x for x in allt if cont_of.get(T[x]["cn"]) == hc],
-                      [x for x in allt if cont_of.get(T[x]["cn"]) in nb],
-                      [x for x in allt if cont_of.get(T[x]["cn"]) != hc and cont_of.get(T[x]["cn"]) not in nb]]
+            stages = _stage_cache.get(hc)
+            if stages is None:
+                nb = _CMB_NEIGH.get(hc, ())
+                stages = _stage_cache[hc] = (
+                    [x for x in allt if cont_of.get(T[x]["cn"]) == hc],
+                    [x for x in allt if cont_of.get(T[x]["cn"]) in nb],
+                    [x for x in allt if cont_of.get(T[x]["cn"]) != hc and cont_of.get(T[x]["cn"]) not in nb])
             for st in stages:
-                for tid in st:
+                for tid in _band(st, ovr):
                     if T[tid]["cn"] == nat or not ok(tid) or not qok(tid):
                         continue
                     dst = tid
@@ -676,11 +702,243 @@ def career_market_b(cur, year):
             t["fq"] += 1
         sal = _calc_ai_salary(t["g"], t["tier"], ovr, t["cn"], t["name"], dst, year)
         upd.append((dst, year + 2, year, sal, pid))
+        logs.append((pid, pos, age or 0, ovr, vt, dst, sal, year + 2))
         CMB_STATS["placed_dom" if dom else "placed_abroad"] += 1
     if upd:
         cur.executemany("UPDATE ai_players SET team_id=?, contract_end_year=?, last_transfer_year=?, salary=?, "
                         "on_loan_from_team_id=0 WHERE id=?", upd)
+        _cmb_log(cur, year, logs)
     return len(upd)
+
+
+# [2026-12-20 버그수정, 신민용 리포트: "역할도 안 뜨고 연도 눌러도 아무것도 안 뜬다"(다비트 시몬스프치)] 진로 시장 B는
+# 소속만 바꾸고 이적 기록을 남기지 않았다 — 유스에서 나가는 다른 경로(유스 승격·외부 데뷔·콜업·진로 시장)는 전부 남긴다.
+# 선수 검색 연도표(world_browser.get_ai_player_team_timeline)는 이적 기록으로 그 해 소속을 되짚으므로, 기록이 없으면
+# 유스 기간(역할·경기 기록 없음)이 다음 기록의 "보낸 팀"(= 진로 시장 B로 간 성인 팀) 1군 기간처럼 보이고 그 팀 성적까지 붙었다.
+# 보낸 팀 = 가상 유스 팀, 받는 팀 = 새 팀, 오프시즌 기록(is_mid_season=0, 화면은 다음 해부터 새 팀). 이적료 0.
+# 기록 종류는 따로 둔다 — "유스 외부 데뷔"를 그대로 쓰면 그 종류를 세는 게임 로직(youth_reform.fresh_ids 조기 은퇴 보호 등)
+# 이 진로 시장 B 선수까지 세게 되어 결과가 바뀐다. 이 종류를 읽는 게임 로직은 없다(기록·표시 전용).
+CMB_TYPE = "유스 진로 이적"
+
+
+def _cmb_log(cur, year, logs):
+    """진로 시장 B 배치 기록 — logs: [(선수 id, 포지션, 나이, OVR, 유스 팀, 새 팀, 연봉, 계약 만료)]."""
+    if not logs:
+        return
+    try:
+        _cs = cur.execute("SELECT current_season FROM season_state WHERE id=1").fetchone()
+        season = _cs[0] if _cs else 0
+    except Exception:
+        season = 0
+    cur.executemany(
+        """INSERT INTO ai_transfer_log(
+            season, year, player_id, player_name, player_position, player_age, player_ovr,
+            from_team_id, to_team_id, from_team_prestige, to_team_prestige,
+            from_team_avg_ovr, to_team_avg_ovr, transfer_type, is_mid_season, player_role,
+            fee, is_loan, loan_return_year, salary, contract_end_year)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        [(season, year, pid, "", pos, age, ovr, vt, dst, 0, 0, 0.0, 0.0, CMB_TYPE, 0, "", 0, 0, 0, sal, cend)
+         for pid, pos, age, ovr, vt, dst, sal, cend in logs])
+
+
+# ── [2026-12-20 유스 우선 공급 9-B — 실험 복사본] 19~23세 매년 진로 배치 ─────────────────────────────────────────
+# constants.VY_9B_PLACE(기본 끔)일 때만. 오프시즌 인원 보충(2차)·전 세계 외국인 정원 보정 뒤, exit95 앞에서 한 번.
+# 신인 자리 대체는 "자리가 생길 때"만 유스를 쓰므로, 자리가 없어도 정원에 여유가 있는 팀으로 유스팀 19~23세 필드 선수를
+# 배치한다. 순서: 자기 구단 B·C팀(최소 인원 미달 팀 먼저, 그다음 높은 리그 순) → 국내 → 같은 대륙 → 인접 대륙 → 세계.
+# 목적지 조건(진로 시장 B와 같은 틀, OVR 범위만 신인 자리 대체와 같은 보정):
+#   · 하한 = virtual_youth._v3_floor(보정 리그 하한) − 3, S·SS급 1부는 min(그 값, VY_ENTRY_LO_CAP) — 신인 자리 대체와 같은 입구
+#   · 상한 = min(보정 리그 상한 + 3, 보정 리그 하한 + 5) — 진로 시장 B 공식(보정값으로)
+#   · 정원: 그 팀 등급 최대 인원(_squad_min_max, 최대 26) − VY_9B_HEADROOM 미만(한 자리 여유) / 포메이션 목표 칸 미달 / 팀당 시즌 2명
+#   · 해외: OVR ≥ 목적지 보정 리그 하한, 외국인 정원 / 잠재력 상한 없음 / 모구단 1군·다른 구단 B·C팀·군팀·사용자 구단 제외
+# 이동: 계약 연도 +2, 연봉 _calc_ai_salary, last_transfer_year = 올해(같은 오프시즌 다른 경로에서 빠짐), 임대 해제,
+# 이적 기록은 진로 시장 B와 같은 종류("유스 진로 이적")로 남긴다(선수 검색 연도표용 — 이 종류를 읽는 게임 로직 없음).
+# 난수를 쓰지 않는다. 반환: 배치 목록 [(선수 id, 유스팀, 목적지, 단계, OVR, 잠재력, 나이)] — 계측용.
+CMB9_STATS = collections.Counter()
+
+
+def career_place_9b(cur, year):
+    from collections import Counter, defaultdict
+    import club_ledger as CL
+    from constants import get_country_league_grade, get_ovr_range
+    from database import get_foreign_quota_range, is_roster_foreign
+    from military_service import drop_military_teams
+    from data.countries import COUNTRY_DATA
+    from ai_lifecycle import _calc_ai_salary, _squad_min_max
+    v = vids(cur)
+    if not v:
+        return []
+    a_lo, a_hi = getattr(_C, "VY_9B_AGES", (19, 23))
+    cap = getattr(_C, "VY_ENTRY_LO_CAP", None) or {}
+    room = int(getattr(_C, "VY_9B_HEADROOM", 1))   # [2026-12-20] 최대 인원 − room명까지만 채운다(한 자리 여유)
+    ph = ",".join("?" * len(v))
+    par = {r[0]: r[1] for r in cur.execute("SELECT id, parent_team_id FROM teams WHERE id IN (%s)" % ph,
+                                           tuple(sorted(v))).fetchall()}
+    ys = cur.execute(f"SELECT id, team_id, ovr, position, sub_role, nationality, potential_ovr, age FROM ai_players "
+                     f"WHERE team_id IN ({ph}) AND age BETWEEN ? AND ? AND position != 'GK' AND ovr IS NOT NULL "
+                     "AND COALESCE(on_loan_from_team_id, 0) = 0 AND COALESCE(last_transfer_year, 0) != ? "
+                     "ORDER BY ovr DESC, id", (*sorted(v), a_lo, a_hi, year)).fetchall()
+    if not ys:
+        return []
+    cont_of = {n: c for n, _f, c, _l, _r in COUNTRY_DATA}
+    rows = cur.execute("SELECT t.id, t.name, t.formation, l.tier, cn.name, cn.continent, COALESCE(t.classification_status,''), "
+                       "t.parent_team_id FROM teams t JOIN leagues l ON l.id=t.league_id "
+                       "JOIN countries cn ON cn.id=l.country_id").fetchall()
+    rows = drop_military_teams(cur, rows, 0)
+    skip = set()
+    try:
+        import team_plan as _tp
+        skip |= set(_tp.user_team_ids(getattr(cur, "connection", None)))
+    except Exception:
+        pass
+    try:
+        r = cur.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
+        if r and r[0]:
+            skip.add(r[0])
+    except Exception:
+        pass
+    T = {}
+    aff_of = defaultdict(list)
+    for tid, tname, f, tier, cn, cont, cls, ptid in rows:
+        if tid in skip or cls == "VIRTUAL_YOUTH":
+            continue
+        g = get_country_league_grade(cn)
+        rg = get_ovr_range(g, tier, cn)
+        fl = _v3_floor(cn, cont, tier)
+        if not rg or fl is None:
+            continue
+        ceil = int(rg[1] + (0 if cn in _C.COUNTRY_LEAGUE_OVR_OVERRIDE else
+                            round(_C.CONTINENT_OVR_BONUS.get(cont, 0) + _C.COUNTRY_OVR_ADJ.get(cn, 0))))
+        lo = fl - 3
+        if (tier or 1) == 1 and g in cap:
+            lo = min(lo, int(cap[g]))
+        smin, smax = _squad_min_max(g, tier)
+        _q_lo, q_hi = get_foreign_quota_range(cn, cont, tier=tier)
+        T[tid] = dict(name=tname, cn=cn, tier=tier, g=g, floor=fl, lo=lo, hi=min(ceil + 3, fl + 5),
+                      smin=smin, smax=min(26, smax), aff=(cls == "AFFILIATE"),
+                      tgt=CL.table(f or "4-4-2", 26), n=0, cell=Counter(), got=0, fq=0, quota=q_hi)
+        if cls == "AFFILIATE" and ptid:
+            aff_of[ptid].append(tid)
+    for tid, pos, sub, nat in cur.execute("SELECT team_id, position, sub_role, nationality FROM ai_players"):
+        t = T.get(tid)
+        if t is None:
+            continue
+        t["n"] += 1
+        t["cell"][CL.cells_of(pos, sub)[0]] += 1
+        if nat and is_roster_foreign(nat, t["cn"]):
+            t["fq"] += 1
+    adult = [tid for tid in T if not T[tid]["aff"]]
+    order = lambda lst: sorted(lst, key=lambda tid: (-T[tid]["hi"], tid))
+    by_cn = defaultdict(list)
+    for tid in adult:
+        by_cn[T[tid]["cn"]].append(tid)
+    by_cn = {k: order(x) for k, x in by_cn.items()}
+    allt = order(adult)
+    upd, out = [], []
+    logs9 = []   # 이적 기록 — 진로 시장 B와 같은 종류(CMB_TYPE "유스 진로 이적", 기록·표시 전용)
+    # [2026-12-20 속도 최적화 — 결과 동일] (1) 대륙별 단계 목록(같은 대륙·인접·그 밖)을 선수마다 새로 만들지 않고 한 번만 만든다.
+    # (2) 실패 기억: 탐색 중 팀 상태(인원·칸·받은 수·외국인 수)는 늘기만 하므로 한 번 못 받은 팀은 이번 호출에서 다시 받지
+    # 못한다. 같은 (OVR, 포메이션 칸, 국적) 선수가 국내·해외 탐색에서 실패하면, 그 뒤 같은 키 선수에게 남는 후보는 앞선
+    # 실패 선수들의 모구단 1군(그 선수에게만 제외됐던 팀) 뿐이다 — 그 팀들만 원래 순서로 다시 확인한다.
+    stage_cache = {}
+
+    def _stages(hc, ovr_):
+        # (3) OVR 창 미리 거르기: ok()는 리그 OVR 창(lo~hi) 밖 팀을 늘 거절하므로, 창 안 팀만 남긴 목록(순서 그대로)을 쓴다
+        v_ = stage_cache.get((hc, ovr_))
+        if v_ is None:
+            nb_ = _CMB_NEIGH.get(hc, ())
+            w_ = [x for x in allt if T[x]["lo"] <= ovr_ <= T[x]["hi"]]
+            v_ = stage_cache[(hc, ovr_)] = (("continent", [x for x in w_ if cont_of.get(T[x]["cn"]) == hc]),
+                                            ("neighbor", [x for x in w_ if cont_of.get(T[x]["cn"]) in nb_]),
+                                            ("world", [x for x in w_ if cont_of.get(T[x]["cn"]) != hc and cont_of.get(T[x]["cn"]) not in nb_]))
+        return v_
+
+    dom_cache = {}
+
+    def _dom(nat_, ovr_):
+        v_ = dom_cache.get((nat_, ovr_))
+        if v_ is None:
+            v_ = dom_cache[(nat_, ovr_)] = [x for x in by_cn.get(nat_, []) if T[x]["lo"] <= ovr_ <= T[x]["hi"]]
+        return v_
+
+    fail_memo = {}   # (ovr, 칸, 국적) → 아직 받을 수 있을지도 모르는 팀(앞선 실패 선수들의 모구단 1군) 집합
+    for pid, vt, ovr, pos, sub, nat, pot, age in ys:
+        cell = CL.cells_of(pos, sub)[0]
+        ptid = par.get(vt)
+
+        def ok(tid):
+            t = T[tid]
+            return (tid != ptid and t["lo"] <= ovr <= t["hi"] and t["n"] < t["smax"] - room and t["got"] < 2
+                    and t["cell"][cell] < t["tgt"].get(cell, 0))
+
+        def qok(tid):
+            t = T[tid]
+            if not (nat and is_roster_foreign(nat, t["cn"])):
+                return True
+            if ovr < t["floor"]:   # 해외는 목적지 리그 하한 이상
+                return False
+            return not (t["quota"] is not None and t["fq"] + 1 > t["quota"])
+
+        dst, stage = None, None
+        own = sorted(aff_of.get(ptid, ()), key=lambda tid: (T[tid]["n"] >= T[tid]["smin"], -T[tid]["hi"], tid))
+        for tid in own:
+            if ok(tid) and qok(tid):
+                dst, stage = tid, "own_bc"
+                break
+        if dst is None:
+            key = (ovr, cell, nat)
+            hc = cont_of.get(nat, "")
+            cand = fail_memo.get(key)
+            if cand is None:
+                dst = next((tid for tid in _dom(nat, ovr) if ok(tid)), None)
+                stage = "domestic" if dst is not None else None
+                if dst is None:
+                    for name_, st in _stages(hc, ovr):
+                        for tid in st:
+                            if T[tid]["cn"] == nat or not ok(tid) or not qok(tid):
+                                continue
+                            dst, stage = tid, name_
+                            break
+                        if dst is not None:
+                            break
+                if dst is None:
+                    fail_memo[key] = {ptid} if ptid is not None else set()
+            else:
+                # 원래 탐색 순서(국내 목록 → 같은 대륙 → 인접 → 그 밖, 각 목록은 상한 높은 순 → 팀 id)대로 후보만 확인
+                if cand:
+                    for tid in _dom(nat, ovr):
+                        if tid in cand and ok(tid):
+                            dst, stage = tid, "domestic"
+                            break
+                    if dst is None:
+                        for name_, st in _stages(hc, ovr):
+                            for tid in st:
+                                if tid not in cand or T[tid]["cn"] == nat or not ok(tid) or not qok(tid):
+                                    continue
+                                dst, stage = tid, name_
+                                break
+                            if dst is not None:
+                                break
+                if dst is None:
+                    fail_memo[key] = cand & ({ptid} if ptid is not None else set())
+        if dst is None:
+            CMB9_STATS["unplaced"] += 1
+            continue
+        t = T[dst]
+        t["n"] += 1
+        t["cell"][cell] += 1
+        t["got"] += 1
+        if nat and is_roster_foreign(nat, t["cn"]):
+            t["fq"] += 1
+        sal = _calc_ai_salary(t["g"], t["tier"], ovr, t["cn"], t["name"], dst, year)
+        upd.append((dst, year + 2, year, sal, pid))
+        out.append((pid, vt, dst, stage, ovr, pot, age))
+        logs9.append((pid, pos, age or 0, ovr, vt, dst, sal, year + 2))
+        CMB9_STATS[f"placed_{stage}"] += 1
+    if upd:
+        cur.executemany("UPDATE ai_players SET team_id=?, contract_end_year=?, last_transfer_year=?, salary=?, "
+                        "on_loan_from_team_id=0 WHERE id=?", upd)
+        _cmb_log(cur, year, logs9)
+    return out
 
 
 def _purge(cur, ids, year):
@@ -1004,6 +1262,12 @@ def _v3_club(cur, vt, vtier, cname, cont):
         fy = _v3_floor(cname, cont, vtier) or 40
         center = fy - int(getattr(_C, "VY_V3_OFF_NOAFF", 12))
         bands = ((fy, fy + 4), (fy + 4, max(fy + 4, f1)), (f1 - 3, max(f1 - 3, m1)))
+    if affs and getattr(_C, "VY_V3_PARENT_FLOOR", False):
+        # [2026-12-20 10-A] 모구단 한 부 아래 리그 하한(fy)을 최소 기준으로 보장 — constants.VY_V3_PARENT_FLOOR 주석 참고
+        fy = _v3_floor(cname, cont, vtier) or 40
+        center = max(center, fy - int(getattr(_C, "VY_V3_OFF_NOAFF", 12)))
+        b0, b1, b2 = bands
+        bands = ((max(b0[0], fy), max(b0[1], fy + 4)), (max(b1[0], fy + 4), max(b1[1], f1)), b2)
     if getattr(_C, "VY_V3_POT_NORMAL_LOW", False):
         # [2026-11-26 A안, 신민용+GPT 확정] 일반 유스(75%) 잠재력을 구단의 가장 아래 팀 수준이 보장되지 않게 낮춘다 —
         # 산하팀 있는 구단 '가장 아래 산하팀 하한 −10 ~ 하한 +2'(B팀만 있으면 B팀 기준), 없는 구단은 기존 범위를 8 내림.

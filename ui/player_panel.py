@@ -27,6 +27,7 @@ _TALENT_COLOR = {
     "god":         "#ff2266",  # 진한 핑크레드 — 최상위 GOAT급, 눈에 확 띄게
     "worldclass":  "#b8860b",  # 골드
     "superstar":   "#c9862f",  # 골드보다 살짝 옅은 브론즈골드
+    "topclass":    "#a0522d",  # [2026-12-20] 탑클래스 — 브론즈골드와 퍼플 사이 시에나
     "elite":       "#7a4fc9",  # 퍼플
     "pro":         "#2a6a9e",  # 블루
     "semipro":     "#3d7a5c",  # 그린 계열(세미프로~아마추어 사이 구분용)
@@ -96,6 +97,12 @@ QWidget { background-color: #1e1e1e; color: #cccccc; font-size: 12px; }
 #secTitle   { color: #888888; font-size: 11px;
               border-bottom: 1px solid #2a2a2a; padding-bottom: 2px; }
 #divider    { background-color: #2a2a2a; }
+QPushButton#renameBtn {
+    background-color: rgba(255,255,255,18); color:#9a9a9a;
+    border: 1px solid rgba(255,255,255,40); border-radius: 4px;
+    padding: 1px 6px; font-size: 10px; font-weight: bold;
+}
+QPushButton#renameBtn:hover { background-color: rgba(255,255,255,40); color:#e0e0e0; }
 QPushButton#tabBtn {
     background-color: rgba(255,255,255,18); color:#888888;
     border: 1px solid rgba(255,255,255,30); border-radius: 4px;
@@ -182,6 +189,12 @@ class PlayerPanel(QWidget):
         name_row = QHBoxLayout()
         name_row.setContentsMargins(0, 0, 0, 0)
         name_row.addWidget(self.lbl_name, 1)     # 이름이 늘어나면 이 쪽이 먼저 넓어짐
+        # [2026-12-21 신설, 신민용 요청] 이름 옆 "변경" 버튼 — 플레이어 이름 바꾸기(game_engine.rename_my_player)
+        self.btn_rename = QPushButton("변경"); self.btn_rename.setObjectName("renameBtn")
+        self.btn_rename.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_rename.setToolTip("플레이어 이름 변경")
+        self.btn_rename.clicked.connect(self._on_rename)
+        name_row.addWidget(self.btn_rename, 0, Qt.AlignmentFlag.AlignVCenter)
         name_row.addWidget(self.lbl_mil, 0)
         self.lay.addLayout(name_row)
 
@@ -342,6 +355,51 @@ class PlayerPanel(QWidget):
     # 저장/복원이 실패해도 게임 진행에는 아무 영향이 없어야 하므로 모든
     # 실패를 조용히 삼키고 기본값(전체 보기)으로 넘어간다.
     _ORDER_META_KEY = "ui_player_panel_order"
+
+    def _on_rename(self):
+        """[2026-12-21] 플레이어 이름 변경 창 — 저장하면 패널과 메인 화면을 다시 그린다."""
+        from PyQt6.QtWidgets import QDialog, QLineEdit, QMessageBox
+        from game_engine import rename_my_player, PLAYER_NAME_MAX_LEN
+        p = get_player()
+        if not p:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("플레이어 이름 변경")
+        dlg.setStyleSheet("QDialog{background:#1e1e1e;color:#ccc;} QLabel{color:#ccc;}"
+                          "QLineEdit{background:#2a2a2a;color:#eee;border:1px solid #444;padding:4px;}")
+        dlg.setMinimumWidth(320)
+        v = QVBoxLayout(dlg)
+        v.addWidget(QLabel(f"지금 이름: {p.get('name') or ''}\n"
+                           "지난 기록(수상·경기·가계도 등)도 새 이름으로 표시됩니다."))
+        ed = QLineEdit(p.get("name") or "")
+        ed.setMaxLength(PLAYER_NAME_MAX_LEN)
+        ed.selectAll()
+        v.addWidget(ed)
+        row = QHBoxLayout()
+        ok = QPushButton("저장"); no = QPushButton("취소")
+        row.addStretch(1); row.addWidget(ok); row.addWidget(no)
+        v.addLayout(row)
+        ok.setDefault(True)
+        ok.clicked.connect(dlg.accept); no.clicked.connect(dlg.reject)
+        while True:
+            if dlg.exec() != QDialog.DialogCode.Accepted:
+                dlg.deleteLater()
+                return
+            done, msg = rename_my_player(ed.text())
+            if done:
+                break
+            if msg == "지금 이름과 같습니다":
+                dlg.deleteLater()
+                return
+            QMessageBox.warning(self, "이름 변경", msg)
+        dlg.deleteLater()
+        self.refresh()
+        mw = self.main_win
+        if mw is not None and hasattr(mw, "refresh_all"):
+            try:
+                mw.refresh_all()
+            except Exception:
+                pass
 
     def _load_saved_order(self):
         try:

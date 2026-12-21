@@ -81,16 +81,22 @@ def coach_gap(aa, req):
     return float(aa) - coach_center(req)
 
 
-def _make_abilities(rng, req, age, coach_req=None, crng=None):
+def _make_abilities(rng, req, age, coach_req=None, crng=None, coach_z=None):
     """감독 능력(숨김) = 자리 요구 능력 기준 + 개인 편차 + 드문 재능 꼬리(신인 감독과 같은 표),
     잠재력 = 신인 감독 잠재력 식, 코치 능력 = 기대 코치 능력 기준 별도 추첨.
     [2026-12-18 ①② B2 채택] 코치 능력 = N(기대 코치 능력, B2_SD) + 재능 꼬리, 88 초과 절반(코치 전용 난수 crng).
     rng에서는 예전 코치 능력 난수를 그대로 한 번 뽑아 버린다 — 감독 능력·잠재력과 그 뒤 난수가 예전과 같다.
-    coach_req = 코치 능력 기준(U-23 수석만 다름), crng가 없으면(외부 호출) rng에서 이어 뽑는다."""
+    coach_req = 코치 능력 기준(U-23 수석만 다름), crng가 없으면(외부 호출) rng에서 이어 뽑는다.
+    [2026-12-20 가문] coach_z(가문 지도자의 지휘 재능)가 있으면 두 재능 꼬리 추첨만 그 재능의 상위 확률로 정한다
+    (유스 감독 가문 경로와 같은 방식 — family.core.pick_tier_family). 없으면 예전과 같다."""
     import manager_ability as mab
     lo, hi = C.MANAGER_ROOKIE_ABILITY_RANGE
     v = float(req) + rng.gauss(0.0, C.ASSISTANT_MGR_ABILITY_SD)
-    t = mab._pick_tier(rng, C.MANAGER_ROOKIE_TALENT_TIERS)
+    if coach_z is None:
+        t = mab._pick_tier(rng, C.MANAGER_ROOKIE_TALENT_TIERS)
+    else:
+        from family.core import pick_tier_family
+        t = pick_tier_family(rng, C.MANAGER_ROOKIE_TALENT_TIERS, coach_z)
     if t is not None:
         v += t
     ab = int(max(lo, min(hi, round(v))))
@@ -99,7 +105,11 @@ def _make_abilities(rng, req, age, coach_req=None, crng=None):
     rng.gauss(cq, C.ASSISTANT_ABILITY_SD)             # 예전 코치 능력 난수 — 소비량을 예전과 같게(값은 안 씀)
     cr = crng if crng is not None else rng
     raw = cr.gauss(coach_center(cq), C.ASSISTANT_COACH_B2_SD)
-    t2 = mab._pick_tier(cr, C.MANAGER_ROOKIE_TALENT_TIERS)
+    if coach_z is None:
+        t2 = mab._pick_tier(cr, C.MANAGER_ROOKIE_TALENT_TIERS)
+    else:
+        from family.core import pick_tier_family
+        t2 = pick_tier_family(cr, C.MANAGER_ROOKIE_TALENT_TIERS, coach_z)
     if t2 is not None:
         raw += t2
     raw = _squeeze(raw, *C.ASSISTANT_COACH_B2_TOP)
@@ -413,6 +423,11 @@ def offseason_pass(conn, year, verbose=False):
     year = int(year)
     from database import build_manager_row, get_world_salt
     salt = get_world_salt()
+    try:                                              # [2026-12-20 가문] 이번 오프시즌 나라별 가문 상한(수석 + 유스 합산) 새로
+        from family.core import coach_cap_reset
+        coach_cap_reset(year)
+    except Exception:
+        pass
     st["seeded"] = seed_if_needed(conn, year)
     seats = _seats(conn)
 
@@ -553,6 +568,7 @@ def offseason_pass(conn, year, verbose=False):
             st["refill_youth"] = 0
         reuse, specs = [], []
         xp_pool = None
+        fam_taken = set()
         import ai_lifecycle as AL
         for sk in empty:
             seat = seats[sk]
@@ -580,6 +596,7 @@ def offseason_pass(conn, year, verbose=False):
                 continue
             row = build_manager_row(rng, nat, year,
                                     age_range=(C.MANAGER_ROOKIE_AGE_MIN, C.MANAGER_ROOKIE_AGE_MAX))
+            nonplayer = True
             if rng.random() < C.ASSISTANT_NEW_EXPLAYER_SHARE:
                 if xp_pool is None:
                     xp_pool = AL._explayer_pool(conn, year)
@@ -588,19 +605,42 @@ def offseason_pass(conn, year, verbose=False):
                 if xp is not None:
                     row = (row[0], row[1], xp[1], row[3], xp[0]) + tuple(row[5:])
                     st["new_explayer"] += 1
+                    nonplayer = False
                 else:
                     st["new_nonplayer"] += 1
             else:
                 st["new_nonplayer"] += 1
+            # [2026-12-20 가문 — 신민용 확정] 비선출 신규가 생길 클럽 수석 자리에 그 나라 가문 지도자 대기자(28세 이상 ·
+            # 재능에 맞는 자리 · 나라별 유스 + 수석 합산 절반 상한)가 있으면 그 사람이 대신 들어간다(1:1 — 수석 수·자리 순서·
+            # 게임 난수 그대로, 출생 연도·재능 꼬리만 그 사람 것). 대표팀·U-23 수석 자리는 가문이 받지 않고 합계에만 센다.
+            fam = None
+            if nonplayer:
+                try:
+                    from family import core as _FAM
+                    if sk[0] == "club":
+                        fam = _FAM.take_assistant_coach(conn, nat, year, fam_taken, cq)
+                    else:
+                        _FAM.count_coach_slot(nat, year, conn)   # [2026-12-20] 3년 누적 기록
+                except Exception:
+                    fam = None
+                if fam is not None:
+                    fam_taken.add(fam["id"])
+                    row = (row[0], row[1], int(fam["birth_year"])) + tuple(row[3:])
+                    st["new_family"] = st.get("new_family", 0) + 1
             age = year - int(row[2])
-            ab, pot, aa = _make_abilities(rng, rq, age, cq, _crng(salt, year, sk))
+            ab, pot, aa = _make_abilities(rng, rq, age, cq, _crng(salt, year, sk),
+                                          coach_z=(fam.get("coach_z") or 0.0) if fam is not None else None)
             specs.append({"seat_key": sk, "row": row, "ab": ab, "pot": pot, "aa": aa,
-                          "job_level": seat["job_level"], "under": seat["manager_id"]})
+                          "job_level": seat["job_level"], "under": seat["manager_id"], "family": fam})
         if reuse:
             conn.executemany("UPDATE managers SET status='assistant', jobless_since=NULL WHERE id=?",
                              [(a,) for a, _k, _l, _u in reuse])
             _open(conn, year, reuse)
-        _insert_new(conn, year, specs)
+        _new_ids = _insert_new(conn, year, specs)
+        _fam_pairs = [(s["family"], _new_ids[i]) for i, s in enumerate(specs) if s.get("family") is not None]
+        if _fam_pairs:
+            from family.core import link_new_coaches
+            link_new_coaches(conn, year, _fam_pairs)
     LAST_STATS.update(st)
     if verbose:
         print(f"[수석코치] {year}: " + " ".join(f"{k}={v}" for k, v in st.items()))
