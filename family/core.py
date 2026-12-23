@@ -37,9 +37,11 @@ PREG_LAST_AGE = 49                                # 이 나이를 넘으면 새 
 TWIN_P = 0.01
 SON_P = 0.90                                      # 아들:딸 90:10 (모든 세대)  [2026-12-20 신민용 요청: 70:30 → 90:10]
 MAX_CHILDREN = 5                                  # [2026-12-20 신민용 요청: 4 → 5] 플레이어 자녀 상한(후손은 목표 자녀 수)
+                                                  # [2026-12-22 신민용 요청] 쌍둥이는 1명으로 센다(remaining_slots)
 JUDGE_WEEK = 1                                    # 연간 판정 주차(플레이어·후손 공통)
 BIRTH_WEEK = 41                                   # 1주차 판정 + 40주
-# [2026-12-19 확정] 재능은 가문 쪽 부모 한 명만 본다(배우자 재능 없음).
+# [2026-12-19 확정] 재능은 가문 쪽 부모 한 명만 본다(배우자 재능 없음). [2026-12-23] 단 그 부모가 자기 부모보다 재능이 낮으면
+#   둘의 평균(inherit_z — 손자부터).
 # 선수 재능: 자녀 z = 0.4 × 가문 쪽 부모 z + √0.84 × N(0,1) → 부모와 상관 0.4, 분산 1
 #   (예전 식 0.8 × (부모 z 합)/2 + √0.68 × N에서 배우자 z가 N(0,1)이었던 것과 분포가 같다)
 # [2026-12-21 신민용 확정] 0.4 → 0.6 — 명문 가문의 재능이 손주 대까지 남게(재능 95 부모·자녀 5명이면 높은 순 중앙값
@@ -62,7 +64,7 @@ SPOUSE_NAT_HOME = 0.95
 #   없음·후보 나라 없음) 그 몫은 기본 칸(해외 거주 = 사는 나라, 국적 나라 거주 = 그 나라)으로 간다.
 #   other = 다른 보유 국적(어머니·아버지 쪽 — 내 국적·사는 나라 말고), past = 예전에 뛰었던(일했던) 리그 나라
 #   (선수 이적 기록·감독·수석·유스 감독 소속 나라 — 지금 사는 나라·내 국적 말고), cont = 같은 대륙 다른 나라
-#   (같은 지역 ×3 · 큰 나라 가중), far = 먼 나라(유럽·북미·남미 중 기준 나라 대륙이 아닌 곳, 큰 나라 가중).
+#   (같은 지역 ×3 · 큰 나라 가중), far = 먼 나라(기준 나라 대륙이 아닌 곳 전부 — _far_pool. [2026-12-23] 예전엔 유럽·북미·남미만).
 SPOUSE_NAT_MIX_ABROAD = (("res", 0.45), ("own", 0.25), ("other", 0.10), ("past", 0.08), ("cont", 0.08), ("far", 0.04))
 SPOUSE_NAT_MIX_HOME = (("res", 0.75), ("other", 0.08), ("past", 0.07), ("cont", 0.07), ("far", 0.03))
 # [2026-12-19 신설] 사는 나라(따로 저장) — 은퇴·무소속이 될 때 그 나라에 남을 확률, 일반인·관계자가 결혼할 때 배우자 나라로 옮길 확률
@@ -223,6 +225,37 @@ def z_to_potential(z):
         if c >= u:
             return i + 1
     return 99
+
+
+# [2026-12-23 신민용 요청 — 손자 재능] 후손이 아이를 낳을 때, 그 부모(후손)의 재능이 자기 가문 쪽 부모보다 낮으면 둘의 재능 눈금
+#   (한계 OVR)을 평균한 값을 부모 재능으로 쓴다. 예: 플레이어 110(처음 재능 105 CM의 보정 후 한계)·자식 60 → 85짜리 부모로 보고
+#   손자를 뽑는다(예전: 60만 봄 → 손자 중앙값 55, 20%가 40 이하). 자식이 같거나 높으면 예전처럼 자식만 본다.
+#   모든 세대에 같은 규칙 — 증손자는 손자와 자식(손자의 부모)을 비교한다. 플레이어의 자식은 그대로(위 세대가 없음).
+#   z가 아니라 재능 눈금으로 평균한다(z 평균은 110·60이 94가 돼 너무 높다). 난수를 쓰지 않아 아이의 추첨 순서는 예전과 같다.
+_CAP_NODES = [(v, talent_cap_to_z(v)) for v in range(1, CAP_MAX + 1)]
+_CAP_NODES = [n for i, n in enumerate(_CAP_NODES) if i + 1 == len(_CAP_NODES) or n[1] < _CAP_NODES[i + 1][1]]
+
+
+def _interp(x, pts):
+    """(x, y) 점들을 잇는 꺾은선 값 — 범위 밖은 끝값."""
+    if x <= pts[0][0]:
+        return pts[0][1]
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return pts[-1][1]
+
+
+def z_to_cap(z):
+    """talent_cap_to_z의 역 — 재능 z → 재능 눈금(소수, 최대 117)."""
+    return _interp(z, [(b, a) for a, b in _CAP_NODES])
+
+
+def inherit_z(z_member, z_upper):
+    """아이에게 물려줄 재능 z — z_member: 아이의 가문 쪽 부모, z_upper: 그 부모의 가문 쪽 부모(없으면 None)."""
+    if z_upper is None or z_member >= z_upper:
+        return z_member
+    return _interp((z_to_cap(z_member) + z_to_cap(z_upper)) / 2.0, _CAP_NODES)
 
 
 def child_football_z(z_parent, rng):
@@ -484,6 +517,107 @@ def family_player_ids(conn):
         return set()
 
 
+# ── [2026-12-22 신민용 요청: "자식들이 너무 빨리 은퇴한다"] 가족 선수의 이른 은퇴 막기 ──────────────────────────────
+#   원인은 둘이었다: ① 18세부터 매년 도는 은퇴 추첨(약한 나라 하부 리그는 30세 전 누적 약 43%) ② 정원 초과·유스 정리·
+#   승강 물갈이로 밀려난 선수는 나이와 상관없이 바로 "은퇴"로 지워진다(1시즌 실측: 사라진 선수의 72%가 30세 미만).
+#   ① 추첨: 29세 전에는 은퇴하지 않고, 29~34세는 확률 절반, 35세부터는 다른 선수와 같다(처음 32세 → 신민용 요청으로 29세).
+#   ② 밀려남: 35세 전이면 은퇴 대신 실력에 맞는 다른 팀으로 옮긴다 — 그 팀의 같은 포지션에서 가장 약한 선수와 자리를 바꾸므로
+#      (그 선수가 대신 나간다) 세계 인원·팀 인원은 그대로다. 가족 선수가 없으면 아무 일도 하지 않는다(난수도 안 쓴다).
+FAMILY_RETIRE_MIN_AGE = 29
+FAMILY_RETIRE_HALF_UNTIL = 34
+FAMILY_CUT_KEEP_AGE = 35
+
+
+def retire_mult(age):
+    """가족 선수의 은퇴 추첨 확률 배율."""
+    a = int(age or 0)
+    return 0.0 if a < FAMILY_RETIRE_MIN_AGE else 0.5 if a <= FAMILY_RETIRE_HALF_UNTIL else 1.0
+
+
+def rescue_from_cut(cur, ids, year):
+    """팀에서 밀려나 지워질 선수 id 목록 → 실제로 지울 목록. 35세 전 가족 선수는 다른 팀으로 옮기고 목록에서 뺀 뒤,
+    자리를 내준 선수(그 팀 같은 포지션 최약체)를 대신 넣는다. 아카이브·삭제는 호출부가 하던 대로."""
+    ids = list(ids)
+    fam = sorted(family_player_ids(cur) & set(ids))
+    if not fam:
+        return ids
+    from constants import MILITARY_COUNTRY
+    from database import is_roster_foreign
+    allfam = family_player_ids(cur)
+    r = cur.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
+    banned = {r[0]} if r and r[0] else set()
+    try:
+        from squad import team_plan as _TP
+        banned |= set(_TP.user_control(cur))
+    except Exception:
+        pass
+    st = cur.execute("SELECT current_season FROM season_state WHERE id=1").fetchone()
+    season = st[0] if st else 0
+    gone, out = set(ids), [i for i in ids if i not in fam]
+    for pid in fam:
+        p = cur.execute("SELECT id, team_id, position, age, ovr, nationality, salary FROM ai_players WHERE id=?",
+                        (pid,)).fetchone()
+        if p is None or int(p[3] or 0) >= FAMILY_CUT_KEEP_AGE:
+            out.append(pid)
+            continue
+        src, pos, age, ovr, nat = p[1], p[2], int(p[3] or 0), int(p[4] or 0), p[5] or ""
+        home = cur.execute("SELECT cn.name, t.classification_status FROM teams t JOIN countries cn ON cn.id=t.country_id "
+                           "WHERE t.id=?", (src,)).fetchone()
+        ltype = "유스 진로 이적" if home and home[1] == "VIRTUAL_YOUTH" else "자유 이적"   # 유스 이탈 기록은 virtual_youth.CMB_TYPE과 같게
+        order = [c for c in dict.fromkeys([nat, home[0] if home else None]) if c and c != MILITARY_COUNTRY]
+        hit = None
+        for country in order + [None]:                    # 국적 나라 → 지금 뛰는 나라 → 그 밖의 나라
+            q = """SELECT v.id, v.team_id, v.ovr, v.nationality, cn.name, a.avg_ovr, t.current_tier
+                   FROM ai_players v JOIN teams t ON t.id=v.team_id JOIN countries cn ON cn.id=t.country_id
+                   JOIN (SELECT team_id, AVG(ovr) AS avg_ovr FROM ai_players GROUP BY team_id) a ON a.team_id=v.team_id
+                   WHERE v.position=? AND COALESCE(v.on_loan_from_team_id,0)=0 AND v.ovr<=?
+                   AND COALESCE(t.classification_status,'NORMAL')='NORMAL' AND cn.name!=? AND a.avg_ovr<=?"""
+            args = [pos, ovr, MILITARY_COUNTRY, ovr + 3]
+            if country:
+                q += " AND cn.name=?"
+                args.append(country)
+            q += " ORDER BY a.avg_ovr DESC, v.ovr, v.id" + ("" if country else " LIMIT 400")
+            for v in cur.execute(q, args).fetchall():
+                if v[0] in gone or v[0] in allfam or v[1] == src or v[1] in banned:
+                    continue
+                if is_roster_foreign(nat, v[4]) and not is_roster_foreign(v[3], v[4]):
+                    continue                              # 외국인 자리 수가 늘지 않게(외국인끼리만 맞바꿈)
+                hit = v
+                break
+            if hit:
+                break
+        if hit is None:                                   # 이보다 약한 자리가 없으면 국적 나라 맨 아래 팀의 최약체와
+            for v in cur.execute("""SELECT v.id, v.team_id, v.ovr, v.nationality, cn.name, 0, t.current_tier
+                                    FROM ai_players v JOIN teams t ON t.id=v.team_id JOIN countries cn ON cn.id=t.country_id
+                                    WHERE v.position=? AND cn.name=? AND COALESCE(v.on_loan_from_team_id,0)=0
+                                    AND COALESCE(t.classification_status,'NORMAL')='NORMAL'
+                                    ORDER BY v.ovr, v.id LIMIT 200""", (pos, nat)).fetchall():
+                if v[0] not in gone and v[0] not in allfam and v[1] != src and v[1] not in banned:
+                    hit = v
+                    break
+        if hit is None:
+            out.append(pid)
+            continue
+        from ai_lifecycle import _calc_ai_salary
+        from constants import get_country_league_grade
+        vid, dst = hit[0], hit[1]
+        tname = cur.execute("SELECT name FROM teams WHERE id=?", (dst,)).fetchone()[0]
+        sal = _calc_ai_salary(get_country_league_grade(hit[4]), hit[6] or 1, ovr, hit[4], tname, dst, year)
+        cend = int(year) + 2
+        cur.execute("""UPDATE ai_players SET team_id=?, salary=?, contract_end_year=?, last_transfer_year=?,
+                       on_loan_from_team_id=0, loan_return_year=0 WHERE id=?""", (dst, sal, cend, year, pid))
+        cur.execute("""INSERT INTO ai_transfer_log(
+                season, year, player_id, player_name, player_position, player_age, player_ovr,
+                from_team_id, to_team_id, from_team_prestige, to_team_prestige,
+                from_team_avg_ovr, to_team_avg_ovr, transfer_type, is_mid_season, player_role,
+                fee, is_loan, loan_return_year, salary, contract_end_year)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (season, year, pid, "", pos, age, ovr, src, dst, 0, 0, 0.0, 0.0, ltype, 0, "", 0, 0, 0, sal, cend))
+        gone.add(vid)
+        out.append(vid)
+    return out
+
+
 def in_military(conn, m):
     """군팀 소속(복무 중)인가."""
     try:
@@ -670,9 +804,7 @@ def spouse_nationality(conn, m, u, pick_u):
         pool = [(n, (SPOUSE_CAND_REGION_W if (bm[2] and v[2] == bm[2]) else 1.0) * _rank_w(v[1]))
                 for n, v in meta.items() if v[0] == bm[0] and n not in hn and n != base]
     else:
-        hc = bm[0] if bm else None
-        pool = [(n, _rank_w(v[1])) for n, v in meta.items()
-                if v[0] in SPOUSE_CAND_FAR_CONTINENTS and v[0] != hc and n not in hn and n != base]
+        pool = _far_pool(meta, base, set(hn) | {base})
     return _weighted_country(pool, pick_u) or base
 
 
@@ -724,14 +856,16 @@ def pregnant_birth_year(m):
 
 
 def _counts(conn, mid):
-    born = conn.execute("SELECT COUNT(*) FROM family_members WHERE lineage_parent_id=?", (mid,)).fetchone()[0]
-    pend = conn.execute("SELECT COALESCE(SUM(count),0) FROM family_pregnancies WHERE member_id=? AND delivered=0",
+    """(태어난 수, 임신 중인 수) — 자리 계산용이라 쌍둥이는 1명으로 센다(같은 임신에서 태어난 아이들 = 한 자리)."""
+    born = conn.execute("""SELECT COUNT(DISTINCT born_preg_id) + COALESCE(SUM(born_preg_id IS NULL), 0)
+                           FROM family_members WHERE lineage_parent_id=?""", (mid,)).fetchone()[0]
+    pend = conn.execute("SELECT COUNT(*) FROM family_pregnancies WHERE member_id=? AND delivered=0",
                         (mid,)).fetchone()[0]
     return int(born), int(pend)
 
 
 def remaining_slots(conn, m):
-    """남은 자리 = 목표(플레이어는 MAX_CHILDREN) − 태어난 수 − 임신 중인 수."""
+    """남은 자리 = 목표(플레이어는 MAX_CHILDREN) − 태어난 수 − 임신 중인 수. 쌍둥이는 1명으로 센다."""
     born, pend = _counts(conn, m["id"])
     cap = MAX_CHILDREN if m.get("is_player") else int(m.get("target_children") or 0)
     return max(0, cap - born - pend)
@@ -749,8 +883,8 @@ def judge_pregnancy(conn, m, year, key):
     rem = remaining_slots(conn, m)
     if rem <= 0:
         return 0
-    # [2026-12-20 신민용 요청] 남은 자리가 1이어도 쌍둥이가 나올 수 있다 — 마지막 출산이 쌍둥이면 상한·목표보다 1명 많을 수 있음
-    #   (플레이어 5명 → 6명, 후손 목표 3명 → 4명). 그 뒤로는 남은 자리 0이라 더 낳지 않는다.
+    # [2026-12-22 신민용 요청] 쌍둥이는 1명으로 세므로 몇 번째 출산이든 쌍둥이가 나올 수 있고 자리도 하나만 쓴다
+    #   (예전: 마지막 출산이 쌍둥이일 때만 상한보다 1명 많았고, 그 전의 쌍둥이는 자리를 둘 썼다).
     n = 2 if u_twin < TWIN_P else 1
     conn.execute("""INSERT INTO family_pregnancies(member_id, conceived_year, count, due_year, due_week, delivered)
                     VALUES(?,?,?,?,?,0)""", (m["id"], year, n, year, BIRTH_WEEK))
@@ -808,7 +942,9 @@ def deliver(conn, preg, year, week, key):
     if m is None:
         conn.execute("UPDATE family_pregnancies SET delivered=1 WHERE id=?", (preg["id"],))
         return []
-    z_member = m.get("football_z") or 0.0
+    up = _row(conn, "SELECT football_z FROM family_members WHERE id=?", (m["lineage_parent_id"],)) \
+        if m.get("lineage_parent_id") else None
+    z_member = inherit_z(m.get("football_z") or 0.0, up["football_z"] if up else None)
     surname = m.get("surname") if m["sex"] == "M" else (m.get("spouse_surname") or "")
     made = []
     for order in range(1, int(preg["count"]) + 1):
@@ -977,7 +1113,7 @@ def candidate_countries(conn, m):
 def _active_youth(cur):
     """{유스팀 id: (모구단 id, 나라, 대륙, 유스 부수)} — 유예·폐쇄 중인 팀 제외."""
     try:
-        import virtual_youth as _VY
+        from youth import virtual_youth as _VY
         closed = set(_VY._sa_state(cur))
     except Exception:
         closed = set()
@@ -996,7 +1132,7 @@ def _active_youth(cur):
 def club_fit(cur, vt, info, pot):
     """잠재력 pot이 그 구단 유스 재능 범위(일반·우수·특급, virtual_youth._v3_club — 난수 없음)에 얼마나 맞나.
     범위 안(±3)이면 그 단계 비율을 더하고, 어디에도 안 맞으면 가장 가까운 범위까지 거리로 작은 값."""
-    import virtual_youth as _VY
+    from youth import virtual_youth as _VY
     try:
         club = _VY._v3_club(cur, vt, info[3], info[1], info[2])
     except Exception:
@@ -1498,7 +1634,7 @@ def coach_fits(conn, m, req, st=None):
     e = expected_coach_ability(conn, m.get("coach_z"), st)
     if e is None:
         return True
-    from assistant_coach import coach_center
+    from manager.assistant_coach import coach_center
     return coach_center(req) - e <= FAMILY_COACH_FIT_GAP
 
 
@@ -1708,7 +1844,7 @@ def sync_links(conn):
 
 # ── 플레이어(2단계): 결혼·출산 시도·그만 낳기·출산 페널티 ───────────────────────────────────────────────
 # 버튼 UI는 사양을 받은 뒤 만든다 — 지금은 아래 함수들이 테스트용 임시 진입점이다.
-BIRTH_PENALTY_PER_CHILD = 1     # 아이 1명마다 −1(쌍둥이 −2, 최대 −5 · 마지막이 쌍둥이면 −6) — talent_cap·스탯별 천장·현재 스탯 공통
+BIRTH_PENALTY_PER_CHILD = 1     # 아이 1명마다 −1(쌍둥이 −2 — 자리는 1명으로 세도 페널티는 아이 수대로) — talent_cap·스탯별 천장·현재 스탯 공통
 STAT_FLOOR = 1.0
 PLAYER_MARRY_MIN_AGE = 20
 
@@ -1851,16 +1987,24 @@ def _league_nat(conn, m):
 # [2026-12-20 신민용 요청 — 결혼 후보 국적을 더 다양하게] 후보 자리 순서:
 #   ① 내 고향(내 국적) ② 지금 뛰는 리그 나라(소속팀이 없거나 내 고향과 같으면 이 자리 없음) ③ 내 고향 한 명 더
 #   ④ 대륙 주변국(내 고향과 같은 대륙 다른 나라 — 같은 지역(동아시아·이베리아 등) ×3, 큰 나라(FIFA 순위 높을수록)가 잘 나옴)
-#   ⑤ 상황에 따라 먼 나라(유럽·북미·남미 중 내 고향 대륙이 아닌 곳, 강국일수록 잘 나옴) — 후보를 열 때마다 50%.
+#   ⑤ 상황에 따라 먼 나라(내 고향 대륙이 아닌 곳 전부) — 후보를 열 때마다 50%.
 #   → 후보 3~5명(리그 자리 없음 + 먼 나라 없음 = 3명). 나이는 후보마다 SPOUSE_AGE_DIFF_BANDS.
 SPOUSE_CAND_FAR_P = 0.50
-SPOUSE_CAND_FAR_CONTINENTS = ("유럽", "북미", "남미")
+# [2026-12-23 신민용 요청 — "유럽인일 때 아시아·아프리카가 아예 안 뜬다. 베트남 사람이 잉글랜드 사람을 만나기는 어려워도 반대는 쉬울 것"]
+#   예전엔 먼 나라가 유럽·북미·남미뿐이라 유럽인에게 아시아·아프리카가 나올 수 없었고, 베트남인에게는 오히려 강국 위주로 나왔다.
+#   ① 대륙마다 몫을 정하고(내 대륙은 빠짐) ② 대륙 안에서는 FIFA 순위가 높을수록 조금 더(아주 작은 나라 F급은 ×0.3)
+#   ③ 나라 등급(countries.grade S~F)이 내 나라보다 한 단계 위까지는 그대로, 두 단계 위부터 한 단계마다 절반. 같거나 낮은 쪽은 감점 없음
+#   (예: 베트남 D → 잉글랜드 S는 1/8, 잉글랜드 → 베트남은 그대로).
+SPOUSE_FAR_CONT_W = {"유럽": 30, "아시아": 27, "아프리카": 22, "남미": 22, "북미": 20, "오세아니아": 5}
+SPOUSE_FAR_UP_FREE, SPOUSE_FAR_UP_K = 1, 0.5
+SPOUSE_FAR_TINY_W = 0.3
+_GRADE_STEP = {g: i for i, g in enumerate("SABCDEF")}
 SPOUSE_CAND_REGION_W = 3.0
 SPOUSE_CAND_RANK_K = 30.0                         # 나라 가중 = (K / (K + FIFA 순위))² — 1위 0.94 · 30위 0.25 · 100위 0.05 · 200위 0.02
 
 
 def _country_meta(conn):
-    """나라 이름 → (대륙, FIFA 순위, 지역) — 지역은 constants의 지역컵·유럽 소권역 표(없으면 None). 군대 제외."""
+    """나라 이름 → (대륙, FIFA 순위, 지역, 등급) — 지역은 constants의 지역컵·유럽 소권역 표(없으면 None). 군대 제외."""
     try:
         from constants import MILITARY_COUNTRY as _MC
     except Exception:
@@ -1871,17 +2015,35 @@ def _country_meta(conn):
         COUNTRY_REGION, MANAGER_EURO_SUBREGION, MANAGER_REGION_OVERRIDE = {}, {}, {}
     out = {}
     try:
-        rows = conn.execute("SELECT name, continent, fifa_rank FROM countries ORDER BY id").fetchall()
+        rows = conn.execute("SELECT name, continent, fifa_rank, grade FROM countries ORDER BY id").fetchall()
     except Exception:
         try:                                             # 순위 칸이 없는 표(테스트용 작은 표)면 모두 200위로
-            rows = [(r[0], r[1], None) for r in conn.execute("SELECT name, continent FROM countries ORDER BY id")]
+            rows = [(r[0], r[1], None, None) for r in conn.execute("SELECT name, continent FROM countries ORDER BY id")]
         except Exception:
             rows = []
-    for name, cont, rank in rows:
+    for name, cont, rank, grade in rows:
         if not name or name == _MC:
             continue
         reg = MANAGER_REGION_OVERRIDE.get(name) or COUNTRY_REGION.get(name) or MANAGER_EURO_SUBREGION.get(name)
-        out[name] = (cont, int(rank) if rank else 200, reg)
+        out[name] = (cont, int(rank) if rank else 200, reg, grade)
+    return out
+
+
+def _far_pool(meta, home, skip):
+    """먼 나라 후보 [(나라, 가중)] — SPOUSE_FAR_CONT_W 위 주석. home: 기준 나라(내 국적 또는 사는 나라), skip: 빼는 나라들."""
+    hm = meta.get(home)
+    by = {}
+    for n, v in meta.items():
+        if n not in skip and v[0] in SPOUSE_FAR_CONT_W and v[0] != (hm[0] if hm else None):
+            w = _rank_w(v[1]) ** 0.75 * (SPOUSE_FAR_TINY_W if v[3] == "F" else 1.0)
+            by.setdefault(v[0], []).append((n, w, v[3]))
+    hg = _GRADE_STEP.get(hm[3]) if hm else None
+    out = []
+    for cont, lst in by.items():
+        tot = sum(w for _n, w, _g in lst)
+        for n, w, g in lst:
+            up = hg - _GRADE_STEP[g] - SPOUSE_FAR_UP_FREE if (hg is not None and g in _GRADE_STEP) else 0
+            out.append((n, SPOUSE_FAR_CONT_W[cont] * w / tot * SPOUSE_FAR_UP_K ** max(0, up)))
     return out
 
 
@@ -1912,7 +2074,7 @@ def spouse_candidate_nats(conn, mine, league, u_far, u_nb, u_fp, meta=None):
     used = {mine, league}
     home = meta.get(mine)
     if home:
-        cont, _rk, reg = home
+        cont, _rk, reg, _g = home
         pool = [(n, (SPOUSE_CAND_REGION_W if (reg and v[2] == reg) else 1.0) * _rank_w(v[1]))
                 for n, v in meta.items() if v[0] == cont and n not in used]
         nb = _weighted_country(pool, u_nb)
@@ -1920,10 +2082,7 @@ def spouse_candidate_nats(conn, mine, league, u_far, u_nb, u_fp, meta=None):
             slots.append((nb, "neighbor"))
             used.add(nb)
     if u_far < SPOUSE_CAND_FAR_P:
-        hc = home[0] if home else None
-        pool = [(n, _rank_w(v[1])) for n, v in meta.items()
-                if v[0] in SPOUSE_CAND_FAR_CONTINENTS and v[0] != hc and n not in used]
-        far = _weighted_country(pool, u_fp)
+        far = _weighted_country(_far_pool(meta, mine, used), u_fp)
         if far:
             slots.append((far, "far"))
     return [s for s in slots if s[0]]
@@ -2114,7 +2273,7 @@ def _youth_name(conn, tid, raw, age=None, u15=False):
             if p and p[0]:
                 return f"{p[0]} U-15"
         else:
-            from virtual_youth import display_label
+            from youth.virtual_youth import display_label
             lab = display_label(conn, tid, age)
             if lab:
                 return lab
@@ -2310,11 +2469,13 @@ def members_for_window(conn=None):
                 d["kind"] = "선수"
                 d["team_name"], d["team_loc"] = _team_parts(conn, a["team_id"], tcache, age=a["age"])
             else:
-                z = _row(conn, "SELECT ovr, nationality, last_team_name, retirement_year FROM ai_players_retired "
+                z = _row(conn, "SELECT ovr, nationality, age, retirement_year FROM ai_players_retired "
                                "WHERE id=?", (r["ai_player_id"],))
                 if z:
                     d.update(nat=z["nationality"] or "", ability_name="은퇴 당시 OVR", ability=z["ovr"],
-                             role=f"은퇴한 선수({z['retirement_year']}년)", team=z["last_team_name"] or "",
+                             # [2026-12-22 신민용 요청] "2031 은퇴 (34세)" — 은퇴 당시 나이. 소속은 비운다. 지도자가 되면
+                             # 위 manager_id 분기로 가므로 이 줄은 사라지고 직함·소속이 나온다.
+                             role=f"{z['retirement_year']} 은퇴" + (f" ({z['age']}세)" if z["age"] else ""), team="없음",
                              kind="은퇴")
                     # [2026-12-21 신민용 요청] 은퇴하면 감독 재능을 보여준다(아직 지도자가 아닐 때 — 지도자면 위 감독 칸)
                     d["coach_talent"] = expected_coach_ability(conn, r.get("coach_z"), cst)

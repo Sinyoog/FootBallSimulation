@@ -5,7 +5,7 @@ import _path  # noqa: F401
 import copy
 import sys
 
-import ballon_award as B
+from awards import ballon_award as B
 
 fails = []
 

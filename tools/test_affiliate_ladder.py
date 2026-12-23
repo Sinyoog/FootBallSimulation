@@ -127,7 +127,7 @@ def league_sizes(c):
 
 def ladder_violations(c, cid=None):
     """(산하팀, 위 팀, 산하팀 부, 위 팀 부) — 최하위 리그 동거는 위반 아님. cid를 주면 그 나라만(순위를 합성한 나라)."""
-    import affiliate_tiers as A
+    from youth import affiliate_tiers as A
     L = A._team_maps(c)
     league_of_ct, max_tier_c, tier_of, country_of = L[0], L[1], L[2], L[3]
     parent_of = L[7]
@@ -185,7 +185,7 @@ def sc_S1(DB, GE):
 
 
 def _stats():
-    import affiliate_tiers as A
+    from youth import affiliate_tiers as A
     st = A.STATS.get(YEAR, {})
     return {k: (v if not isinstance(v, list) else v[:10]) for k, v in st.items()}
 
@@ -326,7 +326,7 @@ def sc_S7(DB, GE):
     # 1부 20팀: 자동 2(19·20위), PO 위쪽 18위
     standings(c, ESP, {RM: 18, CAS: 10, RMC: 20})
     run_main(GE)
-    import promotion_playoff_engine as PE
+    from competition import promotion_playoff_engine as PE
     PE.start_promotion_playoffs(YEAR)
     t = c.execute("SELECT * FROM po_tournaments WHERE year=? AND upper_league_id=?", (YEAR, L[1])).fetchone()
     check("1부/2부 PO 대진 생성", t is not None)
@@ -366,7 +366,7 @@ def sc_S7(DB, GE):
 def sc_S8(DB, GE):
     """작은 합성 DB에서 resolve_after_po의 '후보 없음'·자격 판정만 본다(실제 세이브 불필요)."""
     import sqlite3
-    import affiliate_tiers as A
+    from youth import affiliate_tiers as A
     db = sqlite3.connect(":memory:")
     db.executescript("""
       CREATE TABLE leagues(id INTEGER PRIMARY KEY, country_id INT, tier INT, name TEXT);
@@ -425,7 +425,7 @@ def sc_S9(DB, GE):
     check("시작 월드 위반 있음(테스트 전제)", len(v0) > 0, len(v0))
     check("정규 처리 뒤 순서 위반 0건(PO 진행 중 팀 관련 제외)", not v, v[:10])
     check("리그 팀 수 불변(전 세계)", league_sizes(c) == sizes0)
-    import affiliate_tiers as A
+    from youth import affiliate_tiers as A
     Lm = A._team_maps(c)
     aff = Lm[7]
     up = A.build_upper_map(aff, {t: pre[t][1] for t in pre}, A.load_prev_levels(c))
@@ -452,7 +452,7 @@ def sc_OFFDUMP(DB, GE):
 
 def sc_S11(DB, GE):
     c = _conn(DB)
-    import affiliate_tiers as A
+    from youth import affiliate_tiers as A
     v0 = ladder_violations(c)
     sizes0 = league_sizes(c)
     pre = snapshot(c)

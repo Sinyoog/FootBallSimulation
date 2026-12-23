@@ -78,6 +78,26 @@ class StandingsWindow(QDialog):
         self._lbl.setStyleSheet("color:#00cc44;font-size:15px;font-weight:bold;")
         self._lay.addWidget(self._lbl)
 
+        # [2026-12-22 권역 리그] 미국 1부: 동부 | 서부 | 통합 보기 버튼(권역 시즌이 아니면 숨김)
+        self._region_view = None          # None = 내 팀 권역(없으면 첫 권역), 0·1 = 권역, 2 = 통합
+        self._region_bar = QWidget()
+        _rb = QHBoxLayout(self._region_bar)
+        _rb.setContentsMargins(0, 0, 0, 0)
+        self._region_btns = []
+        for _i in range(3):
+            _b = QPushButton("")
+            _b.setCheckable(True)
+            _b.setStyleSheet("QPushButton{background:#2a2a2a;color:#ccc;border:1px solid #444;border-radius:4px;"
+                             "padding:4px 14px;}QPushButton:checked{background:#1a3a1a;color:#00ff66;border-color:#00cc44;}")
+            _b.clicked.connect(lambda _c=False, _k=_i: self._on_region_clicked(_k))
+            _rb.addWidget(_b)
+            self._region_btns.append(_b)
+        self._region_note = QLabel("")
+        self._region_note.setStyleSheet("color:#888;font-size:11px;")
+        _rb.addWidget(self._region_note, 1)
+        self._region_bar.hide()
+        self._lay.addWidget(self._region_bar)
+
         # [2026-12-01 신설, 신민용 요청] 순위표 오른쪽에 이번 시즌 리그 득점·도움 순위(1~10위, 실시간 — league_live)
         _hb = QHBoxLayout()
         self._tbl_holder = QVBoxLayout()
@@ -258,7 +278,7 @@ class StandingsWindow(QDialog):
         if not getattr(self, "_rank_tbls", None):
             return
         try:
-            import league_live as _ll
+            from competition import league_live as _ll
             st = get_state() or {}
             conn = get_conn()
             try:
@@ -323,7 +343,7 @@ class StandingsWindow(QDialog):
     def _rank_player_dict(self, pid):
         """선수 상세 창(PlayerStatPopup)에 넘길 선수 정보 — 메인 화면 포메이션과 같은 모양.
         내 선수는 my_player, AI는 ai_players(포메이션과 같은 표시 이름) + 지금 소속 팀·리그. 은퇴 등으로 없으면 None."""
-        from league_live import MY_PLAYER_ID
+        from competition.league_live import MY_PLAYER_ID
         if pid == MY_PLAYER_ID:
             from constants import ALL_STATS
             p = get_player()
@@ -563,6 +583,9 @@ class StandingsWindow(QDialog):
         # 2) 승격 구간(위 부가 존재할 때만)
         upper = c.execute("SELECT id FROM leagues WHERE country_id=? AND tier=?",
                            (self._country_id, self._tier - 1)).fetchone() if self._tier else None
+        from competition.league_regions import is_closed      # [2026-12-22] 승강이 없는 경계(미국 1부↔2부 등)는 승격·강등 구간이 없다
+        if upper and is_closed(self._country_id, self._tier - 1, c):
+            upper = None
         if upper:
             upper_count = c.execute("SELECT COUNT(*) FROM teams WHERE league_id=?",
                                      (upper["id"],)).fetchone()[0]
@@ -578,6 +601,8 @@ class StandingsWindow(QDialog):
         # 3) 강등 구간(아래 부가 존재할 때만)
         lower = c.execute("SELECT id FROM leagues WHERE country_id=? AND tier=?",
                            (self._country_id, self._tier + 1)).fetchone()
+        if lower and is_closed(self._country_id, self._tier, c):
+            lower = None
         if lower:
             policy = _get_promotion_policy(team_count)   # 이 리그가 "위 리그" 기준
             auto_n = policy["auto"]
@@ -600,6 +625,45 @@ class StandingsWindow(QDialog):
 
         conn.close()
         return colors
+
+    def _on_region_clicked(self, k):
+        self._region_view = k
+        self._fill_table()
+
+    def _region_rows(self, rows, zone_colors):
+        """[2026-12-22 권역 리그] 권역 시즌이면 지금 고른 보기(동부·서부·통합)의 행과 색을 돌려준다. 아니면 그대로."""
+        from competition import league_regions as LR
+        st = get_state() or {}
+        tabs = LR.region_tables(self.league_id, rows, st.get("current_season"))
+        self._region_bar.setVisible(bool(tabs))
+        if not tabs:
+            return rows, zone_colors
+        k = self._region_view
+        if k is None:
+            k = next((i for i, (_n, rs) in enumerate(tabs) if any(r["id"] == self.my_team_id for r in rs)), 0)
+        for i, b in enumerate(self._region_btns):
+            b.setText(tabs[i][0] if i < 2 else "통합")
+            b.setChecked(i == k)
+        ch = LR.champion_id(self.league_id, season=st.get("current_season"))
+        note = ""
+        if ch:
+            note = "🏆 MLS컵 우승: " + next((r["name"] for r in rows if r["id"] == ch), "?")
+        if k == 2:                       # 통합 = 정규 시즌 순위(승점순), 색은 기존(대항전·강등) 그대로
+            self._region_note.setText((note or "정규 시즌 전체 순위" + (
+                "" if LR.is_closed(self._country_id, self._tier) else " — 아래쪽 강등은 이 순위 기준")) + (
+                "  ·  색 = 올해 대항전 출전팀" if self.season_half() == "first" else
+                "  ·  색 = 다음 시즌 대항전 진출권(우승팀 → 동부·서부 1위 → 2위 순서)"))
+            return sorted(rows, key=lambda r: (-r["pts"], -r["gd"], -r["goals_for"])), zone_colors
+        shown = tabs[k][1]
+        # 상반기는 올해 대항전 출전팀 색 그대로, 하반기는 순위 칸을 MLS컵 진출 구간에 쓴다(대항전 진출권은 "통합"에서).
+        first = self.season_half() == "first"
+        colors = dict(zone_colors) if first else {t: c for t, c in zone_colors.items() if c in ("#ff3333", "#ffee55")}
+        if not first:
+            for i, r in enumerate(shown[:LR.SEEDS_PER_REGION]):
+                colors[r["id"]] = "#00aa66" if i < 7 else "#ff9900"
+        self._region_note.setText(note or ("상위 9팀이 MLS컵 플레이오프 진출  ·  색 = 올해 대항전 출전팀" if first else
+                                           "초록 = 플레이오프 1라운드(1~7위) · 주황 = 와일드카드(8~9위)"))
+        return shown, colors
 
     def _recent_league_games(self):
         """[2026-12-18] 이번 시즌 이 리그의 치른 경기 [(홈, 원정, 홈 점수, 원정 점수)] — 날짜 순(같은 날은 기록 순).
@@ -634,7 +698,7 @@ class StandingsWindow(QDialog):
 
         rows = get_league_standings(self.league_id)
         try:                                          # [2026-12-19] 구단주가 바꾼 구단 이름은 화면에서만 바꿔 보인다
-            import club_owner as _CO
+            from club import club_owner as _CO
             _cn = _CO.display_team_names([r["id"] for r in rows])
             if _cn:
                 rows = [dict(r, name=_cn.get(r["id"], r["name"])) for r in rows]
@@ -642,6 +706,7 @@ class StandingsWindow(QDialog):
             pass
         _st_t1 = _time_st.perf_counter()
         zone_colors = self._compute_zone_colors(rows)
+        rows, zone_colors = self._region_rows(rows, zone_colors)   # [2026-12-22 권역 리그]
         # [2026-12-18 신민용 요청: "순위표 우측 끝에 최근 5경기"] 마지막 칸 — ui.form_cells(게임 모드 순위표와 같은 표시)
         cols = ["순위","팀명","승","무","패","득점","실점","득실","승점", FORM_HEAD]
         tbl  = QTableWidget(len(rows), len(cols))

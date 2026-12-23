@@ -164,7 +164,7 @@ def main():
         problems.append("스키마: ③-d 표/컬럼 누락 "
                         + ", ".join(f"{t}.{c}" for t, c in miss))
 
-    import national_manager as nm
+    from manager import national_manager as nm
     from database import get_conn
     conn = get_conn()
     c = conn.cursor()

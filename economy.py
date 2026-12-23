@@ -15,7 +15,7 @@
 game_engine.py는 이 모듈에서 필요한 함수를 import해서 그대로 쓴다
 (호출부 시그니처는 전혀 안 바뀜).
 """
-import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
+from youth import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
 
 # [2026-08 신설, 신민용 확정: "재능이 신급인 선수만 국가별 상한을 뚫는
 # 초월적 스타 연봉이 나와야 한다"] _calc_salary(talent_tier="god")에서만
@@ -923,7 +923,7 @@ def estimate_transfer_fee(grade, tier, ovr, country=None, team_name=None,
                           position=None, exit_type=None, age=None,
                           talent_cap=None, contract_remaining_years=None,
                           year=None, team_id=None, season=None, debug=False,
-                          form_score=None, effective_ovr=None, player_id=None, _raw_2026=False):
+                          form_score=None, effective_ovr=None, player_id=None, _raw_2026=False, _memo=None):
     """선수 시장가치(이적료 추정치, 천원 단위).
 
     exit_type: [11차 신설] "계약만료"면 진짜 FA — 다른 계수 계산 없이
@@ -951,66 +951,79 @@ def estimate_transfer_fee(grade, tier, ovr, country=None, team_name=None,
     if exit_type == "계약만료":
         return 0
 
-    base_eok = _base_market_value_eok(ovr)
-    league_mult = _market_value_league_mult(grade, country)
-    pos_mult = POSITION_MARKET_MULT.get(position, 1.0) if position else 1.0
-    prestige_mult = _market_value_prestige_mult(country, team_name, tier)
-    rank_mult = _team_rank_status_mult(team_id, tier, season) if team_id else 1.0
-    # [2026-08 신설, STEP3] club_strength(현재 팀 체급) — 명문 리스트와
-    # 무관하게 "지금 강한 팀"이면 영입 경쟁력이 올라간다. 팀 이름 있는
-    # 명문팀 프리미엄(prestige_mult)과는 독립된 축.
-    strength_mult = _club_strength_fee_mult(team_id) if team_id else 1.0
-    c_mult = _contract_mult(contract_remaining_years)
-    a_mult = _age_mult(age)
-    p_mult = potential_mult(ovr, talent_cap)
-
-    # [2026-07 v4 신설] 리그×포지션×명문×계약×나이×잠재력이 전부 곱연산이라
-    # 조건이 몰리면(SS급+명문팀+ST+21세 이하+계약5년+큰 잠재력 gap) 개별
-    # 배율의 의도보다 훨씬 커지는 문제가 있었다 — 앵커에서 2800억으로
-    # 잡아놔도 최종 5000억대까지 튀는 식. 결합배율에 소프트캡을 적용해
-    # 평범한 선수는 그대로, 극단적으로 조건이 겹친 경우만 완화한다.
-    combined_mult = (league_mult * pos_mult * prestige_mult * rank_mult
-                     * strength_mult * c_mult * a_mult * p_mult)
-    capped_mult = _apply_soft_cap(combined_mult)
-
-    val_eok = base_eok * capped_mult
-    # [2026-08 재설계, 15-5] 이번 시즌 활약 보정 — form_score 직접매핑
-    # 방식(_form_fee_mult, 하위호환용으로 남겨두되 더 이상 호출 안 함)
-    # 대신 effective_ovr 기반 비율 방식(_fee_form_mult)으로 전환. 하드캡/
-    # tier 감쇠보다 먼저(원래 가치를 기준으로 보정) 적용한다.
-    val_eok *= _fee_form_mult(ovr, effective_ovr)
-    # [2026-08 신설, 15-3-B] 구단 지불여력 압축 — raw_fee가 그 구단이 감당
-    # 가능한 상한(_fee_affordability_cap)을 넘으면 초과분만 압축한다.
-    # OVR90 선수의 글로벌 시장가(500억)가 K1 중하위팀에도 그대로
-    # 노출되던 문제(15-3-A 감사로 확인)를 여기서 막는다. HARD_FEE_CAP_EOK
-    # (전세계 공통 절대상한 5000억)보다 먼저 적용 — 구단별 상한이 country
-    # 무관 절대상한보다 훨씬 좁은 게 정상이라 순서는 결과에 큰 영향 없지만,
-    # "구단 사정으로 먼저 걸러지고, 그래도 남은 극단치만 절대상한이 받는다"
-    # 는 의미상 순서를 이렇게 둔다.
-    if country and tier:
-        # [2026-08 성능수정] strength_mult는 위에서 이미 구해뒀다 — 그대로
-        # 넘겨서 _fee_affordability_cap 내부의 중복 DB 조회를 없앤다
-        # (반환값은 기존과 동일).
-        # [실험 v2.1] 상한도 2026년 기준 가격으로(연도 None = 시대 배율 1.0) — 예전엔 그해 연봉(경제지수
-        # 반영)으로 상한을 만든 뒤 마지막에 경제지수를 또 곱해 최상위 거래가 지수 제곱만큼 깎였다.
-        _afford_cap = _fee_affordability_cap(country, tier, team_name, team_id, None,
-                                              strength_mult=strength_mult)
-        _pre_cap_2026 = val_eok
-        val_eok = _apply_fee_affordability(val_eok, _afford_cap)
+    # [2026-12-22 성능 — 결과 동일] 아래 덩어리(2026년 기준 가격)는 선수 개인과 무관하게 (등급·부수·OVR·나라·포지션)만으로
+    # 정해진다 — 이적시장이 넘긴 _memo(시장 한 번만 쓰는 dict)가 있으면 같은 조건은 한 번만 계산한다. 선수별 순위
+    # 보정(rank_adjust)과 시대 배율은 예전처럼 선수마다 계산한다. 팀·나이·계약 등을 넘긴 호출은 재사용하지 않는다.
+    _bk = _bv = None
+    if (_memo is not None and not debug and team_name is None and team_id is None and age is None and talent_cap is None
+            and contract_remaining_years is None and effective_ovr is None):
+        _bk = (grade, tier, ovr, country, position)
+        _bv = _memo.get(_bk)
+    if _bv is not None:
+        val_eok, _afford_cap, _pre_cap_2026 = _bv
     else:
-        _afford_cap = None
-        _pre_cap_2026 = val_eok
-    # [2026-08 신설, 신민용+GPT 검토 확정] 소프트캡을 통과해도 극단적으로
-    # 조건이 몰리면(명문+고club_strength+어린나이+큰잠재력+긴계약이 전부
-    # 겹치는 등) 여전히 크게 튈 수 있어서, "2026년 기준" 절대 상한을 하나
-    # 더 둔다 — 역대급 이적이라도 현실 역대 최고 이적료(네이마르 3550억)를
-    # 과하게 넘지 않는 선(5000억)에서 멈춘다. 이 캡은 시대 배율
-    # (economy_index) 적용 *전* 값에 걸므로, 미래 연도(예: 2040)는 경제
-    # 성장분만큼 실제 표시 상한도 자연히 따라 올라간다.
-    HARD_FEE_CAP_EOK = 5000
-    val_eok = min(val_eok, HARD_FEE_CAP_EOK)
-    if tier and tier >= 2:
-        val_eok *= max(0.15, 0.55 ** (tier - 1))  # 2부 0.55x, 3부 0.30x ...
+        base_eok = _base_market_value_eok(ovr)
+        league_mult = _market_value_league_mult(grade, country)
+        pos_mult = POSITION_MARKET_MULT.get(position, 1.0) if position else 1.0
+        prestige_mult = _market_value_prestige_mult(country, team_name, tier)
+        rank_mult = _team_rank_status_mult(team_id, tier, season) if team_id else 1.0
+        # [2026-08 신설, STEP3] club_strength(현재 팀 체급) — 명문 리스트와
+        # 무관하게 "지금 강한 팀"이면 영입 경쟁력이 올라간다. 팀 이름 있는
+        # 명문팀 프리미엄(prestige_mult)과는 독립된 축.
+        strength_mult = _club_strength_fee_mult(team_id) if team_id else 1.0
+        c_mult = _contract_mult(contract_remaining_years)
+        a_mult = _age_mult(age)
+        p_mult = potential_mult(ovr, talent_cap)
+
+        # [2026-07 v4 신설] 리그×포지션×명문×계약×나이×잠재력이 전부 곱연산이라
+        # 조건이 몰리면(SS급+명문팀+ST+21세 이하+계약5년+큰 잠재력 gap) 개별
+        # 배율의 의도보다 훨씬 커지는 문제가 있었다 — 앵커에서 2800억으로
+        # 잡아놔도 최종 5000억대까지 튀는 식. 결합배율에 소프트캡을 적용해
+        # 평범한 선수는 그대로, 극단적으로 조건이 겹친 경우만 완화한다.
+        combined_mult = (league_mult * pos_mult * prestige_mult * rank_mult
+                         * strength_mult * c_mult * a_mult * p_mult)
+        capped_mult = _apply_soft_cap(combined_mult)
+
+        val_eok = base_eok * capped_mult
+        # [2026-08 재설계, 15-5] 이번 시즌 활약 보정 — form_score 직접매핑
+        # 방식(_form_fee_mult, 하위호환용으로 남겨두되 더 이상 호출 안 함)
+        # 대신 effective_ovr 기반 비율 방식(_fee_form_mult)으로 전환. 하드캡/
+        # tier 감쇠보다 먼저(원래 가치를 기준으로 보정) 적용한다.
+        val_eok *= _fee_form_mult(ovr, effective_ovr)
+        # [2026-08 신설, 15-3-B] 구단 지불여력 압축 — raw_fee가 그 구단이 감당
+        # 가능한 상한(_fee_affordability_cap)을 넘으면 초과분만 압축한다.
+        # OVR90 선수의 글로벌 시장가(500억)가 K1 중하위팀에도 그대로
+        # 노출되던 문제(15-3-A 감사로 확인)를 여기서 막는다. HARD_FEE_CAP_EOK
+        # (전세계 공통 절대상한 5000억)보다 먼저 적용 — 구단별 상한이 country
+        # 무관 절대상한보다 훨씬 좁은 게 정상이라 순서는 결과에 큰 영향 없지만,
+        # "구단 사정으로 먼저 걸러지고, 그래도 남은 극단치만 절대상한이 받는다"
+        # 는 의미상 순서를 이렇게 둔다.
+        if country and tier:
+            # [2026-08 성능수정] strength_mult는 위에서 이미 구해뒀다 — 그대로
+            # 넘겨서 _fee_affordability_cap 내부의 중복 DB 조회를 없앤다
+            # (반환값은 기존과 동일).
+            # [실험 v2.1] 상한도 2026년 기준 가격으로(연도 None = 시대 배율 1.0) — 예전엔 그해 연봉(경제지수
+            # 반영)으로 상한을 만든 뒤 마지막에 경제지수를 또 곱해 최상위 거래가 지수 제곱만큼 깎였다.
+            _afford_cap = _fee_affordability_cap(country, tier, team_name, team_id, None,
+                                                  strength_mult=strength_mult)
+            _pre_cap_2026 = val_eok
+            val_eok = _apply_fee_affordability(val_eok, _afford_cap)
+        else:
+            _afford_cap = None
+            _pre_cap_2026 = val_eok
+        # [2026-08 신설, 신민용+GPT 검토 확정] 소프트캡을 통과해도 극단적으로
+        # 조건이 몰리면(명문+고club_strength+어린나이+큰잠재력+긴계약이 전부
+        # 겹치는 등) 여전히 크게 튈 수 있어서, "2026년 기준" 절대 상한을 하나
+        # 더 둔다 — 역대급 이적이라도 현실 역대 최고 이적료(네이마르 3550억)를
+        # 과하게 넘지 않는 선(5000억)에서 멈춘다. 이 캡은 시대 배율
+        # (economy_index) 적용 *전* 값에 걸므로, 미래 연도(예: 2040)는 경제
+        # 성장분만큼 실제 표시 상한도 자연히 따라 올라간다.
+        HARD_FEE_CAP_EOK = 5000
+        val_eok = min(val_eok, HARD_FEE_CAP_EOK)
+        if tier and tier >= 2:
+            val_eok *= max(0.15, 0.55 ** (tier - 1))  # 2부 0.55x, 3부 0.30x ...
+        if _bk is not None:
+            _memo[_bk] = (val_eok, _afford_cap, _pre_cap_2026)
 
     # [2026-07 v4 신설] 시대 배율 — 게임은 2001년부터 시작하는데 위 앵커는
     # 전부 2026년 기준이라, 시대감을 살리기 위해 곱한다. 연봉과 동일하게
@@ -1061,7 +1074,12 @@ def estimate_transfer_fee(grade, tier, ovr, country=None, team_name=None,
     # 상한은 두지 않는다 — 이 안전망은 어디까지나 "비정상적으로 낮게
     # 떨어지는" 하단만 막는다.
     _MIN_FEE_RATIO_OF_SALARY = 1.0
-    ref_salary = _calc_salary(grade, tier, ovr, country, team_name, year=year)
+    _sk = ("salary", grade, tier, ovr, country, year) if _bk is not None else None
+    ref_salary = _memo.get(_sk) if _sk is not None else None
+    if ref_salary is None:
+        ref_salary = _calc_salary(grade, tier, ovr, country, team_name, year=year)
+        if _sk is not None:
+            _memo[_sk] = ref_salary
     fee_floor = int(ref_salary * _MIN_FEE_RATIO_OF_SALARY)
     _floored = final < fee_floor
     if final < fee_floor:

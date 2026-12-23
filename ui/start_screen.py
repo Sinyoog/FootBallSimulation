@@ -8,7 +8,7 @@ from PyQt6.QtWidgets import (
     QDialog, QMessageBox, QScrollArea, QGridLayout, QTextEdit,
     QProgressBar, QApplication
 )
-from PyQt6.QtCore import Qt, QEvent
+from PyQt6.QtCore import Qt, QEvent, QEventLoop, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont, QIntValidator
 
 from database import reset_game_data, get_conn, KEY_STATS_BY_POS
@@ -425,6 +425,30 @@ class StartScreen(QWidget):
         self.close()
 
 
+# [2026-12-23 신민용 승인] 새 게임 진행 바를 실제 걸리는 시간에 맞춘다(ui/progress_time.py — 화면 전용. 없거나 고장 나도 예전 방식 바로 진행)
+try:
+    from ui import progress_time as _PT
+except Exception as _pt_e:
+    print(f"[진행 바] 시간 예측을 쓸 수 없어 예전 방식으로 표시합니다: {_pt_e!r}")
+    _PT = None
+
+
+class _BusyWorker(QThread):
+    """새 게임의 무거운 계산 하나를 뒤에서 돌린다 — 화면 스레드가 비어야 바가 계속 움직인다(1주 진행의 _AdvanceWorker와 같은 방식).
+    계산 순서와 난수는 그대로다: 화면 스레드는 끝날 때까지 기다리기만 하고 그동안 DB를 만지지 않는다."""
+    reported = pyqtSignal(int, int, str)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn, self.result, self.error = fn, None, None
+
+    def run(self):
+        try:
+            self.result = self._fn(lambda d, t, x: self.reported.emit(int(d), int(t), str(x or "")))
+        except BaseException as e:
+            self.error = e
+
+
 class _WorldRegenProgressWindow(QDialog):
     """[2026-08 신설, 신민용 요청: "진행률 창은 새 게임 이후 '생성'과
     '랜덤 생성'을 누른 후에 뜨게 해야지, 새 게임 누르는 시점엔 바가 안
@@ -494,8 +518,70 @@ QProgressBar::chunk { background-color: #2a8a2a; border-radius: 5px; }
         lay.addWidget(self._detail_lbl)
 
         lay.addStretch()
+        # [2026-12-23] 시간에 맞춘 바 — 0.1초마다 예측을 읽어 그리기만 한다
+        self._busy, self._country = False, ""
+        self._meter = _PT.start("new", [(k, None) for k in _PT.NEWGAME]) if _PT is not None else None
+        self._tick = QTimer(self)
+        self._tick.setInterval(100)
+        self._tick.timeout.connect(self._draw_meter)
+        if self._meter is not None:
+            self._bar.setRange(0, 1000)
+            self._tick.start()
+            self._draw_meter()
+
+    def _draw_meter(self):
+        v = _PT.call(self._meter, "view") if _PT is not None else None
+        if v is None:
+            return
+        self._bar.setValue(int(v[0] * 1000))
+        self._bar.setFormat(f"{int(v[0] * 100)}%")
+        self._detail_lbl.setText(" · ".join(x for x in (self._country, _PT.left_text(v[1])) if x))
+
+    def run(self, step, fn):
+        """fn(진행 보고 함수)을 뒤에서 돌리고 끝날 때까지 바를 움직이며 기다린다. 결과를 돌려주고, 오류는 그대로 다시 올린다.
+        step: progress_time.NEWGAME의 단계 번호."""
+        if _PT is not None:
+            _PT.call(self._meter, "step", step)
+        w = _BusyWorker(fn, self)
+        w.reported.connect(self.report)
+        loop = QEventLoop()
+        w.finished.connect(loop.quit)
+        self._busy = True
+        try:
+            w.start()
+            loop.exec()
+            w.wait()
+        finally:
+            self._busy = False
+        err, out = w.error, w.result
+        w.deleteLater()
+        if err is not None:
+            self.done_ok(False)
+            raise err
+        return out
+
+    def done_ok(self, ok):
+        """전부 끝났거나(ok) 중간에 그만뒀다 — 끝까지 간 것만 걸린 시간을 기록하고 창을 닫는다."""
+        self._tick.stop()
+        if _PT is not None:
+            _PT.call(self._meter, "finish" if ok else "abort")
+        self._meter = None
+        self.close()
+
+    def closeEvent(self, ev):
+        ev.ignore() if self._busy else super().closeEvent(ev)       # 세계를 만드는 중에는 닫히지 않는다(Alt+F4)
+
+    def reject(self):
+        if not self._busy:                                          # Esc도 마찬가지
+            super().reject()
 
     def report(self, done, total, detail):
+        if self._meter is not None:                                 # 시간에 맞춘 바 — 단계가 바뀐 것만 알린다
+            self._stage_lbl.setText(f"전세계 선수단 생성 중... ({done}/{total})" if done < total else
+                                    "유스팀·감독·대회를 만드는 중...")
+            self._country = (detail or "") if done < total else ""
+            _PT.call(self._meter, "step", 2 if total and done >= total else 1)
+            return
         self._stage_lbl.setText(f"전세계 선수단 생성 중... ({done}/{total})")
         self._bar.setValue(int(done / total * 100) if total else 0)
         self._detail_lbl.setText(detail or "")
@@ -507,6 +593,9 @@ QProgressBar::chunk { background-color: #2a8a2a; border-radius: 5px; }
         한 번 돌린다. reset_game_data가 끝난 뒤에도 create_player가 몇 초
         더 도는데(아래 _create 주석 참고) 그 구간을 이걸로 덮는다."""
         self._stage_lbl.setText(stage)
+        if self._meter is not None:
+            self._country = ""
+            return
         self._bar.setValue(pct)
         self._detail_lbl.setText(detail or "")
         QApplication.processEvents()
@@ -543,10 +632,9 @@ class NewPlayerDialog(QDialog):
         win = _WorldRegenProgressWindow(self)
         win.show()
         QApplication.processEvents()
-        reset_game_data(progress_cb=win.report,
-                        start_year=start_year if start_year is not None else GAME_START_YEAR)
+        win.run(0, lambda cb: reset_game_data(progress_cb=cb, start_year=start_year if start_year is not None else GAME_START_YEAR))
         win.show_stage("선수 생성 및 전세계 일정 편성 중...",
-                        "잠시만 기다려 주세요 (약 5초)")
+                        "잠시만 기다려 주세요")
         return win
 
     def _build(self):
@@ -1104,20 +1192,20 @@ class NewPlayerDialog(QDialog):
         # 화면에서 고른 난이도를 그대로 쓰는 쪽 — 그쪽만 "선택 안 하면
         # 쉬움 기본값" 규칙이 적용된다.)
         rand_difficulty = random.choice(["easy", "normal", "hard"])
-        create_player(rname, rpos, rrole, cname, cflag,
+        _prog_win.run(3, lambda _cb: create_player(rname, rpos, rrole, cname, cflag,
                       talent_tier=None, personality=None, physical_trait=None,
-                      difficulty=rand_difficulty)
+                      difficulty=rand_difficulty))
         # [2026-10-30] 새 월드를 바로 디스크에 저장(_persist_new_world 주석). 실패하면 시작하지 않는다.
         try:
-            _persist_new_world()
+            _prog_win.run(4, lambda _cb: _persist_new_world())
         except Exception as _e:
             if _prog_win is not None:
-                _prog_win.close()
+                _prog_win.done_ok(False)
             _report_new_world_save_failure(self, _e)
             return
         # [2026-09] "✅ 생성" 쪽과 같은 이유 — create_player까지 끝난 뒤에 닫는다.
         if _prog_win is not None:
-            _prog_win.close()
+            _prog_win.done_ok(True)
         self.accept()
 
     def _update_ok_enabled(self):
@@ -1214,21 +1302,21 @@ class NewPlayerDialog(QDialog):
         age_txt = self.age_edit.text().strip()
         start_year = _start_year0        # 위에서 세계 생성에 쓴 값과 반드시 같아야 한다
         start_age = int(age_txt) if age_txt else None
-        create_player(name, pos, role, nat_name, nat_flag, talent_tier=tier,
+        _prog_win.run(3, lambda _cb: create_player(name, pos, role, nat_name, nat_flag, talent_tier=tier,
                       personality=personality, physical_trait=trait,
                       start_year=start_year, start_age=start_age,
-                      difficulty=self._difficulty)
+                      difficulty=self._difficulty))
         # [2026-10-30] 새 월드를 바로 디스크에 저장(_persist_new_world 주석). 실패하면 시작하지 않는다.
         try:
-            _persist_new_world()
+            _prog_win.run(4, lambda _cb: _persist_new_world())
         except Exception as _e:
             if _prog_win is not None:
-                _prog_win.close()
+                _prog_win.done_ok(False)
             _report_new_world_save_failure(self, _e)
             return
         # [2026-09] 세계 생성 + 선수 생성이 모두 끝난 뒤에야 진행률 창을
         # 닫는다 — 예전엔 reset_game_data 직후에 닫혀서, create_player가
         # 도는 4~5초 동안 아무 창도 없이 "(응답 없음)"으로 보였다.
         if _prog_win is not None:
-            _prog_win.close()
+            _prog_win.done_ok(True)
         self.accept()

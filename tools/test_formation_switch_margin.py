@@ -7,7 +7,7 @@ import random
 import sys
 
 import constants as C
-import formation_logic as FL
+from squad import formation_logic as FL
 from constants import FORMATION_SLOTS
 
 FAILS = []

@@ -26,7 +26,7 @@ import time
 
 import database
 import game_engine as GE
-import yashin_award as Y
+from awards import yashin_award as Y
 import award_baseline as AB
 import award_tie_check as TC
 from constants import get_country_league_grade

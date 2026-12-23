@@ -38,7 +38,7 @@ if not os.path.exists(jsonl_path):
 
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from affiliate_classify import apply_classification
+from youth.affiliate_classify import apply_classification
 
 conn = sqlite3.connect(DB_PATH)
 c = conn.cursor()

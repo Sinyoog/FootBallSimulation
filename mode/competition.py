@@ -223,7 +223,7 @@ MODE_PRESETS = {
 
 
 # ─────────────────────────── 카드 규칙 ───────────────────────────
-import card_rules as _CR
+from competition import card_rules as _CR
 
 RULE_LEAGUE = _CR._r("리그·국내컵 (본 게임과 같은 기준: 5장째 정지 후 0)", first=5, step=5)
 RULE_WC_2010 = _CR._r("월드컵 1998~2022 형식 (2010~ FIFA: 2장, 8강 종료 때 소멸)", resets=(_CR.PH_SF_ON,))
@@ -1397,7 +1397,7 @@ class Competition:
         pool = sorted(elig, key=lambda r: (-r["score"], -r["minutes"], r["name"]))
         self._xi_formation = None
         try:
-            import best_xi_award as _BX
+            from awards import best_xi_award as _BX
             from game_engine import _select_best_xi
             by, byg = {}, {}
             for r in pool:

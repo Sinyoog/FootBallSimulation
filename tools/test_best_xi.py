@@ -28,7 +28,7 @@ import sys
 
 with contextlib.redirect_stdout(io.StringIO()):
     import game_engine as GE
-import best_xi_award as BX
+from awards import best_xi_award as BX
 
 FAILS = []
 

@@ -73,7 +73,7 @@ def run(src_db, n, ovr, pos, work_dir, seed=4242, team_id=None):
     database.DB_PATH = db
     os.chdir(work_dir)
     database.init_db()
-    import power_ranking
+    from records import power_ranking
     conn = database.get_conn()
     power_ranking.ensure_power_ranking_tables(conn)
     conn.close()
@@ -186,7 +186,7 @@ def run_season(src_db, days, ovr, pos, work_dir, seed=9191, team_id=None,
     database.DB_PATH = db
     os.chdir(work_dir)
     database.init_db()
-    import power_ranking
+    from records import power_ranking
     conn = database.get_conn()
     power_ranking.ensure_power_ranking_tables(conn)
     conn.close()
@@ -203,7 +203,7 @@ def run_season(src_db, days, ovr, pos, work_dir, seed=9191, team_id=None,
                  "competition.conference_engine", "competition.cup_engine",
                  "competition.lower_cup_engine", "competition.club_world_cup_engine",
                  "competition.super_cup_engine", "competition.domestic_super_cup_engine",
-                 "competition.competition_common", "promotion_playoff_engine"):
+                 "competition.competition_common", "competition.promotion_playoff_engine"):
         try:
             _patch_targets.append(__import__(_mod, fromlist=["*"]))
         except Exception as _e:

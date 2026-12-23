@@ -57,7 +57,7 @@ def _boot(load_db=True, v3=False):
 # ─────────────────────────────────────────────────────────────────────────
 def u1():
     C, DB = _boot(load_db=False, v3=True)
-    import squad_targets as ST
+    from squad import squad_targets as ST
     F = list(C.FORMATION_SLOTS)
     bad = []
     for f in F:
@@ -87,15 +87,15 @@ def u1():
 
 
 def _target_of(pos):
-    import squad_targets as ST
+    from squad import squad_targets as ST
     return ST.REGISTERED_TO_TARGET.get(pos) if pos else None
 
 
 def lineup_mismatch(roster, formation):
     """실제 선발 배치(team_plan.optimal_lineup_slots — 경기 전력과 같은 최적 배치)에서 칸 포지션과 다른
     선수(주포·부포 둘 다 안 맞음)가 서거나 빈 칸 수."""
-    import squad_targets as ST
-    import team_plan as TP
+    from squad import squad_targets as ST
+    from squad import team_plan as TP
     import constants as C
     slots = C.FORMATION_SLOTS[formation]
     placed = TP.optimal_lineup_slots(roster, slots)
@@ -109,7 +109,7 @@ def lineup_mismatch(roster, formation):
 
 def u2():
     C, DB = _boot(load_db=False, v3=True)
-    import squad_targets as ST
+    from squad import squad_targets as ST
     random.seed(20261031)
     F = list(C.FORMATION_SLOTS)
     combos = [("SS", 1), ("S", 1), ("S", 2), ("A", 1), ("A", 2), ("B", 1), ("C", 3), ("D", 4), ("E", 2)]
@@ -262,8 +262,8 @@ def u4():
 def u5():
     C, DB = _boot(v3=True)
     import ai_lifecycle as AL
-    import squad_targets as ST
-    import sub_positions as SP
+    from squad import squad_targets as ST
+    from squad import sub_positions as SP
     c = DB.get_conn().cursor()
     before = dict(c.execute("SELECT id, formation FROM teams").fetchall())
     tids = [r["tid"] for r in _team_rows(c)]
@@ -281,8 +281,8 @@ def u5():
 
 
 def world_metrics(c):
-    import squad_targets as ST
-    import sub_positions as SP
+    from squad import squad_targets as ST
+    from squad import sub_positions as SP
     import constants as C
     rows = c.execute("""SELECT t.id, t.formation FROM teams t JOIN leagues l ON l.id=t.league_id
                         JOIN countries cn ON cn.id=l.country_id WHERE cn.name!='군대'""").fetchall()

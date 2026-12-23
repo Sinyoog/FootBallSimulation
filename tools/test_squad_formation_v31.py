@@ -85,7 +85,7 @@ WANT26 = {"4-4-2": (1, 3, 1), "4-4-1-1": (2, 3, 2), "4-3-3": (2, 3, 2), "4-3-3-A
 
 def t1():
     C, DB = _boot(load_db=False, v31=False)
-    import squad_targets as ST
+    from squad import squad_targets as ST
     F = list(C.FORMATION_SLOTS)
     off = {(f, n): ST.position_targets(f, n) for f in F for n in range(11, 29)}
     pv = _prev_module("squad_targets")
@@ -139,7 +139,7 @@ def t1():
 def t2():
     C, DB = _boot(load_db=False, v31=False)
     import ai_lifecycle as AL
-    from formation_logic import position_sell_weight as sw, position_demand_weight as dw
+    from squad.formation_logic import position_sell_weight as sw, position_demand_weight as dw
     cap = AL._POS_CNT_CAP
     s_gk = [1.0 + C.POSITION_SELL_STRENGTH * (sw(c, 3) - 1.0) for c in range(cap + 1)]
     d_gk = [(0.0 if c >= 3 else 1.0 + C.POSITION_DEMAND_STRENGTH * (dw(c, 3) - 1.0)) for c in range(cap + 1)]
@@ -244,7 +244,7 @@ def _mk(pid, pos, ovr=70, age=26):
 def t7():
     C, DB = _boot(v31=True)
     import ai_lifecycle as AL
-    import squad_targets as ST
+    from squad import squad_targets as ST
     S, D = C.POSITION_SELL_STRENGTH, C.POSITION_DEMAND_STRENGTH
     exp_d = {2: 2.5, 3: 1.75, 4: 1.0 / (1 + 1.5 / 4), 5: 1.0 / (1 + 3.0 / 4), 6: 1.0 / (1 + 4.5 / 4)}
     exp_s = {2: 0.5, 3: 0.75, 4: 1.0, 5: 1.25, 6: 1.5}
@@ -320,8 +320,8 @@ def table_hash(c):
 
 
 def world_metrics(c):
-    import squad_targets as ST
-    import sub_positions as SP
+    from squad import squad_targets as ST
+    from squad import sub_positions as SP
     import constants as C
     rows = c.execute("""SELECT t.id, t.formation FROM teams t JOIN leagues l ON l.id=t.league_id
                         JOIN countries cn ON cn.id=l.country_id WHERE cn.name!='군대'""").fetchall()

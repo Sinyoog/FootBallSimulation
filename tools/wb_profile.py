@@ -120,7 +120,7 @@ except Exception as _e:
     print(f"[시작] seed_initial_data 오류: {_e}")
 
 import world_browser as wb
-import power_ranking as pr
+from records import power_ranking as pr
 
 # ── SQL 카운터 ─────────────────────────────────────────────
 _sql = {"n": 0}

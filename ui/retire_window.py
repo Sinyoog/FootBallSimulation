@@ -104,7 +104,7 @@ def _loan_in_duration_str(entry_list, idx):
         # [2026-10 신민용 요청: "임대 간 기간엔 계약에 '진행중'이 아니라 몇 년 임대인지(1년이면 1년)"]
         # 진행 중인 임대는 예정 기간을 보여준다. 끝난 임대는 아래처럼 실제로 뛴 기간(예: 11개월).
         try:
-            import my_loan as _ml
+            from player import my_loan as _ml
             _plan = _ml.planned_loan_text(team_id=first.get("team_id"))
         except Exception:
             _plan = ""
@@ -325,7 +325,7 @@ class RetireWindow(QDialog):
             from competition import lower_cup_engine
             import intl_engine
             from competition import club_world_cup_engine
-            import promotion_playoff_engine
+            from competition import promotion_playoff_engine
             from competition import europa_engine
             from competition import conference_engine
             from competition import super_cup_engine
@@ -630,7 +630,7 @@ class RetireWindow(QDialog):
         # [2026-07 버그수정] 컵대회와 같은 급으로(매년 누구에게나 열릴 수
         # 있음) 0건이어도 항상 표시 — 클럽월드컵(4년 주기)만 조건부로 둔다.
         po_ms = _cm["po_ms"]
-        t37c = QLabel(f"⚖ 승강 플레이오프 기록  ({len(po_ms)})")
+        t37c = QLabel(f"⚖ 플레이오프 기록  ({len(po_ms)})")
         t37c.setObjectName("secTitle")
         lay.addWidget(t37c)
         lay.addWidget(self._po_table(po_ms, p))
@@ -726,7 +726,7 @@ class RetireWindow(QDialog):
     def _team_table(self, entries):
         # [2026-12-04 ③] 가상 유스 경력(my_youth_history, 조회만)을 프로 경력 사이에 시작 시점 순으로 — 커리어 창과
         # 같은 함수(my_youth.career_youth_rows·merge_order·youth_row_values·comp_note). career_entries는 그대로.
-        import my_youth as _MYV
+        from youth import my_youth as _MYV
         try:
             _yrows = _MYV.career_youth_rows()
         except Exception:
@@ -967,7 +967,7 @@ class RetireWindow(QDialog):
             # 이적 컬럼
             tt_color = "#cc4444" if t_type in ("팔림", "방출", "계약만료") else None
 
-            from game_engine import team_matches_played_in_window, league_total_teams_by_name
+            from game_engine import team_matches_played_in_window, league_total_teams_by_name, career_rank_text
             _total_g2 = team_matches_played_in_window(
                 e.get("team_id", 0), e.get("league_name", ""), sy, sw, ey, ew)
             # [2026-11 신민용 요청] 팀 이력 출전 = 리그만 "출전/경기(선발 N)"
@@ -980,9 +980,7 @@ class RetireWindow(QDialog):
             # [2026-07 신설, 신민용 요청] "12위" 대신 "12위/18팀"으로 —
             # rank_disp가 이미 "—"(안 뛴 경우)면 그대로 둔다.
             if rank_disp != "—":
-                _total_teams = league_total_teams_by_name(ln)
-                if _total_teams:
-                    rank_disp = f"{e.get('team_rank',0)}위/{_total_teams}팀"
+                rank_disp = career_rank_text(e, league_total_teams_by_name(ln))
 
             _cn = _MYV.comp_note(e, _yrows)   # [2026-12-04 ③] 유스에서 온 프로 입단이면 육성 보상금(표시만)
             if _cn:
@@ -1503,7 +1501,7 @@ class RetireWindow(QDialog):
         유효/기회창출/드리블이 떠야 한다"] po_history에 스탯 컬럼이 채워지므로
         _champions_table과 동일한 포지션별 extra_cols 패턴을 쓴다."""
         if not matches:
-            lbl = QLabel("승강 플레이오프 기록 없음"); lbl.setStyleSheet("color:#555;")
+            lbl = QLabel("플레이오프 기록 없음"); lbl.setStyleSheet("color:#555;")
             return lbl
         from constants import position_group
         _pos = p.get("position", "")
@@ -1518,6 +1516,7 @@ class RetireWindow(QDialog):
             extra_cols = ["슈팅", "유효", "기회창출", "드리블"]
         cols = (["연도", "포지션", "우리 팀", "상대", "골", "어시"]
                 + extra_cols + ["평점", "스코어", "결과"])
+        cols.insert(3, "대회")   # [2026-12-22 권역 리그] "MLS컵 1라운드 1차전" 등(그 밖은 승강 PO)
         tbl = self._make_table(len(matches), cols)
         for i, m in enumerate(matches):
             _pac = m.get("pass_acc", 0)
@@ -1552,6 +1551,7 @@ class RetireWindow(QDialog):
                 for _k in range(6, 6 + len(extra_cols)):
                     vals[_k] = "—"
                 vals[6 + len(extra_cols)] = _reason_label
+            vals = [*vals[:3], m.get("competition") or "승강 PO", *vals[3:]]
             for j, v in enumerate(vals):
                 self._set_item(tbl, i, j, v)
         tbl.resizeColumnsToContents()
@@ -1733,7 +1733,7 @@ class RetireWindow(QDialog):
                 # [버그수정] 예전엔 리그명 앞 2글자(예: "K4리그"→"K4")를 국가처럼
                 # 잘못 표시했다 — 실제 국가명 조회로 교체하고, 리그명에도
                 # career_window.py와 동일하게 (n부) 접미사를 붙인다.
-                from game_engine import league_total_teams_by_name
+                from game_engine import league_total_teams_by_name, career_rank_text
                 # [2026-07 재수정, 신민용 리포트: "세리에 A인데 국가가
                 # 브라질로 뜬다"] 리그명만으로 조회하면 이탈리아 세리에 A와
                 # 브라질 세리에 A(브라질레이랑 통칭)처럼 리그명이 같은
@@ -1749,9 +1749,7 @@ class RetireWindow(QDialog):
                 nation = f"{_country_row['flag']} {_country_row['cname']}" if _country_row else "—"
                 lg_disp = f"{lg} ({e.get('tier','')}부)" if lg else "—"
                 if m > 0:
-                    _total_teams = league_total_teams_by_name(lg)
-                    if _total_teams:
-                        rank_disp = f"{e.get('team_rank',0)}위/{_total_teams}팀"
+                    rank_disp = career_rank_text(e, league_total_teams_by_name(lg))
                 salary = fmt_money(e.get("salary",0))
                 # 계약/이적
                 c_yrs = e.get("contract_years",0)
@@ -2254,9 +2252,11 @@ class RetireWindow(QDialog):
 
         # 승강 플레이오프 기록 (경기 단위)
         po_ms2 = _cm2["po_ms"]
-        lines.append(f"▶ 승강 플레이오프 기록  ({len(po_ms2)}경기)")
+        lines.append(f"▶ 플레이오프 기록  ({len(po_ms2)}경기)")
         if po_ms2:
             for pm in po_ms2:
+                if pm.get("competition"):   # [2026-12-22 권역 리그]
+                    pm = dict(pm, opp_name=f"{pm['opp_name']} [{pm['competition']}]")
                 # [2026-08 버그수정] po_history엔 my_played가 없어 벤치를
                 # absence_reason="bench" 문자열로 직접 남긴다 — _ABSENCE_LABEL엔
                 # "bench" 항목이 없어 그대로 두면 영어 원문("bench")이 노출됐다.
@@ -2426,7 +2426,7 @@ class RetireWindow(QDialog):
             p, entries, trophies, awards, intl_trophies, match_rows, absence_events, promos = \
                 self._gather_story_inputs()
 
-            import story_generator
+            from player import story_generator
             story_text = story_generator.generate_story(
                 p, entries, trophies, awards, promos=promos, intl_trophies=intl_trophies,
                 match_rows=match_rows, absence_events=absence_events)

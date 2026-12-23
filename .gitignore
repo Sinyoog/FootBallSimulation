@@ -13,7 +13,7 @@ game.history.db.pre_pk_migration.bak2
 game_mode_state.json
 game_mode_presets.json
 game_mode_teams.json
-
+progress_time.json
 
 # ── 실행 산출물 / 로그 ───────────────────────
 *.log

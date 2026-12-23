@@ -87,7 +87,7 @@ def _snapshot(conn, snap, year, market):
     snap.execute("DELETE FROM snap WHERE year=?", (year,))
     snap.executemany("INSERT INTO snap VALUES(?,?,?,?,?,?,?,?,?)",
                      [(year,) + tuple(r) for r in rows])
-    import manager_ability as mab
+    from manager import manager_ability as mab
     tovr = mab.team_ovr_map(conn)
     order = sorted(tovr, key=lambda t: -tovr[t])
     cur = {r[0]: r[1] or 0 for r in conn.execute(
@@ -105,7 +105,7 @@ def _snapshot(conn, snap, year, market):
                  (year, json.dumps(market, ensure_ascii=False, default=str)))
     # [2026-10 실험 C 관찰] 지난 해(year-1) 대표팀 평가 카운터 + "평가 없이 만료" — 정식 계약이
     # 지난 해 만료(contract_until=year-1)인데 그 해 한 번도 평가받지 않고 아직 재임 중인 건수.
-    import national_manager as _nmm
+    from manager import national_manager as _nmm
     _yb = int(year) - 1
     _o = dict(_nmm.NAT_OBS.get(_yb, {}) or {})
     _ev = set(_o.pop("evaluated_links", []) or [])

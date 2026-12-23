@@ -22,15 +22,16 @@ import bisect   # [2026-09 신설] _find_buy_replacement의 OVR 구간 탐색용
 import itertools   # [2026-11 성능] _snapshot_season_ratings 묶음 행 조립(repeat)
 import contextlib   # [2026-08 최적화] _indexes_off_for_mass_update용
 import economy as _economy   # [2026-09 최적화] 이적료 산정 배치 캐시 begin/end용
-import squad_depth as _SD   # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 이적시장 판매 선택·마지막 보정
-import club_ledger as _CL   # [2026-11-21 클럽 선수단 운영 개편 — 검증용, club_ledger.py 참고]
-import virtual_youth as _VY   # [2026-11-22 1단계 — 가상 유스·공급원 공통 판정(이 모듈 한 곳)]
-import youth_reform as _YR   # [2026-11-25 유스 개편 — constants.VY_REFORM(꺼져 있으면 아무것도 안 함)]
-import youth_supply as _YS   # [2026-11-26 VY_STANDALONE] 신인 대신 유스 데뷔(기본 게임 유스팀)
+from squad import squad_depth as _SD   # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 이적시장 판매 선택·마지막 보정
+from squad import club_ledger as _CL   # [2026-11-21 클럽 선수단 운영 개편 — 검증용, club_ledger.py 참고]
+from youth import virtual_youth as _VY   # [2026-11-22 1단계 — 가상 유스·공급원 공통 판정(이 모듈 한 곳)]
+from youth import youth_reform as _YR   # [2026-11-25 유스 개편 — constants.VY_REFORM(꺼져 있으면 아무것도 안 함)]
+from youth import youth_supply as _YS   # [2026-11-26 VY_STANDALONE] 신인 대신 유스 데뷔(기본 게임 유스팀)
 from database import _squad_ovr_hard_min, _lift_stats_to_ovr
 # [2026-10 병역 시스템 2단계] 군팀·복무 중인 선수는 이적/임대/재계약/스카우팅/
 # 보충 생성/외국인 쿼터 조정/은퇴 대상에서 전부 빠진다(팀이 바뀌는 건 진급·강등뿐).
 from military_service import drop_military_teams as _drop_mil_teams
+from competition.league_regions import full_matches as _lg_full, champion_first as _lg_champ_first   # [2026-12-22 권역 리그]
 from database import (get_conn, calc_ovr, ALL_STATS, KEY_STATS_BY_POS,
                       roll_bench_position)
 # [2026-08 신설, 포메이션 20개 확장 + 스쿼드 적합도 시스템] 모듈 레벨에서
@@ -43,13 +44,13 @@ from constants import FORMATION_SLOTS, FORMATION_REEVAL_PROB, legs_for_team_coun
 # formation_logic은 constants만 import하므로(순환 없음) 모듈 레벨에서
 # 바로 가져다 쓸 수 있다.
 from constants import POSITION_SELL_STRENGTH, POSITION_DEMAND_STRENGTH
-from formation_logic import (_SLOT_TARGET_MAP,
+from squad.formation_logic import (_SLOT_TARGET_MAP,
                              position_sell_weight as _fl_position_sell_weight,
                              position_demand_weight as _fl_position_demand_weight)
 # [2026-10 주포·부포] 부포 공용 모듈(sub_positions.py) — 스위치 OFF·부포 0명이면 전부 무동작.
-from sub_positions import (attach as _subp_attach, my_sub as _subp_my_sub,
+from squad.sub_positions import (attach as _subp_attach, my_sub as _subp_my_sub,
                            active as _subp_active, acquire as _subp_acquire)
-from sub_positions import set_my_sub2 as _set_my_sub2   # [2026-11-25 SUB_POS_V2]
+from squad.sub_positions import set_my_sub2 as _set_my_sub2   # [2026-11-25 SUB_POS_V2]
 
 try:
     import numpy as np
@@ -891,11 +892,15 @@ def run_ai_offseason(year, verbose_log=None, progress_cb=None, my_team_id=None, 
     다음 시즌 겨울 이적시장·다음 오프시즌·다음 게임으로 이전 선수 id가 넘어가지 않게."""
     global _VET_FIT_FORCE_PIDS
     _VET_FIT_FORCE_PIDS = None
+    _ROLE_SCOPE.update(on=True, key=None, val=None)   # [2026-12-22 성능] _load_role_index 재사용 범위(그 주석 참고)
     try:
         return _run_ai_offseason_body(year, verbose_log=verbose_log, progress_cb=progress_cb, my_team_id=my_team_id,
                                       team_goals_for=team_goals_for, skip_season_snapshot=skip_season_snapshot)
     finally:
         _VET_FIT_FORCE_PIDS = None
+        _ROLE_SCOPE.update(on=False, key=None, val=None)
+        from database import role_table_unwatch
+        role_table_unwatch()
 
 
 def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=None, team_goals_for=None,
@@ -1157,7 +1162,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 맞춘다.
     # [2026-09] salary 추가 — 이적시장의 잔류/방출 판단이 "고임금 대비
     # 기여도"를 보려면 필요하다(_transfer_market의 sal_pct 주석 참고).
-    import vet_cleanup as _VC
+    from squad import vet_cleanup as _VC
     _VC.pre_market(c, year, my_team_id)   # [2026-11-28 ③ 노장 정리 R1 — 2026-11-29 채택·기본 동작] 33세+ 만료 재계약 판정 — 이적시장 앞(아래 재조회 전)
     shared_ai_rows = c.execute(
         "SELECT id, team_id, position, age, name, ovr, nationality, quota_local_country, "
@@ -1203,7 +1208,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 기준(potential_ovr 격차 vs 현재 OVR 격차)이 달라 완전히 분리된
     # 함수·별도 호출로 둔다(하나로 합치면 두 기준이 서로의 후보 풀을
     # 오염시킬 위험이 있다).
-    import youth_paths as _YP
+    from youth import youth_paths as _YP
     _YP.run_own_callup(c, year)   # [2026-11-28 ③ · 2026-11-29 채택(기본 동작, 17~23세)] 자기 유스 조기 콜업 — 외부 유스 영입(아래 스카우팅)보다 먼저
     potential_scouted = _prestige_potential_scouting(c, year)
     # [2026-09 이동] 임대 복귀(_process_loan_returns)는 이적시장 앞(은퇴 처리
@@ -1213,7 +1218,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 만료된 선수를 재계약 처리한다 — _transfer_market 이후에 호출해야
     # "이번 시즌에 실제로 안 팔린 선수만" 대상이 된다.
     renewed = _process_contract_renewals(c, year)
-    import vet_cleanup as _VC
+    from squad import vet_cleanup as _VC
     _VC.post_market(c, year)   # [2026-11-28 ③ 노장 정리 R2·R3 — 2026-11-29 채택·기본 동작] 거절 선수 결과(이적 기록명·35세+ 은퇴 1:1 대체·33~34세 1년 연장)
     _ta3b0 = _time_perf.perf_counter()
     # [2026-08 신설, 신민용 리포트: "이적으로 인한 스쿼드 인원 불균형을
@@ -1230,17 +1235,17 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     if QUOTA_SALE_MODE:
         _quota_sale_cleanup(c, year)   # [2026-10] 외국인 정원 정리(매각→임대→보류) — 스쿼드 보충 앞
     if getattr(_C_youth_age, "VY_LADDER_PROMO", False):
-        import youth_ladder as _YL
+        from youth import youth_ladder as _YL
         _YL.run_ladder(c, year)   # [2026-11-28 ③] 유스 사다리 내부 승격(B→1군, C→B, 유스→산하팀) — 일반 이적시장 뒤
     if _youth_on():
         # [2026-10 유스 시스템] 산하팀 연령 초과 정리 → 최소 인원까지 신인 충원(스쿼드 규모 정리 앞)
         _YOUTH_CTX["aff"] = None
         _affiliate_intake(c, year, _affiliate_age_cleanup(c, year))
         if getattr(_C_youth_age, "AFF_GK_FIRST", False):
-            import youth_paths as _YP
+            from youth import youth_paths as _YP
             _YP.aff_gk_fill(c, year)   # [2026-11-28 ③] 산하팀 GK 먼저(GK 2명 한 시즌 허용 정책 유지)
     if _VY.v3():
-        import youth_market as _YM
+        from youth import youth_market as _YM
         _YM.run(c, year)   # [2026-11-26 S5] 유스 진로 시장(VY_V3_MARKET) — 24세 정리·인원 보충 앞
     if _VY.active():
         _VY.cleanup(c, year)   # [2026-11-22 1단계] 24세 이상 미승격 가상 유스 정리(실제 유스 나이 정리와 같은 단계) [2026-11-26] 단독 모드도
@@ -1262,7 +1267,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
             print(f"[VY-REFORM] 유예 끝 정리 실패(계속 진행): {_e_yr2}\n{_tb_yr2.format_exc()}")
     topped_up, forced_out = _rebalance_squad_sizes(c, year)
     if getattr(_C_youth_age, "VY_SA_CAREER_MKT", False):
-        import youth_career as _YC
+        from youth import youth_career as _YC
         _YC.run(c, year)   # [2026-11-28 재설계] V2 성인 진로 시장 — 1차 인원 보충 뒤 남은 빈자리만, 못 찾은 보류 선수는 즉시 정리
     _ta3b = _time_perf.perf_counter()
     # [2026-09 신설, 신민용 요청: "선수의 한계치를 국가별로 최대 2명으로
@@ -1308,7 +1313,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     if getattr(_C_youth_age, "VY_9B_PLACE", False):
         _VY.career_place_9b(_VY._cur(c), year)   # [2026-12-20 유스 우선 공급 9-B] 19~23세 진로 배치 — 인원 보충(2차) 뒤·exit95 앞
     if getattr(_C_youth_age, "VY_EXIT95", False):
-        import youth_paths as _YP
+        from youth import youth_paths as _YP
         _YP.run_exit95(c, year)   # [2026-12-01 실험] 95+ 유스 외부 진출 — B2 선발(1·2차 인원 보충)·전 세계 외국인 정원 보정이 모두 끝난 뒤
     # [2026-10 신민용 확정] 해외 구단 미필 한국 선수 계약은 30세 시즌까지 — 이번 오프시즌 이적·재계약·
     # 보충이 다 끝난 뒤 한 번에 맞춘다(나이는 이미 새 시즌 나이).
@@ -1357,20 +1362,31 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 아래 _shuffle_formations에서 자기 성향대로 포메이션을 다시 고르고,
     # 그 결과가 다시 선수 기용(_select_lineup)까지 이어진다.
     try:
+        # [2026-12-23] 구간별 시간 — 시작할 때도 한 줄 남긴다(오래 걸리면 로그의 마지막 줄이 지금 하는 일이다)
+        _mt = [_time_perf.perf_counter()]
+
+        def _mgr_lap(done, nxt):
+            _now = _time_perf.perf_counter()
+            _perf_log("[PERF-MANAGER] %d년 %s%s" % (year, "%s %.1f초" % (done, _now - _mt[0]) if done else "",
+                                                   (" → " if done else "") + nxt + " 시작" if nxt else ""))
+            _mt[0] = _now
+        _mgr_lap("", "감독 시장")
         _mgr_changed = _manager_turnover(c, year)
+        _mgr_lap("감독 시장", "구단주 선임")
         # [2026-10 구단 구매] 구단주가 예약한 감독 선임 — 기존 감독의 이번 시즌 평가가 끝난 직후 적용
         # (club_owner 머리 주석). 예약이 없으면 빈 집합.
         try:
-            import club_owner as _cowner
+            from club import club_owner as _cowner
             _own_changed = _cowner.apply_owner_appointments(c, year)
             if _own_changed:     # 없으면 _mgr_changed를 그대로 둔다(순서까지 예전과 동일)
                 _mgr_changed = set(_mgr_changed or ()) | _own_changed
         except Exception as _e:
             print(f"[구단주] 감독 선임 적용 실패(계속 진행): {_e}")
+        _mgr_lap("구단주 선임", "수석코치")
         # [2026-12 수석코치 2단계] 감독 시장·구단주 선임이 끝난 뒤 수석 정리(감독이 된 수석 재임 닫기 ·
         # 동행/유지/교체 · 은퇴 · 빈 자리 충원). 꺼져 있으면 아무것도 안 한다. 포메이션과는 무관.
         try:
-            import assistant_coach as _AC
+            from manager import assistant_coach as _AC
             if _AC.enabled():
                 _ac_st = _AC.offseason_pass(c, year)
                 try:
@@ -1379,10 +1395,11 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
                     pass
         except Exception as _e:
             print(f"[수석코치] 연도 전환 처리 실패(계속 진행): {_e}")
+        _mgr_lap("수석코치", "유스 감독")
         # [2026-12-18 유스 감독 1단계] 수석 정리 뒤 유스 감독 정리(직함 승급·떠남·은퇴·내부 승급·충원).
         # 1군 감독·수석 시장과는 사람이 섞이지 않는다(youth_coach 머리 주석).
         try:
-            import youth_coach as _YC
+            from youth import youth_coach as _YC
             if _YC.enabled():
                 import time as _yc_time
                 _yc_t0 = _yc_time.perf_counter()
@@ -1832,11 +1849,18 @@ def _age_and_progress(c):
 #   · 중간에 무슨 일이 생겨도 인덱스가 사라진 채로 남지 않도록 finally로
 #     반드시 복구한다.
 #   · 인덱스는 순수 성능용이라 이 처리로 게임 데이터·결과는 전혀 달라지지 않는다.
+#   · [2026-12-22 성능] 고칠 선수가 _MASS_UPDATE_MIN명 미만이면 인덱스를 내리지 않는다 — 유스 성장 예측(virtual_youth.
+#     _v3_project)이 수백~2천 명을 고칠 때마다 35만 행짜리 인덱스 3개를 지웠다 다시 만들었다(한 해 6번, 약 6초).
+#     실측 손익 분기는 약 8만 명(2천 명 갱신: 인덱스 둔 채 0.03초 / 재생성 0.62초).
 _MASS_UPDATE_COLS = ("ovr", "age") + tuple(ALL_STATS)
+_MASS_UPDATE_MIN = 20000
 
 
 @contextlib.contextmanager
-def _indexes_off_for_mass_update(c):
+def _indexes_off_for_mass_update(c, n_rows):
+    if n_rows < _MASS_UPDATE_MIN:
+        yield
+        return
     dropped = []
     try:
         for r in c.execute(
@@ -2207,7 +2231,7 @@ def _age_and_progress_np(c, rows, team_cap, orphan_fallback):
     _npf_t1 = _time_npf.perf_counter()
 
     set_clause = ", ".join(f"{s}=?" for s in ALL_STATS)
-    with _indexes_off_for_mass_update(c):
+    with _indexes_off_for_mass_update(c, len(updates)):
         c.executemany(
             f"UPDATE ai_players SET age=?, {set_clause}, ovr=?, peak_ovr=? WHERE id=?",
             updates)
@@ -2366,7 +2390,7 @@ def _age_and_progress_py(c, rows, team_cap, orphan_fallback):
         updates.append((new_age, *vals, new_ovr, peak_ovr_val, pid))
 
     set_clause = ", ".join(f"{s}=?" for s in ALL_STATS)
-    with _indexes_off_for_mass_update(c):
+    with _indexes_off_for_mass_update(c, len(updates)):
         c.executemany(
             f"UPDATE ai_players SET age=?, {set_clause}, ovr=?, peak_ovr=? WHERE id=?",
             updates)
@@ -2889,7 +2913,7 @@ def _process_contract_renewals(c, year):
         "SELECT id, name, position, age, ovr, team_id, salary FROM ai_players "
         "WHERE contract_end_year <= ? AND contract_end_year > 0 "
         "AND on_loan_from_team_id = 0", (year,)).fetchall()
-    import vet_cleanup as _VC
+    from squad import vet_cleanup as _VC
     _vc_done = _VC.decided(year)
     if _vc_done:
         rows = [r for r in rows if r["id"] not in _vc_done]   # [2026-11-28 ③ 노장 정리] 시장 앞에서 이미 판정
@@ -3556,6 +3580,24 @@ def _build_foreign_quota_gate(c):
     return foreign_now, can_take, note_swap
 
 
+def _gk_role_blocked(target, my_gks, src_gks, gk_ovr):
+    """[2026-12-23 GK 역할 규칙 — constants.GK_SCOUT_SUCC_AGE 주석] 명문팀 스카우팅 GK 영입을 막을지. 필드면 항상 False.
+    my_gks·src_gks = 사는 팀·후보 소속팀의 현재 GK {선수 id: 나이}, gk_ovr = {선수 id: OVR}. 난수를 쓰지 않는다.
+    OVR이 같은 공동 1위면: 우리 주전은 어린 쪽(이미 후계자가 있는 셈), 후보는 1번 GK로 본다."""
+    if target["position"] != "GK":
+        return False
+    pid, ovr = target["id"], target["ovr"] or 0
+    mine = [(gk_ovr.get(i, 0), -(a or 0)) for i, a in my_gks.items() if i != pid]
+    if not mine:
+        return False
+    top_ovr, _neg_age = max(mine)
+    if ovr > top_ovr:
+        return False          # 우리 주전보다 낫다
+    if -_neg_age >= _CyY.GK_SCOUT_SUCC_AGE and (target["age"] or 0) <= -_neg_age - _CyY.GK_SCOUT_SUCC_GAP:
+        return False          # 후계자
+    return not any(gk_ovr.get(i, 0) > ovr for i in src_gks if i != pid)   # 자기 팀 2·3번이면 허용, 1번이면 차단
+
+
 def _prestige_scouting(c, year):
     """[2026-09 신설, 신민용 요청: "유럽 1부리그 팀들, 특히 3급은 압도적인
     선수를, 2급/1급은 상대적으로 덜한 선수를 영입하려 해야 한다 — 토트넘은
@@ -3688,6 +3730,7 @@ def _prestige_scouting(c, year):
         for _p0 in _ps0:
             if _p0["position"] == "GK":
                 _sc_gk.setdefault(_t0, {})[_p0["id"]] = _p0["age"]
+    _sc_gk_ovr = {_p0["id"]: _p0["ovr"] or 0 for _p0 in rows if _p0["position"] == "GK"}   # [2026-12-23 GK 역할 규칙]
     for tid, level in prestige_clubs:
         squad = team_players.get(tid, [])
         if not squad:
@@ -3822,10 +3865,20 @@ def _prestige_scouting(c, year):
                         or (_swap_ok and (_ye is None or _lg_sc.departure(tid, weak["id"], Y=_xe) is not None))):
                     _CL.LOG["scout_cancel"] += 1
                     continue
+                if _gk_role_blocked(target, _sc_gk.get(tid, {}), _sc_gk.get(target["team_id"], {}), _sc_gk_ovr):
+                    # [2026-12-23 GK 역할 규칙] 막아도 성사 때와 같은 난수 2회(아래 계약 만료연도 두 번)를 쓴다
+                    random.randint(3, 5)
+                    random.randint(3, 5)
+                    continue
                 _lg_sc.move(target["id"], target["team_id"], tid)
                 if _swap_ok:
                     _lg_sc.move(weak["id"], tid, target["team_id"])
                 _CL.LOG["scout_ok"] += 1
+            elif _gk_role_blocked(target, _sc_gk.get(tid, {}), _sc_gk.get(target["team_id"], {}), _sc_gk_ovr):
+                # [2026-12-23 GK 역할 규칙] 막아도 성사 때와 같은 난수 2회(아래 계약 만료연도 두 번)를 쓴다
+                random.randint(3, 5)
+                random.randint(3, 5)
+                continue
             used_ids.add(target["id"])
             if _swap_ok:
                 used_ids.add(weak["id"])
@@ -3950,7 +4003,7 @@ def _prestige_potential_scouting(c, year):
     _dg_sc, _aff_sc = None, {}
     if _sy:
         # [2026-11-28 ③ VY_SCOUT_YOUTH] 열린 유스팀 선수도 원석 후보 — 맞교환 없이 빈자리만, 목적지 경쟁력 D
-        import youth_paths as _YP_sc
+        from youth import youth_paths as _YP_sc
         _vy_closed = _VY.sa_closed(c)
         for _vt, _vpar in c.execute("SELECT id, parent_team_id FROM teams WHERE classification_status=?",
                                     (_VY.STATUS,)).fetchall():
@@ -4591,6 +4644,42 @@ class _VetForceSkip(Exception):
     """[2026-11-28 ③ 노장 정리 R3] _retire_and_replace(force_ids=…) 호출에서 병역 은퇴 판정 블록을 건너뛰는 신호."""
 
 
+def _gk_repl_as_topup(pid, year, tid, grade, tier, cname, continent, tname, plvl, rng_lohi, nat, age, growth_cap,
+                      floor_on):
+    """[2026-12-23 채택 — constants.GK_PRESTIGE_STAR_EXPOSURE 주석] 명문팀 GK 은퇴 대체 신인의 (능력치, OVR, 잠재력)을 인원 보충
+    신인(_gen_topup_rows)과 같은 기준으로 만든다. 국적·나이·잠재력 하한 여부(floor_on)는 이미 정해진 값을 그대로 받는다.
+    전역 난수 상태를 저장해 두고 (은퇴자 id, 연도) 별도 시드로 뽑은 뒤 되돌린다 — 뒤이은 신인·이적의 난수 순서가 안 바뀐다."""
+    import zlib as _zl_gt
+    from database import split_star_prob_by_position as _split_gt, roll_potential_ovr as _roll_gt
+    _st = random.getstate()
+    _ctx = dict(_FOREIGN_FLOOR_CTX)          # 계측용 카운터 — 원래 추첨에서 이미 셌다
+    try:
+        random.seed(_zl_gt.crc32(f"gktopup:{pid}:{year}".encode("utf-8")) & 0xFFFFFFFF)
+        lo, hi = rng_lohi
+        target = random.randint(lo, max(lo, (lo + hi) // 2))
+        # [constants.GK_PRESTIGE_STAR_EXPOSURE] 명문팀 스타 확률을 쓸 신인인지 — 전용 난수(같은 접미사의
+        # crc32끼리는 서로 얽혀 있어 하한 판정 gkfloor와 독립이 되도록 문자열 시드 Random을 쓴다)
+        _star_lv = plvl if random.Random(f"gkstar:{pid}:{year}").random() < _CyY.GK_PRESTIGE_STAR_EXPOSURE else 0
+        pw, pe = _split_gt(*_prestige_star_prob(grade, _star_lv), "GK", "bench")
+        u = random.random()
+        kind = "worldclass" if u < pw else "elite" if u < pw + pe else None
+        scaled = max(_youth_target_scale(target, age),
+                     lo - ({3: 1, 2: 2, 1: 3}.get(plvl, 4) + {"SS": 0, "S": 0}.get(grade, 2)))
+        stats = _gen_stats("GK", scaled)
+        ovr = calc_ovr("GK", stats)
+        lhm, phm = _squad_ovr_hard_min(cname, tier, tname)
+        if lhm is not None:
+            stats, ovr = _lift_stats_to_ovr("GK", stats, ovr, max(lhm, (phm or 0) * (scaled / target if target else 1.0)))
+        stats, ovr, t2, _age = _apply_foreign_adult(tid, grade, tier, cname, continent, tname, "GK", nat, target, age,
+                                                    stats, ovr, star_kind=kind)
+        pot = max(ovr, (min(99, int(round(t2))) if floor_on else 0), _roll_gt(growth_cap, kind))
+        return stats, ovr, pot
+    finally:
+        _FOREIGN_FLOOR_CTX.clear()
+        _FOREIGN_FLOOR_CTX.update(_ctx)
+        random.setstate(_st)
+
+
 def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
     """고령 선수 은퇴 → 같은 팀·같은 포지션에 신인 영입.
     [버그수정] 신인 목표 OVR을 team_avg 기반 → 리그 등급/tier OVR_RANGES 기반으로 변경.
@@ -4854,6 +4943,8 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
             "SELECT id FROM ai_players WHERE military_retire_pending=1 AND military_status!=?",
             (_MSS_RT,)).fetchall()}
         _mil_flag = []
+        from family.core import family_player_ids as _fam_ids_m, retire_mult as _fam_mult_m
+        _fam_m = _fam_ids_m(c)
         for row in c.execute(
                 "SELECT id, age, ovr, position, military_pre_team_id FROM ai_players "
                 "WHERE military_status=? AND COALESCE(military_retire_pending,0)=0", (_MSS_RT,)).fetchall():
@@ -4865,6 +4956,8 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
                 _sa, row[2], row[3], category=(_ti[7] if _ti else "mid"), intl_factor=1.0,
                 relative_mult=(_relative_ovr_retire_mult(row[2], _ti[0], _ti[1], _ti[3], _ti[8])
                                if _ti else 1.0)) * _MIL_RT_MULT
+            if row[0] in _fam_m:   # [2026-12-22 신민용 요청]
+                _p_mil *= _fam_mult_m(_sa)
             if _p_mil > 0 and random.random() < _p_mil:
                 _mil_flag.append((row[0],))
         if _mil_flag:
@@ -4878,6 +4971,15 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
         print(f"[MILITARY] 복무 중 은퇴 처리 건너뜀: {_e_mrt}", flush=True)
         _mil_retire_now = set()
 
+    from family.core import family_player_ids as _fam_ids_f, retire_mult as _fam_rt_mult
+    # [2026-12-22 신민용 확정] 30세 미만 은퇴 추첨에 자기 리그 또래 안의 실력 순위를 반영(retire_rules 주석)
+    from squad import retire_rules as _RR
+    _rr_ranks = None if force_ids is not None else _RR.Ranks(
+        (team_info[_r["team_id"]][3], team_info[_r["team_id"]][1], _r["age"], _r["ovr"], _r["potential_ovr"])
+        for _r in rows if _r["team_id"] in team_info)
+    from club import owner_talks as _own_talks
+    _own_signed = _own_talks.signed_players(c)   # [2026-12-22] 구단주와 감독 계약을 맺은 선수 — 확률 1(없으면 빈 집합, 난수 소비 그대로)
+    _fam_rt = _fam_ids_f(c)   # [2026-12-22 신민용 요청] 가족 선수의 이른 은퇴 막기(나이 기준은 family.core.retire_mult)
     # [2026-11-21 클럽 선수단 운영 개편] full 모드 장부 — 은퇴자 제거·대체 신인 칸(B2)·대체 영입의 판매 판정
     _lg_rr = _CL.Ledger(c, year) if _CL.full() else None
     for r in rows:
@@ -4915,7 +5017,11 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
             _rsf2 = _league_shortfall(r["ovr"], _tinfo_r[0], _tinfo_r[1], _tinfo_r[3])
             if _rsf2 > 0.0:
                 p_retire = min(1.0, p_retire * _interp_pts(_SHORTFALL_RETIRE_PTS, _rsf2))
-        if r["id"] in _mil_retire_now or force_ids is not None:
+        if _rr_ranks is not None and age < _RR.YOUNG_AGE and _tinfo_r:
+            p_retire *= _RR.young_mult(_rr_ranks.pct(_tinfo_r[3], _tinfo_r[1], age, r["ovr"], r["potential_ovr"]))
+        if r["id"] in _fam_rt:
+            p_retire *= _fam_rt_mult(age)
+        if r["id"] in _mil_retire_now or force_ids is not None or r["id"] in _own_signed:
             p_retire = 1.0
         if p_retire <= 0 or random.random() >= p_retire:
             continue
@@ -5384,6 +5490,11 @@ def _retire_and_replace(c, year, ai_rows=None, force_ids=None):
                                                               star_kind=_new_star_kind)
         if _ff_t != target or new_ovr > _new_potential_ovr:
             _new_potential_ovr = max(_new_potential_ovr, new_ovr, (min(99, int(round(_ff_t))) if _floor_on else 0))
+        if (_rpos == "GK" and tier == 1 and grade in ("SS", "S") and _plvl >= 1 and ovr_rng):
+            # [2026-12-23 채택, constants.GK_PRESTIGE_STAR_EXPOSURE 주석] 능력치·잠재력만 보충 신인 기준으로 다시
+            stats, new_ovr, _new_potential_ovr = _gk_repl_as_topup(
+                r["id"], year, r["team_id"], grade, tier, cname, continent, _tname, _plvl,
+                (lo, hi), new_nat, new_age, _new_growth_cap, _floor_on)
         foreign_count_by_team[tid] = cur_foreign
         name = ""      # [2026-09] AI 실명 폐지 — _build_name_cache 주석 참고
         # [2026-08 버그수정, 신민용 리포트: "AI5가 은퇴하면 AI5가 다시
@@ -5954,7 +6065,7 @@ def _vf_threshold(pos, roster, formation, exclude_ids=()):
     순으로 세워, 자리 수 번째 선수를 넘어야 그 자리에 든다(동점은 기존 선수 우선). 그룹 인원이 자리 수보다
     적으면 빈 자리라 통과. [1시즌 검증에서 확인: 저장된 역할(role_i)은 시즌 중 이동·신인 생성 뒤라 낡아서,
     역할로 주전을 세면 실제 순위보다 느슨하게 통과했다 — 기존 주전에게 밀려 대기·전력외가 된 경우의 원인]"""
-    from formation_logic import role_age_penalty as _rap
+    from squad.formation_logic import role_age_penalty as _rap
     groups, n_slots = _vf_groups(pos, formation)
     if n_slots <= 0:
         return None
@@ -5986,7 +6097,7 @@ def _vet_fit_ok(age, ovr, pos, roster, formation, exclude_ids=(), min_age=None):
     formation: 포메이션 이름 또는 최종 포메이션 후보 묶음(_FormCands) — 묶음이면 가장 불리한 후보 기준."""
     if (age or 0) < (_VET_FIT_AGE if min_age is None else min_age):
         return True
-    from formation_logic import role_age_penalty as _rap
+    from squad.formation_logic import role_age_penalty as _rap
     roster = list(roster)
     th = _vf_threshold_multi(pos, roster, formation, exclude_ids)
     return th is not None and (ovr or 0) - _rap(age) > th
@@ -6054,11 +6165,32 @@ class _VetFitDB:
         th = self._th.get(key, 0.5)
         if th == 0.5:
             th = self._th[key] = _vf_threshold_multi(pos, ros, forms)
-        from formation_logic import role_age_penalty as _rap
+        from squad.formation_logic import role_age_penalty as _rap
         return th is not None and (ovr or 0) - _rap(age) > th
 
 
+# [2026-12-22 성능] 오프시즌 한 번 안에서 같은 해 역할 표(27만 행)를 12번 다시 읽었다. run_ai_offseason 안에서만, 역할 표가
+# 그대로이고 뒤에서 저장하는 기록까지 전부 끝난 상태(database.role_table_state)일 때만 직전 결과를 다시 쓴다.
+# 호출부는 이 dict를 읽기만 한다(.get) — 고치는 코드를 새로 넣지 말 것.
+_ROLE_SCOPE = {"on": False, "key": None, "val": None}
+
+
 def _load_role_index(c, year):
+    if not _ROLE_SCOPE["on"]:
+        return _load_role_index_query(c, year)
+    from database import role_table_state
+    st = role_table_state()
+    if st is not None and _ROLE_SCOPE["val"] is not None and _ROLE_SCOPE["key"] == (year, st):
+        return _ROLE_SCOPE["val"]
+    out = _load_role_index_query(c, year)
+    if st is not None and out and role_table_state() == st:   # 읽는 동안에도 안 바뀌었을 때만 기억한다
+        _ROLE_SCOPE["key"], _ROLE_SCOPE["val"] = (year, st), out
+    else:
+        _ROLE_SCOPE["key"] = _ROLE_SCOPE["val"] = None
+    return out
+
+
+def _load_role_index_query(c, year):
     """{player_id: 역할인덱스} — hist.ai_player_position_history에서 **읽기만**
     한다(새로 계산하지 않는다).
 
@@ -6404,7 +6536,7 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
     # 안 뜬다/떠도 하반기 팀이랑 똑같이 뜬다"] 아래 mover 처리 루프에서
     # is_mid_season일 때만 이적 나가기 직전 역할을 계산하는 데 쓴다 —
     # 루프 안에서 매번 import하지 않도록 함수 시작에서 한 번만 가져온다.
-    from formation_logic import compute_squad_roles
+    from squad.formation_logic import compute_squad_roles
 
     # [2026-08 계측 추가, 신민용 리포트: "이적시장 0.92s가 어디서 쓰이는지
     # 쪼개보자"] 아직 로직은 그대로 두고 구간별 시간만 찍는다 —
@@ -7106,6 +7238,7 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
     # 값에 들어가므로 시즌을 넘겨 재사용하면 안 된다.
     # 실측 히트율: 이적료 34.4% / 연봉 22.9%.
     _fee_cache: dict = {}
+    _fee_memo: dict = {}   # [2026-12-22 성능] 이적료 중 선수 개인과 무관한 부분(economy.estimate_transfer_fee _memo) — 이번 시장만
     _salary_cache: dict = {}
 
     def _lg_newbie(S, X, dep, lk="sale_newbie", quota_chk=False):
@@ -7477,7 +7610,7 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
     _chain_on = (_LGM is not None and _LGM._stage1 and bool(getattr(_C_youth_age, "CLUB_CHAIN_V1", False)))
     _VC_tm = None   # [2026-11-28 ③ 노장 정리 R2] 오프시즌 이적시장에서만 — 거절 선수 추가 시도
     if not is_mid_season:
-        import vet_cleanup as _VC_tm
+        from squad import vet_cleanup as _VC_tm
     _VC_TRIES = int(getattr(_C_youth_age, "VET_FA_TRIES", 3))
 
     for lid, tids in by_league.items():
@@ -7877,7 +8010,8 @@ def _transfer_market(c, year, ai_rows=None, verbose_log=None, my_team_id=None,
                                 _fee2 = estimate_transfer_fee(_dst_grade2, _dst_tier2, _p_ovr2,
                                                                country=_dst_cname2,
                                                                position=p_entry.get("position"),
-                                                               year=year, player_id=_pid_of(p_entry)) or 0
+                                                               year=year, player_id=_pid_of(p_entry),
+                                                               _memo=_fee_memo) or 0
                                 _fee_cache[_fk] = _fee2
                             if _is_loan:
                                 # [2026-09 수정, 신민용 확정: "임대는 이적료
@@ -8759,7 +8893,7 @@ def _upward_transfer_pull(c, year):
     _n_stage_moved = 0
     _dg_up = None
     if getattr(_C_youth_age, "UPWARD_DEST_GATE", False):
-        import youth_paths as _YP_up
+        from youth import youth_paths as _YP_up
         _dg_up = _YP_up.DGate(c)   # [2026-11-28 ③] 목적지 경쟁력 D(받을 팀 자체 기준)
     _lg_up = None
     if _CL.full():   # [2026-11-21] 판매 판정(공통 수요 장부) — 바로 앞 여름 시장 장부를 이어 쓴다
@@ -9100,7 +9234,7 @@ import functools as _functools_v31
 @_functools_v31.lru_cache(maxsize=None)
 def _v31_team_target_vec(formation, n):
     """팀 목표 벡터(_SLOT_POS_ORDER 순서, ST 칸 = FW 목표) — 표 인덱스 범위로 자른다."""
-    from squad_targets import position_targets
+    from squad.squad_targets import position_targets
     t = position_targets(formation or "4-4-2", n)
     return tuple(min(_V31_TGT_MAX, max(0, t.get(k, 0))) for k in _V31_TGT_KEYS)
 
@@ -9278,17 +9412,55 @@ def _vf_roster(team_players, tid):
             for p in team_players.get(tid, ())]
 
 
+def _vf_beats(eff, pos, players, formation, rap):
+    """실질 경쟁력 eff가 그 포메이션의 기준값(_vf_threshold)을 넘는가 — 식은 _vf_threshold와 같고, 팀 선수 dict를
+    묶음으로 옮기지 않고 바로 읽는다. rap: {나이: role_age_penalty(나이)} — 같은 이적시장 안에서 재사용."""
+    groups, n_slots = _vf_groups(pos, formation)
+    if n_slots <= 0:
+        return False
+    effs = []
+    for p in players:
+        ppos = p["position"]
+        if _VF_GROUP.get(ppos, ppos) in groups:
+            a = p.get("age")
+            r = rap.get(a)
+            if r is None:
+                from squad.formation_logic import role_age_penalty as _rap
+                r = rap[a] = _rap(a)
+            effs.append((p["ovr"] or 0) - r)
+    if len(effs) < n_slots:
+        return eff > -1e9
+    effs.sort(reverse=True)
+    return eff > effs[n_slots - 1]
+
+
 def _vf_pick_fit_dst(mover, cands, weights, team_players, vet_fit):
-    """[2026-11 규칙 1] 가중 추첨으로 고른 팀이 _vet_fit_ok를 통과할 때까지, 떨어진 후보를 빼고 다시 뽑는다."""
+    """[2026-11 규칙 1] 가중 추첨으로 고른 팀이 _vet_fit_ok를 통과할 때까지, 떨어진 후보를 빼고 다시 뽑는다.
+    [2026-12-22 성능 — 결과 동일] 규칙 1은 "최종 포메이션 후보 **전부**에서 주전"이고 그 후보에는 현재 포메이션이 항상
+    들어 있다(formation_candidate_set). 그래서 현재 포메이션부터 보고, 거기서 주전이 못 되면 나머지를 볼 필요 없이
+    탈락이 확정된다(실측 97%). 통과하면 예전처럼 후보 전부를 본다. 추첨 순서·난수 소비는 그대로다.
+    포메이션 후보는 "그 팀을 처음 판정한 순간의 로스터"로 정해지므로, 그 로스터를 fc.note로 적어 두고 후보 계산만
+    실제로 필요할 때로 미룬다(_FormCands 주석)."""
     cl, wl = list(cands), list(weights)
     fc = vet_fit["fc"]
+    rap = fc.rap
+    age, pos, pid = mover.get("age"), mover["position"], mover.get("id")
+    r = rap.get(age)
+    if r is None:
+        from squad.formation_logic import role_age_penalty as _rap
+        r = rap[age] = _rap(age)
+    eff = (mover["ovr"] or 0) - r
     while cl:
         ws = sum(wl)
         k = random.randrange(len(cl)) if ws <= 0 else random.choices(range(len(cl)), weights=wl, k=1)[0]
         t = cl[k]
-        ros = _vf_roster(team_players, t)
-        if _vet_fit_ok(mover.get("age"), mover["ovr"], mover["position"], ros, fc.get(t, ros),
-                       min_age=_vf_age(t, mover.get("id"))):
+        players = team_players.get(t, ())
+        fc.note(t, players)
+        if (age or 0) < _vf_age(t, pid):
+            return t
+        cur = fc.current(t)
+        if (_vf_beats(eff, pos, players, cur, rap)
+                and all(f == cur or _vf_beats(eff, pos, players, f, rap) for f in fc.get(t, None))):
             return t
         cl.pop(k)
         wl.pop(k)
@@ -10005,137 +10177,87 @@ def _do_one_transfer_cached(src, dst_pool_tids, team_players, team_avg, year, pr
         _vet_cap_on = _mpeak >= _VET_ROUTE_HIGH_PEAK
         _vcnt = vet_route["cnt"]
         _vcap = vet_route["cap"]
-    if _apply_age_penalty:
+    # [2026-12-22 성능 — 결과 동일] 후보 풀·선수 OVR(·상한 특례)이 같으면 안 바뀌는 부분을 팀마다 한 번만 계산해 둔다:
+    # 리그 상한·하한 하드 제외, 실력 차 배율(_g), 상한 초과 배율(_cf), 하한 미달 배율(_ff). 시장이 도는 동안 바뀌는 값
+    # (팀 인원·외국인 수·포지션 인원·산하팀 자리·겨울 정원)은 예전처럼 매번 새로 본다. 곱하는 순서도 예전과 같아 가중치가
+    # 비트까지 같다. pool_cache는 이적시장 한 번 동안만 쓰는 dict라 다음 시장으로 넘어가지 않는다.
+    _ek = (id(dst_pool_tids), mover_ovr, _ceil_shift)
+    _ent = pool_cache.get(_ek) if pool_cache is not None else None
+    if _ent is None or _ent[0] is not _meta:
+        _rows = []
         for t, _avg, _den, _top, _ceil, _cty, _qhi, _flr in zip(
-                dst_pool_tids, _avgs, _dens, _tops, _ceils, _countries, _quota_his,
-                _floors):
-            if t == src:
-                continue
-            if size_cap is not None and len(team_players.get(t, ())) + (t == size_extra_tid) >= size_cap:
-                continue   # [2026-11-02 SQUAD_MAX_26] 겨울 이적시장 — 정원 찬 팀은 목적지 아님
-            if _flr is not None and (_flr - mover_ovr) > _DST_FLOOR_HARD_EXCLUDE:
-                # [2026-09 신설] 목적지 리그 설계 하한에 크게 못 미치는 선수는
-                # 후보에서 제외 — _DST_FLOOR_* 정의부 주석 참고.
-                continue
-            if _ceil is not None and (mover_ovr - _ceil - _ceil_shift) > _DST_CEIL_HARD_EXCLUDE:
-                # [2026-09 신설] 초과분이 크면 size_weight(스쿼드 부족팀
-                # 가중치)가 아무리 커도 못 이기게, 애초에 후보에서 제외한다
-                # (위 _DST_CEIL_HARD_EXCLUDE 정의부 주석 — 실측으로 확인한
-                # 실패 사례 참고).
-                continue
-            # [2026-09 신설, 외국인 쿼터 예방] 이 선수가 목적지 팀 기준
-            # 외국인(국적≠목적지 나라)이고, 그 팀이 이미 상한(quota_hi)에
-            # 도달했으면 후보에서 아예 뺀다 — 자국 선수 영입이나 쿼터
-            # 여유가 있는 팀은 전혀 영향 없다.
-            # [2026-09 수정] _cty != _mover_qlc(자국 등록 전환자는 면제)
-            # 예외를 뺀다 — 면제해두면 전환자가 상한 찬 팀으로 자유롭게
-            # 옮겨다니며 진짜 외국인 수를 다시 불린다(위 집계 수정과
-            # 같은 이유). 등록 신분과 무관하게 "국적이 다르면 한 자리".
-            if (_vet_cap_on and _cty != _mover_nat
-                    and _vcnt.get(t, 0) >= _vcap.get(t, 99)):
-                continue
-            if (_quota_check_on and _qhi is not None and _cty and _cty != _mover_nat
-                    and foreign_count_by_tid[t] >= _qhi):
-                continue
-            if (_eu_vet and _cty and _cty != _vf_src_cty and _cty != _mover_nat
-                    and _vf_cont.get(_cty) != "유럽" and _cty not in _VET_OK_COUNTRIES):
-                continue   # [2026-11 규칙 3] 유럽 베테랑의 연고 없는 유럽 밖 이동 금지
-            if _y_old and t in _y_aff and (_y_hard or _y_over.get(t, 0) >= _YOVER):
-                YOUTH_STATS["dst_blocked"] += 1
-                continue   # [2026-10 유스 시스템] 산하팀 24세+ 예외 자리 없음(2차: 26세+는 산하팀 불가)
-            gap = _avg - mover_ovr
-            w = _exp(-(gap * gap) / _den) * _sw_by_tid[t]
-            if _top:
-                w *= _age_penalty
-            if _ceil is not None:
-                _excess = mover_ovr - _ceil - _ceil_shift
-                if _excess > 0:
-                    w *= _exp(-(_excess * _excess) / _DST_CEIL_EXCESS_DENOM)
-            if _flr is not None:
-                _deficit = _flr - mover_ovr
-                if _deficit > 0:
-                    w *= _exp(-(_deficit * _deficit) / _DST_FLOOR_DEFICIT_DENOM)
-            if _home_bonus_on and _cty == _mover_nat:
-                w *= _HOME_RETURN_BONUS
-            if _dw is not None:
-                _pcv = _pc[t][_mv_si]
-                if _dtt is not None:
-                    w *= _DEMAND_BY_TGT_V31[_dtt[t][_mv_si]][_pcv if _pcv <= _dw_cap else _dw_cap]
-                else:
-                    w *= _dw[_pcv if _pcv <= _dw_cap else _dw_cap]
-            if _sd is not None:
-                _pcs = pos_count_by_tid[t]
-                _sdo = side_off_by_tid.get(t)
-                _sdd = ((_pcs[_sd[0]] + (_sdo[_sd[2]] if _sdo else 0))
-                        - (_pcs[_sd[1]] + (_sdo[_sd[3]] if _sdo else 0)))
-                if _sdd + 1 > _sd_tol:
-                    w *= _sd_ex
-                elif _sdd < -_sd_tol:
-                    w *= _sd_need
-            if _dpn is not None and pos_count_by_tid[t][_mv_si] < _dpn.get(_dpn_form.get(t), 0):
-                w *= _DEPTH_NEED_W
-            _dc_append(t)
-            _w_append(w)
-            _wsum += w
-    else:
-        for t, _avg, _den, _ceil, _cty, _qhi, _flr in zip(
-                dst_pool_tids, _avgs, _dens, _ceils, _countries, _quota_his, _floors):
-            if t == src:
-                continue
-            if size_cap is not None and len(team_players.get(t, ())) + (t == size_extra_tid) >= size_cap:
-                continue   # [2026-11-02 SQUAD_MAX_26] 겨울 이적시장 — 정원 찬 팀은 목적지 아님
+                dst_pool_tids, _avgs, _dens, _tops if _tops is not None else [False] * len(dst_pool_tids),
+                _ceils, _countries, _quota_his, _floors):
+            # [2026-09 신설/완화] 리그 하한 하드 제외·상한 하드 제외 — _DST_FLOOR_HARD_EXCLUDE/_DST_CEIL_HARD_EXCLUDE
+            # 정의부 주석 참고(완전히 터무니없는 이적만 후보에서 뺀다).
             if _flr is not None and (_flr - mover_ovr) > _DST_FLOOR_HARD_EXCLUDE:
                 continue
             if _ceil is not None and (mover_ovr - _ceil - _ceil_shift) > _DST_CEIL_HARD_EXCLUDE:
                 continue
-            # [2026-09 수정] _cty != _mover_qlc(자국 등록 전환자는 면제)
-            # 예외를 뺀다 — 면제해두면 전환자가 상한 찬 팀으로 자유롭게
-            # 옮겨다니며 진짜 외국인 수를 다시 불린다(위 집계 수정과
-            # 같은 이유). 등록 신분과 무관하게 "국적이 다르면 한 자리".
-            if (_vet_cap_on and _cty != _mover_nat
-                    and _vcnt.get(t, 0) >= _vcap.get(t, 99)):
-                continue
-            if (_quota_check_on and _qhi is not None and _cty and _cty != _mover_nat
-                    and foreign_count_by_tid[t] >= _qhi):
-                continue
-            if (_eu_vet and _cty and _cty != _vf_src_cty and _cty != _mover_nat
-                    and _vf_cont.get(_cty) != "유럽" and _cty not in _VET_OK_COUNTRIES):
-                continue   # [2026-11 규칙 3] 유럽 베테랑의 연고 없는 유럽 밖 이동 금지
-            if _y_old and t in _y_aff and (_y_hard or _y_over.get(t, 0) >= _YOVER):
-                YOUTH_STATS["dst_blocked"] += 1
-                continue   # [2026-10 유스 시스템] 산하팀 24세+ 예외 자리 없음(2차: 26세+는 산하팀 불가)
-            gap = _avg - mover_ovr
-            w = _exp(-(gap * gap) / _den) * _sw_by_tid[t]
+            _cf = _ff = None
             if _ceil is not None:
                 _excess = mover_ovr - _ceil - _ceil_shift
                 if _excess > 0:
-                    w *= _exp(-(_excess * _excess) / _DST_CEIL_EXCESS_DENOM)
+                    _cf = _exp(-(_excess * _excess) / _DST_CEIL_EXCESS_DENOM)
             if _flr is not None:
                 _deficit = _flr - mover_ovr
                 if _deficit > 0:
-                    w *= _exp(-(_deficit * _deficit) / _DST_FLOOR_DEFICIT_DENOM)
-            if _home_bonus_on and _cty == _mover_nat:
-                w *= _HOME_RETURN_BONUS
-            if _dw is not None:
-                _pcv = _pc[t][_mv_si]
-                if _dtt is not None:
-                    w *= _DEMAND_BY_TGT_V31[_dtt[t][_mv_si]][_pcv if _pcv <= _dw_cap else _dw_cap]
-                else:
-                    w *= _dw[_pcv if _pcv <= _dw_cap else _dw_cap]
-            if _sd is not None:
-                _pcs = pos_count_by_tid[t]
-                _sdo = side_off_by_tid.get(t)
-                _sdd = ((_pcs[_sd[0]] + (_sdo[_sd[2]] if _sdo else 0))
-                        - (_pcs[_sd[1]] + (_sdo[_sd[3]] if _sdo else 0)))
-                if _sdd + 1 > _sd_tol:
-                    w *= _sd_ex
-                elif _sdd < -_sd_tol:
-                    w *= _sd_need
-            if _dpn is not None and pos_count_by_tid[t][_mv_si] < _dpn.get(_dpn_form.get(t), 0):
-                w *= _DEPTH_NEED_W
-            _dc_append(t)
-            _w_append(w)
-            _wsum += w
+                    _ff = _exp(-(_deficit * _deficit) / _DST_FLOOR_DEFICIT_DENOM)
+            gap = _avg - mover_ovr
+            _rows.append((t, _exp(-(gap * gap) / _den), _cf, _ff, _top, _cty, _qhi))
+        _ent = (_meta, _rows)
+        if pool_cache is not None:
+            pool_cache[_ek] = _ent
+    for t, _g, _cf, _ff, _top, _cty, _qhi in _ent[1]:
+        if t == src:
+            continue
+        if size_cap is not None and len(team_players.get(t, ())) + (t == size_extra_tid) >= size_cap:
+            continue   # [2026-11-02 SQUAD_MAX_26] 겨울 이적시장 — 정원 찬 팀은 목적지 아님
+        # [2026-09 수정] _cty != _mover_qlc(자국 등록 전환자는 면제)
+        # 예외를 뺀다 — 면제해두면 전환자가 상한 찬 팀으로 자유롭게
+        # 옮겨다니며 진짜 외국인 수를 다시 불린다(위 집계 수정과
+        # 같은 이유). 등록 신분과 무관하게 "국적이 다르면 한 자리".
+        if (_vet_cap_on and _cty != _mover_nat
+                and _vcnt.get(t, 0) >= _vcap.get(t, 99)):
+            continue
+        if (_quota_check_on and _qhi is not None and _cty and _cty != _mover_nat
+                and foreign_count_by_tid[t] >= _qhi):
+            continue
+        if (_eu_vet and _cty and _cty != _vf_src_cty and _cty != _mover_nat
+                and _vf_cont.get(_cty) != "유럽" and _cty not in _VET_OK_COUNTRIES):
+            continue   # [2026-11 규칙 3] 유럽 베테랑의 연고 없는 유럽 밖 이동 금지
+        if _y_old and t in _y_aff and (_y_hard or _y_over.get(t, 0) >= _YOVER):
+            YOUTH_STATS["dst_blocked"] += 1
+            continue   # [2026-10 유스 시스템] 산하팀 24세+ 예외 자리 없음(2차: 26세+는 산하팀 불가)
+        w = _g * _sw_by_tid[t]
+        if _top and _apply_age_penalty:
+            w *= _age_penalty
+        if _cf is not None:
+            w *= _cf
+        if _ff is not None:
+            w *= _ff
+        if _home_bonus_on and _cty == _mover_nat:
+            w *= _HOME_RETURN_BONUS
+        if _dw is not None:
+            _pcv = _pc[t][_mv_si]
+            if _dtt is not None:
+                w *= _DEMAND_BY_TGT_V31[_dtt[t][_mv_si]][_pcv if _pcv <= _dw_cap else _dw_cap]
+            else:
+                w *= _dw[_pcv if _pcv <= _dw_cap else _dw_cap]
+        if _sd is not None:
+            _pcs = pos_count_by_tid[t]
+            _sdo = side_off_by_tid.get(t)
+            _sdd = ((_pcs[_sd[0]] + (_sdo[_sd[2]] if _sdo else 0))
+                    - (_pcs[_sd[1]] + (_sdo[_sd[3]] if _sdo else 0)))
+            if _sdd + 1 > _sd_tol:
+                w *= _sd_ex
+            elif _sdd < -_sd_tol:
+                w *= _sd_need
+        if _dpn is not None and pos_count_by_tid[t][_mv_si] < _dpn.get(_dpn_form.get(t), 0):
+            w *= _DEPTH_NEED_W
+        _dc_append(t)
+        _w_append(w)
+        _wsum += w
     if not dst_candidates:
         return None
     if _v31_gk_mover and _wsum <= 0:
@@ -10303,6 +10425,16 @@ def _squad_min_max(grade, tier=None):
     return _mm
 
 
+def _fam_rescue(c, ids, year):
+    """[2026-12-22 신민용 요청] 지울 선수 목록에서 35세 전 가족 선수를 다른 팀으로 옮긴다(family.core.rescue_from_cut). 오류면 예전 목록 그대로."""
+    try:
+        from family.core import rescue_from_cut
+        return rescue_from_cut(c, ids, year)
+    except Exception as _fe:
+        print("가족 선수 이적 처리 오류(예전 방식으로):", _fe)
+        return ids
+
+
 def _archive_forced_out_players(c, ids, year):
     """[2026-08 신설, 신민용 리포트: "이름 지어준 선수(따효니)가 갑자기
     화면(세계기록실 라인업 등)에서 '(공석)'으로 사라졌다"] 원인규명:
@@ -10395,7 +10527,7 @@ def _side_topup_pick(have, formation, n_goal, alts=None):
     부족한 쪽이 이미 목표에 닿았으면(목표가 0인 포메이션 포함) 새로 만들지 않는다. 난수 미사용."""
     if not _side_on():
         return None
-    from squad_targets import team_targets, position_targets, _formation
+    from squad.squad_targets import team_targets, position_targets, _formation
     f = _formation(formation)
     tg = team_targets(f, n_goal, alts) if alts is not None else position_targets(f, n_goal)
     tol = _side_tol()
@@ -10410,8 +10542,8 @@ def _side_topup_pick(have, formation, n_goal, alts=None):
 
 def _side_assign_roster(roster, formation):
     """roster [(id, 등록 포지션, ovr)] → {id: 목표 칸} — 그 팀 포메이션 목표표에 대한 held_assign 배정("포지션(당시)")."""
-    import sub_positions as _sp
-    from squad_targets import held_assign, position_targets, _formation
+    from squad import sub_positions as _sp
+    from squad.squad_targets import held_assign, position_targets, _formation
     on = _sp.active()
     ent = [(p, (_sp.entry(pid) if on else None)) for pid, p, _o in roster]
     _cnt, asg = held_assign(ent, position_targets(_formation(formation), len(roster)), return_assignment=True)
@@ -10454,11 +10586,11 @@ def _side_market_offsets(c, team_players):
     """[2026-11-18] 이적시장 시작 때 한 번 — 팀별 측면 칸 (당시 − 등록) 인원 차 [LB, RB, LW, RW].
     시장 인원표(pos_count_by_tid)는 등록 포지션으로 세므로, 부포로 측면을 맡는 선수 몫을 여기서 더한다.
     부포 보유자가 있는 팀만 계산하고(없으면 차이 0), 시장 도중에는 다시 계산하지 않는다(근사)."""
-    import sub_positions as _sp
+    from squad import sub_positions as _sp
     out = {}
     if not _sp.active():
         return out
-    from squad_targets import held_assign, held_counter, position_targets, _formation
+    from squad.squad_targets import held_assign, held_counter, position_targets, _formation
     _fm = dict(c.execute("SELECT id, formation FROM teams").fetchall())
     for tid, plist in team_players.items():
         ent = [(p["position"], _sp.entry(p["id"])) for p in plist]
@@ -10513,15 +10645,15 @@ def _gen_topup_rows(c, tid, tier, cname, continent, tname, grade, need,
     # (예전의 _SLOT_TARGETS 결핍 큐 → roll_bench_position 방식은 MID 과잉의 주원인이라 걷어냈다.
     #  roll_bench_position은 목표표가 아무것도 못 고를 때의 예비로만 남는다.)
     import constants as _sq_c
-    from squad_targets import held_counter as _sq_held, choose_target_position as _sq_pick
+    from squad.squad_targets import held_counter as _sq_held, choose_target_position as _sq_pick
     if held_positions is None:     # 방어: 호출부가 안 넘기면 현재 명단을 장기 보유로 본다
         held_positions = [p for _pid, p, _povr in roster_by_team.get(tid, [])]
     _sq_goal = len(held_positions) + need      # 보충 후 장기 보유 인원(28명에서 자름)
     if held_positions and isinstance(held_positions[0], tuple):
         # [2026-10 주포·부포] (등록, 부포) 쌍 — 선수 1명이 주포 또는 부포 칸 하나만 차지하도록 배정
         # (squad_targets.held_assign). 목표표는 choose_target_position이 쓰는 것과 같은 (포메이션, N).
-        from squad_targets import held_assign as _sq_assign, position_targets as _sq_tg
-        from squad_targets import _formation as _sq_fm, team_targets as _sq_tt
+        from squad.squad_targets import held_assign as _sq_assign, position_targets as _sq_tg
+        from squad.squad_targets import _formation as _sq_fm, team_targets as _sq_tt
         _sq_have = _sq_assign(held_positions, (_sq_tt(_sq_fm(formation), _sq_goal, alts) if alts is not None
                                                else _sq_tg(_sq_fm(formation), _sq_goal)))
     else:
@@ -10529,7 +10661,7 @@ def _gen_topup_rows(c, tid, tier, cname, continent, tname, grade, need,
     # [2026-10-30 2차] 필수 대비 포지션(대체 포메이션 기준) — 0명이면 GK 다음으로 확정 보충(난수 미소비).
     _sq_cover = []
     if alts is not None:
-        from squad_targets import mandatory_cover as _sq_mc, TARGET_POSITIONS as _sq_TP
+        from squad.squad_targets import mandatory_cover as _sq_mc, TARGET_POSITIONS as _sq_TP
         _sq_cover = [p for p in _sq_TP if p in _sq_mc(formation, alts)]
     # GK 최소 보장: 현재 가용 GK(이 팀 명단에 지금 있는 GK — 임대 보낸 선수 제외,
     # 임대 온 선수 포함)가 기준 미만이면 85/15 추첨 전에 GK로 확정(난수 미소비).
@@ -10543,7 +10675,7 @@ def _gen_topup_rows(c, tid, tier, cname, continent, tname, grade, need,
     # (가장 심한 단계 → 부족량 큰 칸, 예외 확률은 기존 SQUAD_TARGET_EXCEPTION_PROB)으로 고른다. force_cell이 있으면 그 칸.
     _lg_book = None
     if _CL.full() and force_cell is None:
-        import sub_positions as _sp_l
+        from squad import sub_positions as _sp_l
         _lg_book = _CL.TeamBook(tid, formation, _CL.target_size(grade, tier, tid in _youth_aff(c)))
         _sp_on = _sp_l.active()
         for _pid_l, _p_l, _o_l in roster_by_team.get(tid, []):
@@ -10792,7 +10924,7 @@ def _youth_exact26(c, year):
     import collections as _col
     from constants import get_country_league_grade, COUNTRY_LEAGUE_OVR_OVERRIDE, SQUAD_TARGET_EXCEPTION_PROB
     from database import is_roster_foreign
-    import sub_positions as _sp
+    from squad import sub_positions as _sp
     aff = _youth_aff(c)
     if not aff:
         return 0, 0
@@ -10837,8 +10969,9 @@ def _youth_exact26(c, year):
                                             _k - len(_pk), set())
             drop += _pk
         if drop:
-            _archive_forced_out_players(c, drop, year)
-            c.executemany("DELETE FROM ai_players WHERE id=?", [(i,) for i in drop])
+            _cut = _fam_rescue(c, drop, year)   # [2026-12-22 신민용 요청] 가족 선수는 은퇴 대신 다른 팀으로
+            _archive_forced_out_players(c, _cut, year)
+            c.executemany("DELETE FROM ai_players WHERE id=?", [(i,) for i in _cut])
             _ds = set(drop)
             ros = [x for x in ros if x[0] not in _ds]
             trimmed += len(drop)
@@ -10937,7 +11070,7 @@ def _ledger_excess_picks(roster, formation, grade, tier, youth, k, protected, t_
     켜져 있으면 장부 목표 인원 = min(원래 목표 인원, t_after) — 빈자리 추첨·내 자리 예약으로 26명 → 25명으로 줄이는
     팀을 26명 목표표로 보면 초과 칸이 없어 아무나(OVR 최저) 빠지던 문제. 25명 목표표로 보면 26번째 자리 칸의 선수가
     초과 칸이 된다. 꺼져 있으면 기존 그대로."""
-    import sub_positions as _sp_x
+    from squad import sub_positions as _sp_x
     _T_book = _CL.target_size(grade, tier, youth)
     if t_after is not None and getattr(_C_youth_age, "LEDGER_EXCESS_T_FIX", False):
         _T_book = min(_T_book, int(t_after))
@@ -10968,6 +11101,9 @@ def _supply_cap_swap_pick(c, LG, b, year):
     OVR 낮은 순(같으면 id 작은 순). 올해 이적해 온 선수는 대상에 든다(인원 조정의
     조기 은퇴와 같음). 없으면 None — 그 팀은 기존처럼 보충을 막는다. 난수를 쓰지 않는다."""
     fr = b.free_ids()
+    from family.core import family_player_ids as _fam_ids_c
+    _fam_c = _fam_ids_c(c)            # [2026-12-22 신민용 요청] 가족 선수는 정리 대상에서 뺀다
+    fr = [p for p in fr if p not in _fam_c] if _fam_c else fr
     cands = [p for p in fr if p > 0 and LG.pinfo.get(p) and LG.pinfo[p][1] != "GK" and not LG.pinfo[p][6]]
     if cands:
         made = {r[0] for r in c.execute(
@@ -11171,7 +11307,7 @@ def _sq_gk_swap_donor(roster, formation, alts=None):
     초과(1명 이상)한 포지션이 없거나 보호 때문에 후보가 없으면 None. 반환: (pid, ovr, 등록 포지션).
     alts: [2026-10-30 2차] 주면 대체 포메이션 대비 인원을 넣은 목표표로 초과를 잰다 — 초과 칸에서만
     빼므로 주 포메이션 선발 칸·필수 대비 포지션은 비지 않는다."""
-    from squad_targets import position_targets, REGISTERED_TO_TARGET, TARGET_POSITIONS, team_targets
+    from squad.squad_targets import position_targets, REGISTERED_TO_TARGET, TARGET_POSITIONS, team_targets
     tgt = (team_targets(formation, len(roster), alts) if alts is not None
            else position_targets(formation, len(roster)))
     have: dict = {}
@@ -11255,7 +11391,7 @@ def _sq_gk_force_donor(roster, formation):
     백업 1명을 남기고 남는 백업 중 OVR이 가장 낮은 선수. 동률이면 남길 인원 대비 초과가 큰 포지션, 그다음
     목표 포지션 순서(CB, LB, RB, CDM, CM, CAM, LW, RW, FW). 등록 포지션 마지막 1명은 빼지 않는다(기존 맞바꾸기와
     같은 규칙 — 아래 맞바꾸기 루프도 같은 조건으로 거른다). 반환: (pid, ovr, 등록 포지션) 또는 None."""
-    from squad_targets import REGISTERED_TO_TARGET, TARGET_POSITIONS, starter_counts
+    from squad.squad_targets import REGISTERED_TO_TARGET, TARGET_POSITIONS, starter_counts
     st = starter_counts(formation)
     have: dict = {}
     reg_cnt: dict = {}
@@ -11378,7 +11514,7 @@ def _squad_target_inputs(c, with_roster=False):
     if with_roster:
         roster_by_team: dict = {}
         if _subp_active():
-            from sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
+            from squad.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
             for r in c.execute("""SELECT team_id, COALESCE(on_loan_from_team_id, 0), position, id, ovr
                                   FROM ai_players"""):
                 roster_by_team.setdefault(r[0], []).append((r[3], r[2], r[4]))
@@ -11392,7 +11528,7 @@ def _squad_target_inputs(c, with_roster=False):
     if _subp_active():
         # [2026-10 주포·부포] 부포 보유자가 있을 때만 (등록 포지션, 부포) 쌍 — _gen_topup_rows가
         # squad_targets.held_assign으로 선수 1명을 정확히 1칸에 배정한다. 부포가 없으면 아래 예전 경로.
-        from sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
+        from squad.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
         for r in c.execute("""SELECT team_id, COALESCE(on_loan_from_team_id, 0), position, id
                               FROM ai_players"""):
             owner = r[1] or r[0]
@@ -11721,10 +11857,10 @@ def feeder_callup_gk_ok(parent_gk, source_gk):
 def _sq_alt_map(c, formation_by_team):
     """[2026-10-30 2차] 팀별 대체 포메이션 — 포메이션 재검토(_shuffle_formations)와 같은 입력
     (현재 로스터+부포, 현재 감독 3축, 감독 계열 가산)으로 formation_logic.alt_formations(상위 8개)."""
-    import formation_logic as _fl
+    from squad import formation_logic as _fl
     import constants as _cc
     import zlib as _zl
-    import sub_positions as _sp
+    from squad import sub_positions as _sp
     try:
         style_by_team = {
             r["team_id"]: {"style_attack": r["style_attack"], "style_buildup": r["style_buildup"],
@@ -11762,14 +11898,14 @@ def _sq_alt_map(c, formation_by_team):
 
 
 def _sq2_entries(roster):
-    import sub_positions as _sp
+    from squad import sub_positions as _sp
     on = _sp.active()
     return [(p, (_sp.entry(pid) if on else None)) for pid, p, _o in roster]
 
 
 def _sq2_protected(roster, formation, alts):
     """[2026-10-30 2차] 내보내면 안 되는 선수 — 주 포메이션 선발 칸 수 이하로 남은 칸, 1명 남은 필수 대비 칸."""
-    from squad_targets import (starter_counts, mandatory_cover, REGISTERED_TO_TARGET, _formation)
+    from squad.squad_targets import (starter_counts, mandatory_cover, REGISTERED_TO_TARGET, _formation)
     f = _formation(formation)
     need = dict(starter_counts(f))
     for p in mandatory_cover(f, alts or ()):
@@ -11787,7 +11923,7 @@ def _sq2_fill_team(tid, roster, n, hi_size, formation, alts, grade, tier, cname,
     """[2026-10-30 2차] 총원 정상 범위 팀의 GK 3명·필수 대비 포지션 유지.
     반환: (새 행 목록, 삭제 id 목록, 추가한 GK 수, 외국인 수)."""
     import constants as _cw
-    from squad_targets import (held_assign, team_targets, mandatory_cover, TARGET_POSITIONS,
+    from squad.squad_targets import (held_assign, team_targets, mandatory_cover, TARGET_POSITIONS,
                                _formation)
     f = _formation(formation)
     rows, dels = [], []
@@ -11838,7 +11974,7 @@ def _gk3_skip_teams(c):
     except Exception:
         pass
     try:
-        import team_plan as _tp
+        from squad import team_plan as _tp
         skip |= set(_tp.user_team_ids())
     except Exception:
         pass
@@ -11916,7 +12052,7 @@ def _gk3_excess_move(c, year, stage=""):
     except Exception:
         pass
     try:
-        import team_plan as _tp4p
+        from squad import team_plan as _tp4p
         _pre_skip |= set(_tp4p.user_team_ids())
     except Exception:
         pass
@@ -11950,7 +12086,7 @@ def _gk3_excess_move(c, year, stage=""):
     except Exception:
         pass
     try:
-        import team_plan as _tp4
+        from squad import team_plan as _tp4
         _src_skip |= set(_tp4.user_team_ids())
     except Exception:
         pass
@@ -12146,7 +12282,7 @@ def _rebalance_squad_sizes(c, year):
     from database import _pick_nationality, get_foreign_quota_range, compute_ai_growth_cap, roll_potential_ovr
     from data.prestige_clubs import prestige_level as _rebal_prestige_level
     from database import _BENCH_GROUP_WEIGHTS, _BENCH_GROUP_POOLS
-    from formation_logic import (_pos_category, compute_slot_deficiencies,
+    from squad.formation_logic import (_pos_category, compute_slot_deficiencies,
                                  _SLOT_TARGET_MAP)
     _GROUP_KEY = {"GK": "GK", "DEF": "DF", "MID": "MF", "ATK": "FW"}
 
@@ -12197,7 +12333,7 @@ def _rebalance_squad_sizes(c, year):
     _gkf_prev = _gk_short_prev_teams(c, year)
     _gkf_user = set()
     try:
-        import team_plan as _gkf_tp
+        from squad import team_plan as _gkf_tp
         _gkf_user = set(_gkf_tp.user_team_ids())
     except Exception:
         _gkf_user = set()
@@ -12719,6 +12855,7 @@ def _rebalance_squad_sizes(c, year):
              salary,creation_source)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", new_rows)
     if delete_ids:
+        delete_ids = _fam_rescue(c, delete_ids, year)   # [2026-12-22 신민용 요청]
         _archive_forced_out_players(c, delete_ids, year)
         c.executemany("DELETE FROM ai_players WHERE id=?", [(i,) for i in delete_ids])
 
@@ -12814,8 +12951,8 @@ def _snapshot_season_positions(c, year, only_missing=False, rows=None,
     ai_player_ovr_history와 완전히 같은 타이밍(매 시즌 전환)에 호출된다.
     [한계] 이 기능 신설 이전 과거 시즌엔 소급 적용이 안 된다 — 그 이전
     연도는 세계 브라우저 쪽에서 이적 시점 등록 포지션으로 대체 표시한다."""
-    from formation_logic import _greedy_fill_slots, compute_squad_roles
-    from team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
+    from squad.formation_logic import _greedy_fill_slots, compute_squad_roles
+    from squad.team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
     from constants import FORMATION_SLOTS
     import json
 
@@ -13194,8 +13331,8 @@ def _snapshot_team_lineup_half(c, year):
 
     [한계] 이 기능 신설 이전 과거 시즌은 소급 적용 안 됨 — 그 해는
     화면에서 "상반기 기록 없음"으로 처리한다."""
-    from formation_logic import _greedy_fill_slots, compute_squad_roles
-    from team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
+    from squad.formation_logic import _greedy_fill_slots, compute_squad_roles
+    from squad.team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
     from constants import FORMATION_SLOTS
     import json
     import time as _t_snap
@@ -13531,7 +13668,7 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
     league_matches = {}
     for lid, tids in league_teams.items():
         n = len(tids)
-        league_matches[lid] = max(1, (n - 1) * legs_for_team_count(n))
+        league_matches[lid] = _lg_full(lid, n) or max(1, (n - 1) * legs_for_team_count(n))   # [2026-12-22 권역 리그] 미국 1부 34
 
     # [2026-09 신설, 신민용 요청: "국가별로 리그 득점 계수를 하나 두는 게
     # 좋다"] 리그별 국가 득점 환경 배율 — 전세계 리그를 한 번에 조회해
@@ -13730,7 +13867,7 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
         # [2026-11-22 신설, 신민용 승인] 기록 화면 통산 장부 — 방금 넣은 그 해 리그 기록을 그대로 넘긴다(표를 다시
         # 훑지 않는다). 값·순서·난수는 건드리지 않고 읽기만 한다. 실제 합산은 기록 DB 쓰기 스레드가 한다.
         try:
-            import record_ledger as _rl
+            from records import record_ledger as _rl
             _rl.enqueue_league(c, year, inserts, _rl_pieces, _plid)
         except Exception as _rle:
             print("[RECORD-LEDGER] 리그 기록 장부 넘기기 실패(기록 화면만 영향):", _rle)
@@ -14067,7 +14204,7 @@ def _snapshot_season_ratings(c, year, team_goals_for=None, include_league=True, 
         from database import history_enqueue
         history_enqueue("ai_player_season_stats_by_comp", by_comp_inserts)
         try:
-            import record_ledger as _rl
+            from records import record_ledger as _rl
             _rl.enqueue_comps(c, year, _rl_comp_rows)
         except Exception as _rle:
             print("[RECORD-LEDGER] 대회 기록 장부 넘기기 실패(기록 화면만 영향):", _rle)
@@ -14091,7 +14228,7 @@ def _played_league_ctx(c, year, rows, league_country):
         o_n[_l] = o_n.get(_l, 0) + 1
         l_teams.setdefault(_l, set()).add(tid)
     l_avg = {_l: o_sum[_l] / o_n[_l] for _l in o_sum}
-    l_matches = {_l: max(1, (len(_t) - 1) * legs_for_team_count(len(_t))) for _l, _t in l_teams.items()}
+    l_matches = {_l: _lg_full(_l, len(_t)) or max(1, (len(_t) - 1) * legs_for_team_count(len(_t))) for _l, _t in l_teams.items()}
     l_goal = {_l: get_goal_env_mult(league_country.get(_l)) for _l in l_teams}
     return plid, l_matches, l_avg, l_goal
 
@@ -14151,7 +14288,7 @@ def _split_mid_season_movers(c, year, rows, raw, fsm_list):
             piece_role[k] = from_role
         _fl = half[from_t][0]
         _n = _lg_n.get(_fl, 0)
-        fsm_list.append(max(1, (_n - 1) * legs_for_team_count(_n)) if _n > 1 else m1 * 2)
+        fsm_list.append((_lg_full(_fl, _n) or max(1, (_n - 1) * legs_for_team_count(_n))) if _n > 1 else m1 * 2)
     return split_of, piece_role
 
 
@@ -14299,7 +14436,7 @@ def _gk_align_rows(rows_list, gk_idx_by_team, ga_by_team, cs_by_team, mn_by_team
 def _gk_real_full_teams(c, comp, year, team_totals_by_team, tkey=None):
     """내 선수 경기 실측이 그 팀의 그 대회 경기를 전부 덮는 팀 — GK 기록을 실측 그대로 둔다."""
     try:
-        import real_stats as _rs
+        from match_sim import real_stats as _rs
         tc = _rs.team_counts_tkey(c, comp, tkey) if tkey else _rs.team_counts(c, comp, year)
     except Exception:
         return set()
@@ -14314,7 +14451,7 @@ def _blend_real_rows(c, rows_list, comp, year, team_col, team_totals, by_team=Fa
     인덱스 → 원래 행 인덱스)이라 이전 팀 실측은 이전 팀 조각에, 새 팀 실측은 새 팀 조각에 들어간다.
     선수의 어느 조각과도 팀이 안 맞는 실측(팀 미상 ''·이적 기록 없는 이동)은 원래 행(시즌을 마친 팀)에."""
     try:
-        import real_stats as _rs
+        from match_sim import real_stats as _rs
     except Exception:
         return
     real = _rs.load(c, comp, year) if not by_team else None
@@ -14325,7 +14462,7 @@ def _blend_real_rows(c, rows_list, comp, year, team_col, team_totals, by_team=Fa
     live_bt, lcnt = {}, {}
     if comp == "league" and by_team:
         try:
-            import league_live as _ll
+            from competition import league_live as _ll
             live_bt, lcnt = _ll.load_by_team(c, year), _ll.team_counts(c, year)
         except Exception:
             live_bt, lcnt = {}, {}
@@ -14560,7 +14697,7 @@ def _snapshot_intl_ratings_rows(c, rows):
     # [2026-10 신설, 신민용 확정] 내 경기 실측 합산 — 출전 경기(appearances) 중 내 경기에서 뛴 만큼은 실측,
     # 나머지만 추정치 비율. 우리 대표팀 선수는 경기가 전부 내 경기라 100% 실측.
     try:
-        import real_stats as _rs
+        from match_sim import real_stats as _rs
         _real_by_t, _tc_by_t = {}, {}
         for u, r in zip(updates, rows):
             _t = u[6]
@@ -14609,7 +14746,7 @@ def _snapshot_intl_ratings_rows(c, rows):
         _iupd = [[u[0], u[1], u[2], u[3], u[4], u[5], rows[_i]["appearances"] or 0] for _i, u in enumerate(updates)]
         _iskip = set()
         try:
-            import real_stats as _rs2
+            from match_sim import real_stats as _rs2
             for _k in _igk:
                 _n = _played.get(_k, 0)
                 if _n and _rs2.team_counts_tkey(c, "intl", f"intl:{_k[0]}").get(str(_k[1]), 0) >= _n:
@@ -14835,8 +14972,8 @@ def my_role_in_team(c, team_id, me, exclude_ids=()):
     """[2026-11-16 신설 — C] 내 선수가 team_id 로스터에 있을 때의 (역할, 자리). me = position·ovr·age·foot·sub_role을
     가진 행/딕셔너리. exclude_ids = 계산에서 뺄 AI(입단 때 정원 초과로 방출될 선수). snapshot_my_player_position과
     오퍼 역할(game_engine.my_offer_role)이 이 함수 하나를 같이 쓴다 — 오퍼 표시 역할 = 입단 직후 역할."""
-    from formation_logic import compute_squad_roles
-    from team_plan import club_fill_slots as _club_fill
+    from squad.formation_logic import compute_squad_roles
+    from squad.team_plan import club_fill_slots as _club_fill
     from constants import FORMATION_SLOTS
     team_row = c.execute("SELECT formation FROM teams WHERE id=?", (team_id,)).fetchone()
     if not team_row:
@@ -14911,8 +15048,8 @@ def snapshot_my_player_position(year):
     소속팀이 없으면(무소속) 그 해는 기록하지 않는다 — AI가 방출/은퇴로
     한 해 team_id가 없으면 그 해 role_checkpoints에 값이 없는 것과
     동일한 동작."""
-    from formation_logic import _greedy_fill_slots, compute_squad_roles
-    from team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
+    from squad.formation_logic import _greedy_fill_slots, compute_squad_roles
+    from squad.team_plan import club_fill_slots as _club_fill   # [⑦-c] 스위치 꺼짐이면 _greedy_fill_slots 그대로
     from constants import FORMATION_SLOTS
 
     conn = get_conn()
@@ -15638,6 +15775,7 @@ def _affiliate_age_cleanup(c, year):
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", logs)
     if _retire_ids:
         # [2026-10 유스 2차] 모든 탐색에 실패한 연령 초과 선수 — 다른 강제 퇴출 경로와 같이 아카이브 후 삭제.
+        _retire_ids = _fam_rescue(c, _retire_ids, year)   # [2026-12-22 신민용 요청]
         _archive_forced_out_players(c, _retire_ids, year)
         c.executemany("DELETE FROM ai_players WHERE id=?", [(i,) for i in _retire_ids])
     return departed
@@ -16415,6 +16553,7 @@ def _league_standings(c, season):
         if len(tids) < 4:
             continue        # 표본이 너무 작으면 순위 백분위가 의미 없다
         tids.sort(key=lambda t: (-stats[t][0], -stats[t][1], -stats[t][2], t))
+        tids = _lg_champ_first(lid, tids, lambda t: t, season=season)   # [2026-12-22 권역 리그] MLS컵 우승팀 = 1위
         total = len(tids)
         for i, tid in enumerate(tids):
             out[tid] = (i + 1, total)
@@ -16526,13 +16665,142 @@ def _explayer_pool(c, year):
     # [2026-12 선수 시절 무대] 칸 비율을 쓸 때만 4번째 값(0 국대 · 1 1부 · 2 2부 · 3 3~4부 · 4 5부↓)을 붙인다.
     from constants import MANAGER_EXPLAYER_LEVEL_MIX
     if MANAGER_EXPLAYER_LEVEL_MIX and pool:
-        lv = _explayer_levels(c, [x[0] for lst in pool.values() for x in lst])
+        _ry = {int(r[0]): int(r[3]) for r in rows if r[3] is not None}
+        lv = _explayer_levels(c, [x[0] for lst in pool.values() for x in lst], _ry, year)
         for nat, lst in pool.items():
             pool[nat] = [x + (lv.get(x[0], 4),) for x in lst]
     return pool
 
 
-def _explayer_levels(c, pids):
+def _explayer_career(c, who, year):
+    """[2026-12-23 성능, 신민용 승인] 은퇴 선수 경력 요약을 한 번만 계산해 본 DB(explayer_career)에 남겨 두고 다시 쓴다.
+    예전에는 감독 시장·수석코치·유스 감독이 해마다 각각 후보(20년 치 은퇴 선수) 전원의 시즌 기록을 처음부터 다시 읽어,
+    해가 쌓일수록 느려졌다. 은퇴 뒤에는 시즌 기록이 바뀌지 않으므로 다음 해부터는 새로 은퇴한 선수만 읽는다.
+
+    who: {선수 id: 은퇴 연도}. 반환: {선수 id: (가장 오래 뛴 구단 id 또는 0, 가장 높은 부 또는 99, 그 해 순위 기록이 없는 구단들)}
+    — 마지막 칸은 "구단의 지금 리그"로 풀어야 하는 것이라 저장하지 않고 부르는 쪽이 그때그때 푼다(예전 규칙 그대로).
+    쓸 수 없으면 None — 부르는 쪽이 예전 방식으로 전부 다시 읽는다.
+
+    [저장된 줄을 믿는 조건] 줄마다 검사값(세이브 고유값 · 리그 등급표 · 선수 id · 은퇴 연도 · 내용)을 같이 둔다. 하나라도
+    안 맞는 줄·없는 줄은 그 선수만 다시 계산한다. 새 게임(연도가 뒤로 감)이면 전부 버린다. 난수·결과에는 관여하지 않는다."""
+    import time
+    import zlib
+    try:
+        import database as _db
+        from military_service import get_military_league_ids as _mil_lids
+        year = int(year)
+        mil = set(_mil_lids(c) or ())
+        ltier = {int(r[0]): int(r[1] or 9) for r in c.execute("SELECT id, tier FROM leagues") if int(r[0]) not in mil}
+        sig = zlib.crc32(f"1|{_db.get_world_salt()}|{sorted(ltier.items())}".encode("ascii"))
+
+        def _chk(pid, ry, team, best, x):
+            return zlib.crc32(b"%d,%d,%d,%d,%s" % (pid, ry, team, best, x.encode("ascii")), sig)
+        got, bad, rebuild = {}, 0, False
+        t0 = time.perf_counter()
+        try:
+            rows = c.execute("SELECT pid, ry, team, best, x, chk FROM explayer_career").fetchall()
+            last = max((int(r[1]) for r in rows if r[0] == 0), default=None)
+            if last is None or last > year:
+                rebuild, rows = True, []
+        except Exception:
+            rebuild, rows = True, []
+        for r in rows:
+            try:
+                pid = r[0]
+                if pid not in who:
+                    continue
+                ry, team, best, x = r[1], r[2], r[3], r[4] or ""
+                if ry != who[pid] or r[5] != _chk(pid, ry, team, best, x):
+                    bad += 1
+                    continue
+                got[pid] = (team, best, tuple(int(t) for t in x.split(",")) if x else ())
+            except Exception:
+                bad += 1
+        t1 = time.perf_counter()
+        miss = sorted(p for p in who if p not in got)
+        t2, new = t1, []
+        if miss:
+            try:
+                _db.history_sync_for_read()       # 비동기 기록을 읽기 전에 맞춘다(결정성)
+            except Exception:
+                pass
+            t2 = time.perf_counter()
+            yt = {}                               # (연도, 팀) → 그 해 부
+            for r in c.execute("SELECT year, team_id, league_id FROM hist.league_season_standings"):
+                t = ltier.get(int(r[2] or 0))
+                if t is not None:
+                    yt[(int(r[0]), int(r[1]))] = t
+            for i in range(0, len(miss), 900):
+                ch = miss[i:i + 900]
+                acc = {}
+                for r in c.execute("SELECT player_id, year, team_id FROM hist.ai_player_season_stats "
+                                   f"WHERE player_id IN ({','.join('?' * len(ch))})", ch):
+                    a = acc.get(r[0])
+                    if a is None:
+                        a = acc[r[0]] = [{}, 99, set()]
+                    tid = int(r[2] or 0)
+                    if tid:
+                        a[0][tid] = a[0].get(tid, 0) + 1
+                    t = yt.get((int(r[1]), tid))
+                    if t is None:
+                        a[2].add(tid)
+                    elif t < a[1]:
+                        a[1] = t
+                for pid in ch:
+                    a = acc.get(pid)
+                    if a is None:
+                        v = (0, 99, ())
+                    else:
+                        v = (min(a[0].items(), key=lambda z: (-z[1], z[0]))[0] if a[0] else 0, a[1], tuple(sorted(a[2])))
+                    got[pid] = v
+                    x = ",".join(map(str, v[2]))
+                    new.append((pid, who[pid], v[0], v[1], x or None, _chk(pid, who[pid], v[0], v[1], x)))
+        t3 = time.perf_counter()
+        try:                                      # 저장 — 실패해도 이번 계산은 그대로 쓴다(다음에 다시 계산)
+            if rebuild:
+                c.execute("DROP TABLE IF EXISTS explayer_career")
+            c.execute("CREATE TABLE IF NOT EXISTS explayer_career(pid INTEGER PRIMARY KEY, ry INTEGER, team INTEGER, "
+                      "best INTEGER, x TEXT, chk INTEGER)")
+            c.executemany("INSERT OR REPLACE INTO explayer_career(pid, ry, team, best, x, chk) VALUES(?,?,?,?,?,?)",
+                          new + [(0, year, 0, 0, None, 0)])
+            c.execute("DELETE FROM explayer_career WHERE pid<>0 AND ry < ?", (year - 40,))   # 후보 나이를 한참 지난 사람
+        except Exception as e:
+            _perf_log(f"[은퇴 선수 경력] 저장 실패(이번 결과에는 영향 없음): {e!r}")
+        _perf_log(f"[PERF-CAREER] {year}년 은퇴 선수 경력 {len(who)}명: 저장분 {len(who) - len(miss)} · 새로 계산 {len(miss)}"
+                  + (f" · 안 맞아 버린 줄 {bad}" if bad else "")
+                  + f" | 저장분 읽기 {t1 - t0:.2f}초 · 기록 쓰기 대기 {t2 - t1:.2f}초 · 기록 읽기 {t3 - t2:.2f}초 · "
+                  f"저장 {time.perf_counter() - t3:.2f}초")
+        return got
+    except Exception as e:
+        _perf_log(f"[은퇴 선수 경력] 저장분을 쓸 수 없어 예전 방식으로 읽습니다: {e!r}")
+        return None
+
+
+def _explayer_levels(c, pids, ry=None, year=None):
+    """[2026-12] 은퇴 선수 → 선수 시절 최고 무대 칸. 은퇴 연도(ry)를 받으면 저장된 경력 요약을 쓴다(_explayer_career) —
+    결과는 _explayer_levels_full과 같다."""
+    car = _explayer_career(c, {int(p): int(ry[p]) for p in pids}, year) if (ry is not None and pids) else None
+    if car is None:
+        return _explayer_levels_full(c, pids)
+    from military_service import get_military_league_ids as _mil_lids
+    mil = set(_mil_lids(c) or ())
+    ltier = {int(r[0]): int(r[1] or 9) for r in c.execute("SELECT id, tier FROM leagues") if int(r[0]) not in mil}
+    team_now = {int(r[0]): ltier.get(int(r[1] or 0)) for r in c.execute("SELECT id, league_id FROM teams")}
+    nt = {int(r[0]) for r in c.execute("SELECT player_id FROM ai_nt_career")}
+    out = {}
+    for p, (_team, t, rest) in car.items():
+        if p in nt:
+            out[p] = 0
+            continue
+        for tid in rest:
+            v = team_now.get(tid)
+            if v is not None and v < t:
+                t = v
+        out[p] = 4 if t == 99 else (1 if t == 1 else 2 if t == 2 else 3 if t <= 4 else 4)
+    return out
+
+
+def _explayer_levels_full(c, pids):
     """[2026-12] 은퇴 선수 → 선수 시절 최고 무대 칸(0 국대 · 1 1부 · 2 2부 · 3 3~4부 · 4 5부↓).
     국대 = ai_nt_career 행이 있음. 나머지는 hist.ai_player_season_stats의 (연도, 팀)을 그 해
     hist.league_season_standings의 리그로 풀어 가장 높은 부(leagues.tier). 그 해 순위 행이 없으면
@@ -16689,7 +16957,7 @@ _LAST_MANAGER_MARKET = {}
 
 def _manager_turnover(c, year, season=None):
     # [2026-11 성능] 이 구간 안에서만 팀 상위 11명 평균 OVR 집계를 재사용한다(manager_ability._TOVR_SCOPE 주석).
-    import manager_ability as _mab_scope
+    from manager import manager_ability as _mab_scope
     _mab_scope.tovr_scope_begin()
     try:
         return _manager_turnover_run(c, year, season)
@@ -16824,12 +17092,22 @@ def _manager_turnover_run(c, year, season=None):
     # 재임 행이 남아 있으므로 공석도 아니다. 사용자 감독의 경질·제의·계약 만료는
     # 감독 모드에서 따로 만든다(team_plan.appoint_user_manager 주석). 지금은 빈 집합이라
     # 아래 dict들이 그대로다.
-    import team_plan as _tplan
+    from squad import team_plan as _tplan
     _u_tids = _tplan.user_team_ids()
     # [2026-10 구단 구매] 구단주 팀 — 경질·재계약은 구단주 몫이라 아래 거취 판정만 건너뛴다(실적·평판
     # 누적, 은퇴·이직·공석 채우기는 그대로). 소유가 없으면 빈 집합 = 예전과 동일.
-    import club_owner as _cowner
+    from club import club_owner as _cowner
     _own_tids = _cowner.owned_team_ids(c)
+    # [2026-12-22 구단주 감독 교체 — owner_manager 머리 주석] 다음 감독이 이미 정해진 팀 {team_id: 예약}. 기존 감독은 시즌
+    # 실적만 받고 떠나고(거취 난수 없음), 공석으로 치지 않는다 — 시장 직후 apply_owner_appointments가 앉힌다. 예약된
+    # 새 감독(status 'reserved')은 아래 mgrs에서 빠져 이직·은퇴·무직 처리 대상이 아니다. 예약이 없으면 예전과 동일.
+    from club import owner_manager as _own_mgr
+    _own_orders = _own_mgr.pending_orders(c)
+    # [2026-12-23 현직 감독 영입, 신민용 승인] 구단주와 합의한 다른 구단 현직 감독 — 시즌 실적만 받고 떠난다(재계약·경질·은퇴
+    # 판정 없음, 다른 구단 후보 아님). 떠난 자리는 아래 공석 채우기가 같은 시장에서 메운다. 없으면 빈 집합 = 예전과 동일.
+    _own_hired = _own_mgr.hired_away(orders=_own_orders)
+    if _own_orders:
+        mgrs = {k: v for k, v in mgrs.items() if v["status"] != _own_mgr.RESERVED}
     _u_mids = _tplan.user_manager_ids()
     if _u_tids or _u_mids:
         ranks = {k: v for k, v in ranks.items() if k not in _u_tids}
@@ -16884,7 +17162,8 @@ def _manager_turnover_run(c, year, season=None):
 
         link = cur_mgr.get(tid)
         if not link:
-            vacancies.append(tid)          # 감독이 없는 팀도 공석이다
+            if tid not in _own_orders:     # [2026-12-22] 구단주가 다음 감독을 정해 둔 팀은 공석이 아니다
+                vacancies.append(tid)      # 감독이 없는 팀도 공석이다
             continue
         m = mgrs.get(link["manager_id"])
         if not m:
@@ -16953,6 +17232,17 @@ def _manager_turnover_run(c, year, season=None):
         tenure_updates.append((t_titles, rank, link["link_id"]))
 
         contract_until = int(m.get("contract_until") or 0)
+        if link["manager_id"] in _own_hired:
+            ends.append((year, "moved", link["link_id"]))
+            m["_left"] = True
+            if tid not in _own_orders:
+                vacancies.append(tid)
+            continue
+        if tid in _own_orders:
+            # [2026-12-22] 구단주가 이미 내보낸 감독 — 시즌 실적(위)만 받고 떠나 무직 후보가 된다.
+            ends.append((year, _own_orders[tid]["end_reason"] or "sacked", link["link_id"]))
+            m["_left"] = True
+            continue
         if tid in _own_tids:
             # 구단주 팀: AI 경질 없음, 계약 만료면 자동 재계약(club_owner.OWNER_AUTO_RENEW_YEARS).
             # 팀별 rng를 쓰지 않고 넘어가지만 rng가 팀마다 따로라 다른 팀 판정에는 영향이 없다.
@@ -16998,9 +17288,9 @@ def _manager_turnover_run(c, year, season=None):
         rprob = max(MANAGER_RENEW_MIN, min(MANAGER_RENEW_MAX, rprob))
         # [2026-11 재계약 — 현재 능력·최근 성적] 난수 소비는 그대로(1회).
         if _job_ab_eval is None:
-            import manager_ability as _mab_r
+            from manager import manager_ability as _mab_r
             _job_ab_eval = _mab_r.JobAbility(c)
-        import manager_ability as _mab_r
+        from manager import manager_ability as _mab_r
         rprob *= _mab_r.renew_ability_mult(m.get("manager_ability"), _job_ab_eval.club(tid, t["level"]),
                                            m.get("recent_perf"))
         if rng.random() < rprob:
@@ -17014,11 +17304,20 @@ def _manager_turnover_run(c, year, season=None):
             stats["contract_end"] += 1
             m["_left"] = True
 
+    if _own_hired:          # 순위 집계에 없던 팀(표본 부족 등)의 합의 감독도 빠짐없이 떠난다
+        for _htid, _hlk in cur_mgr.items():
+            _hm = mgrs.get(_hlk["manager_id"])
+            if _hlk["manager_id"] in _own_hired and _hm and not _hm.get("_left"):
+                ends.append((year, "moved", _hlk["link_id"]))
+                _hm["_left"] = True
+                if _htid not in _own_orders and _htid not in vacancies:
+                    vacancies.append(_htid)
+
     # ══ [2026-10 6번 ④] 능력 성장/하락 — 그 시즌 자리·성적 기준 ══════
     # 거취 판정 뒤·은퇴/시장 앞. 시장 후보 점수(능력 적합도)가 새 능력을 본다.
     # 스위치(MANAGER_GROWTH_ENABLED)가 꺼져 있으면 아무것도 안 한다.
     try:
-        import manager_ability as _mab4
+        from manager import manager_ability as _mab4
         _prog = _mab4.apply_yearly_progression(c, year, club_season=_club_season,
                                                mgr_rows=mgrs)
         if _prog:
@@ -17037,7 +17336,7 @@ def _manager_turnover_run(c, year, season=None):
         # 후임까지 세우므로 "감독 없는 대표팀"이 생기지 않는다.
         # [2026-10 U-23 올림픽 2단계] U-23 감독(status 'u23')도 같은 이유로 여기서 은퇴시키지 않는다 —
         # competition/oly_manager가 연말에 재임을 닫으면서 처리한다.
-        if (m.get("status") or "") in ("nation", "u23"):
+        if (m.get("status") or "") in ("nation", "u23") or mid in _own_hired:
             continue
         in_job = (m.get("status") == "club" and not m.get("_left"))
         age = year - int(m.get("birth_year") or year)
@@ -17089,7 +17388,7 @@ def _manager_turnover_run(c, year, season=None):
     _u23_promo = _u23_promo_ids(c, year)
     from constants import OLY_MGR_PROMO_MIN_GAIN as _u23_gain
     free_ids = [mid for mid, m in mgrs.items()
-                if not m.get("_retired") and mid not in busy
+                if not m.get("_retired") and mid not in busy and mid not in _own_hired
                 and ((m.get("status") or "") not in ("nation", "u23") or mid in _u23_promo)]
     # 경력 수준으로 버킷 — 공석마다 전체 풀을 훑으면 11,000×수천이라 느리다.
     # [2026-10 감독 국적 시장] 버킷을 국적별로 나눈다 — 자리마다 "자국/외국"을
@@ -17263,13 +17562,13 @@ def _manager_turnover_run(c, year, season=None):
     queue.sort(key=lambda t: -teams.get(t, {}).get("level", 0.0))
     # [2026-10 6번 ① 감독 시장] 자리 요구 능력(팀 OVR) — 공석이 있을 때만 집계.
     # 능력 적합도는 후보 점수의 보조축이다(상한/하한·하향 폭·이직 수락은 그대로).
-    import manager_ability as _mab
+    from manager import manager_ability as _mab
     _job_ab = _mab.JobAbility(c) if queue else None
     # [2026-10 선출 감독 전환] 신인 감독 후보가 될 은퇴 선수 풀 — 공석이 있을 때
     # 시즌당 한 번만 읽어 국적별로 묶는다(id 순, 결정성). 이미 감독인 선수는 뺀다.
     _xp_pool = _explayer_pool(c, year) if queue else {}
     # [2026-12 수석코치 2단계] 내부 승격 · 수석 출신 신인 감독(assistant_coach 머리 주석). 꺼져 있으면 None.
-    import assistant_coach as _AC
+    from manager import assistant_coach as _AC
     _acx = _AC.MarketCtx(c, year, salt) if (queue and _AC.enabled()) else None
     # [2026-12-20 산하팀 감독 → 모구단 내부 승격 — constants.AFF_MGR_PROMO_ENABLED 주석] 꺼져 있으면 아무것도 읽지 않는다.
     _apm_on = bool(getattr(_Cpool, "AFF_MGR_PROMO_ENABLED", False)) and bool(queue)
@@ -18251,7 +18550,7 @@ def _manager_turnover_run(c, year, season=None):
     stats["free_pool"] = len(became_free)
     # [2026-10 6번 1단계] 이번 시장에서 새로 데뷔한 신인 감독의 능력치·숨은 상한.
     try:
-        import manager_ability
+        from manager import manager_ability
         stats["ability_filled"] = manager_ability.assign_missing_manager_abilities(
             c, year=year, mode="rookie")
     except Exception as _e:
@@ -18301,12 +18600,29 @@ class _FormCands:
     """[2026-11 신설, 신민용 확정 — 규칙 1 재시도] 받는 팀의 "최종 포메이션 후보"(formation_logic.
     formation_candidate_set) 제공자 — 오프시즌 끝 _shuffle_formations가 고를 수 있는 포메이션 전부(현재 +
     랜덤 항과 무관하게 상위 후보에 들 수 있는 것). 팀당 처음 필요할 때 그 시점 로스터로 한 번 계산해 둔다
-    (같은 이적시장 안의 이후 이동은 반영하지 않는 근사). 난수를 쓰지 않는다."""
+    (같은 이적시장 안의 이후 이동은 반영하지 않는 근사). 난수를 쓰지 않는다.
+    [2026-12-22 성능 — 결과 동일] note(): 처음 필요해진 순간의 로스터(id·포지션·OVR)만 적어 두고 계산은 get() 때로
+    미룬다. 계산은 늘 적어 둔 로스터로 하므로 언제 하든 값이 같다(이 객체가 살아 있는 동안 포메이션·감독·부포 표는
+    바뀌지 않는다 — 이적시장은 끝에 한꺼번에 저장한다)."""
 
     def __init__(self, c):
         self._c = c
         self._cache = {}
         self._meta = None
+        self._first = {}    # {팀: 처음 필요해진 순간의 로스터} — get()이 계산하면 지운다
+        self.rap = {}       # {나이: role_age_penalty} — _vf_beats용
+
+    def note(self, tid, players):
+        """players: 선수 dict 목록 — 그 팀을 처음 판정하는 순간이면 로스터를 적어 둔다."""
+        if self._meta is None:
+            self._load()
+        if tid not in self._cache and tid not in self._first:
+            self._first[tid] = [(p["id"], p["position"], p["ovr"]) for p in players]
+
+    def current(self, tid):
+        """현재 포메이션 — get()이 돌려주는 후보에 항상 들어 있다."""
+        cur = self._meta.get(tid, ("4-4-2", "BALANCED"))[0]
+        return cur if cur in FORMATION_SLOTS else "4-4-2"
 
     def _load(self):
         c = self._c
@@ -18320,14 +18636,17 @@ class _FormCands:
                           or getattr(_sq_c, "SQUAD_BY_FORMATION_V31", False))
 
     def get(self, tid, roster_rows):
-        """roster_rows: (id, 포지션, OVR, ...) 반복자 — 그 팀 현재 로스터."""
+        """roster_rows: (id, 포지션, OVR, ...) 반복자 — 그 팀 현재 로스터(note()로 적어 둔 게 있으면 그것을 쓴다)."""
         v = self._cache.get(tid)
         if v is not None:
             return v
         if self._meta is None:
             self._load()
-        import formation_logic as _flogic
-        import sub_positions as _subp
+        _first = self._first.pop(tid, None)
+        if _first is not None:
+            roster_rows = _first
+        from squad import formation_logic as _flogic
+        from squad import sub_positions as _subp
         cur, tend = self._meta.get(tid, ("4-4-2", "BALANCED"))
         roster = [{"id": r[0], "position": r[1], "ovr": r[2]} for r in roster_rows]
         if not roster:
@@ -18337,7 +18656,7 @@ class _FormCands:
                 _subp.attach(roster)
             allowed = None
             if self._formable:
-                from squad_targets import formable as _sq_formable
+                from squad.squad_targets import formable as _sq_formable
                 _ent = [(p.get("position"), _subp.dict_entry(p)) for p in roster]
                 allowed = {f for f in FORMATION_SLOTS if _sq_formable(_ent, f)} or None
             v = frozenset(_flogic.formation_candidate_set(
@@ -18367,7 +18686,7 @@ def _shuffle_formations(c, forced_teams=None):
          고르지 않는다"는 신민용 요청 반영). 안 걸린 팀은 기존 포메이션
          유지.
     반환: 실제로 포메이션이 바뀐 팀 수(기존 반환값과 동일한 의미)."""
-    import formation_logic as _flogic
+    from squad import formation_logic as _flogic
 
     # [2026-09 — 감독 시스템 ②단계] 성향의 출처를 팀에서 감독으로 옮긴다.
     # teams.tactic_tendency는 지우지 않고 그대로 두지만(①단계 원칙),
@@ -18383,7 +18702,7 @@ def _shuffle_formations(c, forced_teams=None):
     style_by_team, family_by_team = _formation_choice_ctx(c)
     # [2026-10 주포·부포] 부포 보유자가 있을 때만 id까지 읽어 부포를 붙인다(sub_positions.attach).
     # 부포가 없으면(스위치 OFF 포함) 예전 SQL·예전 dict 그대로다.
-    import sub_positions as _subp
+    from squad import sub_positions as _subp
     _sub_on = _subp.active()
     ai_rows = c.execute("SELECT id, team_id, position, ovr FROM ai_players" if _sub_on
                         else "SELECT team_id, position, ovr FROM ai_players").fetchall()
@@ -18402,7 +18721,7 @@ def _shuffle_formations(c, forced_teams=None):
     fit_updates = []         # (fit_bonus, team_id)
     # [2026-10 — 감독 모드 대비] 사용자 감독 팀의 포메이션은 사용자가 정한다 — AI
     # 재검토(감독 교체 강제 포함)를 건너뛰고 적합도만 갱신한다. 지금은 빈 집합.
-    import team_plan as _tplan
+    from squad import team_plan as _tplan
     _user_tids = _tplan.user_team_ids()
     for t in teams:
         roster = roster_by_team.get(t["id"])
@@ -18439,7 +18758,7 @@ def _shuffle_formations(c, forced_teams=None):
                     or (getattr(_sq_c, "FORMATION_REEVAL_FORMABLE", False)
                         and (_CL.full() or getattr(_sq_c, "FORMATION_REEVAL_FORMABLE_ALWAYS", False)))):   # [2026-11-24 (가)]
                 # [2026-10-31] V3도 같은 후보 제외(선발 11명을 못 채우는 포메이션으로 바꾸지 않는다).
-                from squad_targets import formable as _sq_formable
+                from squad.squad_targets import formable as _sq_formable
                 _ent = [(p.get("position"), _subp.dict_entry(p)) for p in roster]
                 _allowed = {f for f in FORMATION_SLOTS if _sq_formable(_ent, f)}
                 SQ2_LOG["form_reeval"] = SQ2_LOG.get("form_reeval", 0) + 1
@@ -18650,7 +18969,7 @@ def apply_squad_turnover_after_movement(rescale_jobs, year, turnover_frac=0.25,
         _lg_tb = None
         if _CL.full():
             # [2026-11-21 B2] 물갈이 신인 칸도 공통 수요 장부의 부족 칸으로(GK는 그대로 GK)
-            import sub_positions as _sp_t
+            from squad import sub_positions as _sp_t
             _fm_t = c.execute("SELECT formation FROM teams WHERE id=?", (team_id,)).fetchone()
             _lg_tb = _CL.TeamBook(team_id, (_fm_t[0] if _fm_t else None),
                                   _CL.target_size(grade, tier, team_id in _youth_aff(c)))
@@ -18718,6 +19037,13 @@ def apply_squad_turnover_after_movement(rescale_jobs, year, turnover_frac=0.25,
             replaced += 1
 
     if del_ids:
+        del_ids = _fam_rescue(c, del_ids, year)   # [2026-12-22 신민용 요청]
+        # [2026-12-22 신민용 확정] 30세 미만은 바로 은퇴시키지 않고 수준이 맞는 팀으로(retire_rules 주석)
+        import time as _time_rl
+        from squad import retire_rules as _RR
+        _rl0 = _time_rl.perf_counter()
+        del_ids = _RR.relocate_cut(c, del_ids, team_ids, year)
+        print(f"[RELEASE] {year} 승강팀 방출 {_RR.LOG} {_time_rl.perf_counter() - _rl0:.2f}s", flush=True)
         _archive_forced_out_players(c, del_ids, year)
         c.executemany("DELETE FROM ai_players WHERE id=?", [(i,) for i in del_ids])
     if new_rows and _YS.on():

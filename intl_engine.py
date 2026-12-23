@@ -16,7 +16,8 @@ intl_engine.py ─ 국제대회(월드컵/대륙컵) 엔진
 """
 
 import random
-import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
+from youth import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
+from competition.league_regions import full_matches as _lg_full   # [2026-12-22 권역 리그] 미국 1부 34경기
 import math
 
 from database import get_conn
@@ -1590,6 +1591,18 @@ def _gather_nat_context(p):
     return my_nats, nat_info, committed
 
 
+def _pct_scoped(fn):
+    """[2026-12-22 성능] 대회를 한꺼번에 만드는 함수 안에서만 세계 전력 순위를 다시 쓴다(national_manager.pct_scope 주석)."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*a, **kw):
+        from manager import national_manager as _nm_ps
+        return _nm_ps.pct_scope(fn)(*a, **kw)
+    return run
+
+
+@_pct_scoped
 def start_qualifying_if_needed(year):
     """[2026-07 신설] 중간 휴식기 시작 주(INTL_QUAL_WEEK) 진입 시 호출.
     올해가 월드컵 해면 지금(비시즌 중간 휴식기, 28~31주) 예선을 생성한다.
@@ -1639,7 +1652,7 @@ def start_qualifying_if_needed(year):
         # 퇴장 정지는 다음 공식 경기로 이월(FIFA 징계규정 69조). 표시용 시즌 누적만 따로 0.
         from game_engine import update_player as _reset_wcq
         try:
-            import card_rules as _cr_q
+            from competition import card_rules as _cr_q
             _cr_q.finalize_family("wc_qual")
             _reset_wcq(season_yellow_wc_qual=0)
         except Exception:
@@ -1705,6 +1718,7 @@ def start_qualifying_if_needed(year):
             add_log(f"⚠ {year}년 {_cq_cont} 대륙컵 예선 생성 오류: {e}", "event")
 
 
+@_pct_scoped
 def start_intl_tournament(year):
     """44주차(INTL_CALLUP_WEEK) 진입 시 호출. 해당 연도 본선/대륙컵/
     클럽월드컵을 생성한다(예선은 이제 start_qualifying_if_needed가
@@ -1820,6 +1834,7 @@ def start_intl_tournament(year):
     _close_other_pending_when_committed(year, slot="yearend")
 
 
+@_pct_scoped
 def start_nations_if_needed(year):
     """[2026-10 4단계 신설, 신민용 확정: "네이션스 2년 주기"] 첫 후반기 A매치 기간
     바로 전 주(constants.NATIONS_CREATE_WEEK=30주) 진입 시 호출.
@@ -2472,7 +2487,7 @@ def _create_one_tournament(year, is_wc, my_continent, p, my_nats, nat_info, comm
     # "목표는 대회 시작 전에 고정. 대회 도중 선수 OVR이 변했다고 목표까지
     # 바뀌면 이상해짐." fix_national_objectives는 멱등이라 재호출해도 안전.
     try:
-        import national_manager as _natmgr
+        from manager import national_manager as _natmgr
         _natmgr.fix_national_objectives(tid)
     except Exception as _e:      # 대표팀 감독 표가 없는 구세이브 등
         add_log(f"[경고] 대표팀 목표 산정 건너뜀({_e})", "sep")
@@ -3258,7 +3273,7 @@ def _v4_on():
     if _v4_module_missing:
         return False
     try:
-        import intl_squad_v4 as _v4
+        from squad import intl_squad_v4 as _v4
         return bool(_v4.V4_ENABLED)
     except ImportError:
         _v4_module_missing = True
@@ -3271,7 +3286,7 @@ def _v4_shrink(matches):
     """생산성·최근폼 표본 보정 배율 = 출전 ÷ (출전 + K). v4가 꺼져 있으면 1.0(예전과 같다)."""
     if not _v4_on():
         return 1.0
-    import intl_squad_v4 as _v4
+    from squad import intl_squad_v4 as _v4
     m = float(matches or 0)
     return m / (m + _v4.V4_SHRINK_K) if m > 0 else 0.0
 
@@ -3299,7 +3314,7 @@ def _v4_candidates(country, year=None):
         cands.extend(dict(c) for c in lst)
     apps = get_player_total_intl_appearances([c["id"] for c in cands])
     try:
-        import sub_positions as _subp
+        from squad import sub_positions as _subp
         _subp.attach(cands, first_only=True)   # [2026-11-25 SUB_POS_V2] 대표팀은 첫 번째 부포만
     except Exception:
         pass
@@ -3334,7 +3349,7 @@ def _v4_my_candidate(p, nat, tournament_id=None):
             "sub_role": p.get("sub_role") or "", "club_tier": p.get("current_tier", 1),
             "club_country": _my_club_country(p)}
     try:
-        import sub_positions as _subp
+        from squad import sub_positions as _subp
         _ms = _subp.my_sub()
         if _ms:
             cand["sub_pos"] = _ms
@@ -3360,7 +3375,7 @@ def _v4_style(country, tournament_id=None):
 
 def _v4_build(country, size, me=None, tournament_id=None):
     """v4 26인 — 반환 intl_squad_v4.build_squad 결과. me가 있으면 후보에 넣고 반드시 포함(이미 발탁된 경우)."""
-    import intl_squad_v4 as _v4
+    from squad import intl_squad_v4 as _v4
     cands = list(_v4_candidates(country))
     force = ()
     if me is not None:
@@ -3497,7 +3512,7 @@ def _v4_side_balance(res, cands, lock_ids=(), country=None, path="", style=None,
     그 안에 안정되지 않으면 "unstable"(합격 처리 안 함).
     formation_fn(squad) → (포메이션, 주전 id 집합) — 테스트용 주입, 기본 = choose_formation(squad, style)."""
     if formation_fn is None:
-        import intl_squad_v4 as _v4m
+        from squad import intl_squad_v4 as _v4m
 
         def formation_fn(sq):
             f_, _xb, asg = _v4m.choose_formation(sq, style)
@@ -3892,7 +3907,7 @@ def _intl_side_place(d, slot, base):
     o = d.get("ovr") or 0
     if o <= 0:
         return 0.0, 0.0
-    from formation_logic import _slot_value
+    from squad.formation_logic import _slot_value
     m = _slot_value(d, slot) / o
     return base * m, m
 
@@ -3942,7 +3957,7 @@ def _intl_rebuild_side_groups(country, quota_by_group, my_side, grp_picks, nat_b
     grp_picks = {그룹: [기존 선발 선수]}. 반환 ({그룹: [선수(원본 dict), 채운 순서]}, {선수 id: 배치 점수}) 또는
     None(측면 그룹 정원이 없음). role_rows(리스트)를 넘기면 측면 카드 후보 라인 행을 쌓는다(표시 전용)."""
     from database import get_player_total_intl_appearances
-    import sub_positions as _subp
+    from squad import sub_positions as _subp
     side_grps = [g for g in quota_by_group if g in _INTL_SIDE_SLOTS and (quota_by_group.get(g) or 0) > 0]
     if not side_grps:
         return None
@@ -4102,7 +4117,7 @@ def intl_my_join_drops(result, my_pos, target, my_sub=None):
     from collections import Counter
     rows = sorted([dict(r) for r in result], key=lambda r: ((r.get("ovr") or 0), -(r.get("age") or 0)))
     try:
-        import sub_positions as _sp
+        from squad import sub_positions as _sp
         _sp.attach(rows, first_only=True)   # [2026-11-25 SUB_POS_V2] 대표팀은 첫 번째 부포만
     except Exception:
         pass
@@ -4792,7 +4807,7 @@ def _check_selection(p, my_grade, country="", continent="", tournament_id=None):
         _me = _v4_my_candidate(p, nat, tournament_id)
         if _me is None:
             return False
-        import intl_squad_v4 as _v4
+        from squad import intl_squad_v4 as _v4
         from constants import INTL_SQUAD_TOTAL
         _cands_me = list(_v4_candidates(nat)) + [_me]
         _res = _v4.build_squad(_cands_me, INTL_SQUAD_TOTAL,
@@ -5291,7 +5306,7 @@ def _rank_rows_by_power(rows):
     통합 연맹(아시아+오세아니아, 남미+북미)도 대륙별 순위를 따로 매기지 않고 세계 순위 순서 그대로
     한 줄로 선다(예: 호주 세계 36위·대한민국 세계 45위면 호주가 위). 동점이면 기존 순서(OVR 정렬 전
     입력 순서) 유지. 각 행에 "power_rating"을 남긴다(디버그용)."""
-    from power_ranking import country_selection_ratings
+    from records.power_ranking import country_selection_ratings
     conn = get_conn()
     try:
         pr = country_selection_ratings(conn, [r.get("name", "") for r in rows])
@@ -5624,7 +5639,7 @@ def _create_qual_tournament(year, qual_kind, continent, p, my_nats, nat_info, co
 
     # [2026-11 국가대표 평가 v2] 참가국·조가 확정되고 경기는 0개인 지금 예선 목표를 굳힌다(national_eval).
     try:
-        import national_eval as _nev
+        from manager import national_eval as _nev
         if _nev.enabled():
             _cq = get_conn()
             try:
@@ -6570,10 +6585,10 @@ def _intl_formation_compute(conn, tournament_id, country, pool):
     mgr_id, style = _intl_manager_style(conn, tournament_id, country)
     if not name and _v4_on():
         # [2026-11 v4] 26인(+ 발탁된 나) 선발 점수 × 자리 적합도로 포메이션별 베스트 11 → 전력 85 + 성향 15.
-        import intl_squad_v4 as _v4
+        from squad import intl_squad_v4 as _v4
         name = _v4.choose_formation(_v4_pool_with_scores(tournament_id, country, pool), style)[0]
     if not name:
-        from formation_logic import prep_roster, choose_formation_prepped
+        from squad.formation_logic import prep_roster, choose_formation_prepped
         import zlib as _z
         from database import get_world_salt
         rng = random.Random(_z.crc32(
@@ -6593,7 +6608,7 @@ def preview_intl_lineup(tournament_id, country, pool):
     예전처럼 경기 쪽(_intl_formation_for)이 한다(화면을 열었는지와 무관하게 경기 결과가 같다).
     반환: (포메이션 이름, FORMATION_SLOTS 순서 라인업[행 dict 또는 None]) — 풀이 8명 미만이면 (None, None)."""
     from constants import FORMATION_SLOTS
-    from formation_logic import _greedy_fill_slots
+    from squad.formation_logic import _greedy_fill_slots
     if not pool or len(pool) < 8:
         return None, None
     key = (tournament_id, country)
@@ -6652,7 +6667,7 @@ def preview_intl_lineup(tournament_id, country, pool):
                     lineup.append(id_to_row.get(lst.pop(0)["id"]) if lst else None)
                 if sum(1 for x in lineup if x is not None) >= target_n:
                     return formation, lineup
-            import intl_squad_v4 as _v4
+            from squad import intl_squad_v4 as _v4
             _sp = [c for c in _v4_pool_with_scores(tournament_id, country, pool) if c["id"] != -1]
             _asg, _m = _v4.best_xi(list(slot_order), _sp)
             lineup = [id_to_row.get(c["id"]) if (c is not None) else None for _s, c in _asg]
@@ -6800,7 +6815,7 @@ def _pick_intl_starters(tournament_id, country, avg_ovr):
     (경기 결과 자체는 이 함수와 무관하게 이미 팀 평균 OVR로 결정돼
     있어 영향 없음)."""
     from database import get_or_create_intl_squad, set_intl_squad_starters
-    from formation_logic import _greedy_fill_slots
+    from squad.formation_logic import _greedy_fill_slots
     pool = get_or_create_intl_squad(tournament_id, country, avg_ovr, _INTL_MATCHDAY_FULL_POS)
     if len(pool) < 8:
         return []
@@ -6851,7 +6866,7 @@ def _pick_intl_starters(tournament_id, country, avg_ovr):
     if _v4_on():
         # [2026-11 v4] 주전 = 선발 점수 × 자리 적합도 최적 배정(OVR−나이 대신). AI 26인 풀 기준(내 선수 기용은
         # 경기 쪽 기존 규칙 그대로).
-        import intl_squad_v4 as _v4
+        from squad import intl_squad_v4 as _v4
         _sp_all = _v4_pool_with_scores(tournament_id, country, pool)
         _sp = [c for c in _sp_all if c["id"] != -1]
         _asg, _m = _v4.best_xi(list(FORMATION_SLOTS.get(formation, _INTL_MATCHDAY_STARTER_POS)), _sp)
@@ -6899,7 +6914,7 @@ def _fill_intl_starter_slots(tournament_id, country, pool, starters):
     값이 시간이 지나며 조용히 바뀌던 문제가 여기서 끝난다).
     """
     from database import set_intl_squad_starters
-    from formation_logic import _greedy_fill_slots
+    from squad.formation_logic import _greedy_fill_slots
     from constants import FORMATION_SLOTS
     if not starters:
         return {}
@@ -6984,7 +6999,7 @@ def _pick_intl_substitutes_v2(starters, pool, n_subs):
     if n_subs <= 0:
         return []
     from constants import POSITION_COMPAT
-    from formation_logic import _slot_value
+    from squad.formation_logic import _slot_value
     starter_ids = {r["id"] for r in starters}
     on_field = [r for r in starters
                 if r.get("position") != "GK" and (r.get("slot") or r.get("position")) != "GK"]
@@ -7037,7 +7052,7 @@ def _intl_tactical_lineup(tournament_id, country, avg_ovr):
     표시된다(_intl_formation_for 참고 — 이 함수와 _pick_intl_starters가
     항상 같은 포메이션을 쓰도록 세션 캐시로 통일돼 있음)."""
     from database import get_or_create_intl_squad
-    from formation_logic import _greedy_fill_slots
+    from squad.formation_logic import _greedy_fill_slots
     from constants import FORMATION_SLOTS
     pool = get_or_create_intl_squad(tournament_id, country, avg_ovr, _INTL_MATCHDAY_FULL_POS)
     if len(pool) < 8:
@@ -7084,7 +7099,7 @@ def _intl_manager_type(t, country):
 
 
 def _intl_form_history(t, country):
-    import form_rule as _fr
+    from squad import form_rule as _fr
     conn = get_conn()
     try:
         return _fr.history(conn, _fr.team_key("intl", f"intl:{t['id']}", country))
@@ -7097,7 +7112,7 @@ def _intl_form_lineup(t, country, lineup, formation, avg_ovr, match_id):
     이 대회 경기를 아주 못한 선수만(constants.NAT_FORM_BENCH_ADD) 이번 경기 선발에서 뺀다 — 고정 주전 자체는 안 바뀌어
     다음 경기엔 다시 판정한다. 대신할 선수는 26인 명단에서. 반환 (lineup, [빠진 선수 이름]). 엔진 경기에서만 부른다."""
     try:
-        import form_rule as _fr
+        from squad import form_rule as _fr
         from constants import FORMATION_SLOTS
         if not lineup:
             return lineup, []
@@ -7123,7 +7138,7 @@ def _intl_form_lineup(t, country, lineup, formation, avg_ovr, match_id):
 def _intl_my_form(t, country):
     """내 국가대표 벤치 판정에 넘길 폼 — 이 대회에서 아주 못할 때만 {"add", "manager_type"}, 아니면 None."""
     try:
-        import form_rule as _fr
+        from squad import form_rule as _fr
         add, _gap = _fr.form_of(_intl_form_history(t, country), _fr.ME, nat=True)
         return {"add": add, "manager_type": _intl_manager_type(t, country)} if add > 0 else None
     except Exception:
@@ -7190,7 +7205,7 @@ def _sim_ai_match(t, m, my_played=False, conn=None, reason="injury", batch=None)
                              h_mgr=_hm, a_mgr=_am)
     pso_winner, pso_score = "", ""
     if knockout and outcome == "draw":
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 공식 경기는 고정 주전 11명
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 공식 경기는 고정 주전 11명
         win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], he["ovr"], ae["ovr"],
                                                         neutral=_neutral, year=t.get("year"))
         pso_winner = m["home"] if win_home else m["away"]
@@ -7233,13 +7248,13 @@ def _sim_ai_match(t, m, my_played=False, conn=None, reason="injury", batch=None)
             outcome = "draw" if hs == as_ else ("home" if hs > as_ else "away")
             pso_winner, pso_score = "", ""
             if knockout and outcome == "draw":
-                import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수
+                from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수
                 win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], he["ovr"], ae["ovr"],
                                                                 sim=_csim, neutral=_neutral, year=t.get("year"))
                 pso_winner = m["home"] if win_home else m["away"]
             _cov_ids = _intl_participant_ids(_cpr)
             try:
-                import real_stats as _rs
+                from match_sim import real_stats as _rs
                 _rc = get_conn()
                 _ry = t.get("year")
                 _rs.record(_rc, {"comp": "intl", "tkey": f"intl:{t['id']}", "home": m["home"], "away": m["away"]},
@@ -7524,7 +7539,7 @@ def simulate_my_match(week, p, day=None):
     _prep = None
     if not _is_oly_t:
         try:
-            import card_rules as _cr
+            from competition import card_rules as _cr
             _prep = _cr.prepare_intl_match(p, t, m.get("stage"))
         except Exception as _cre:
             print("card_rules 국가대표 경기 준비 오류(예전 규칙으로):", _cre)
@@ -7608,7 +7623,7 @@ def simulate_my_match(week, p, day=None):
                 raise ValueError("intl squad pool too small")
             _hl, _hn = _intl_form_lineup(t, m["home"], _hl, _hfm, he["ovr"], m["id"])   # [2026-12-18] 아주 부진한 주전만
             _al, _an = _intl_form_lineup(t, m["away"], _al, _afm, ae["ovr"], m["id"])
-            import form_rule as _fr_n
+            from squad import form_rule as _fr_n
             _fr_n.note(m["home"], m["away"], {"home": _hn, "away": _an})
             _me_spec = _chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start"))
             if _me_spec.get("player"):
@@ -7684,7 +7699,7 @@ def simulate_my_match(week, p, day=None):
     pso_winner, pso_score = "", ""
     _pso_res = None
     if knockout and outcome == "draw":
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
         win_home, pso_score, _pso_res = _so.resolve_nat(t["id"], m["home"], m["away"], h_ovr, a_ovr,
                                                         sim=_chain, neutral=_neutral_k, year=t.get("year"))
         pso_winner = m["home"] if win_home else m["away"]
@@ -7902,7 +7917,7 @@ def simulate_my_match(week, p, day=None):
     away_disp = f"{ae['flag']}{m['away']}"
     pso = {"won": pso_winner == nat, "score": pso_score} if pso_winner else None
     if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
-        import shootout as _so
+        from competition import shootout as _so
         pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
@@ -8495,7 +8510,7 @@ def _finalize_qual_po(t):
             _outcome = _match_outcome(home["ovr"], away["ovr"], True)
             _pso_w, _pso_s = "", ""
             if _outcome == "draw":
-                import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+                from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
                 _win_home, _pso_s, _pso_res = _so.resolve_nat(tid, home["country"], away["country"],
                                                               home["ovr"], away["ovr"], neutral=False,
                                                               year=t.get("year"))
@@ -9315,7 +9330,7 @@ def _finish_tournament(t, final_week):
     # 있다. 클럽 감독 시장(_manager_turnover)은 주 52→1 전환에서 도니까
     # 여기서 무직이 된 감독은 같은 해 클럽 시장에 곧바로 후보로 들어간다.
     try:
-        import national_manager as _natmgr
+        from manager import national_manager as _natmgr
         _natmgr.evaluate_national_tournament(tid)
     except Exception as _e:
         add_log(f"[경고] 대표팀 감독 평가 건너뜀({_e})", "sep")
@@ -10081,7 +10096,7 @@ def _v41_ai_half_stats(candidates, year):
                 m = int(round(tm * share))
                 rr = random.Random(zlib.crc32(f"half:{salt}:{c['id']}:{year}".encode("utf-8")))
                 pos = c.get("position") or "CM"
-                full = max(1, (lsize.get(l, 20) - 1) * legs_for_team_count(lsize.get(l, 20)))
+                full = _lg_full(l, lsize.get(l, 20)) or max(1, (lsize.get(l, 20) - 1) * legs_for_team_count(lsize.get(l, 20)))
                 g = a = cs = sv = gc = 0
                 if pos == "GK":
                     cs = int(round(tcs * share))

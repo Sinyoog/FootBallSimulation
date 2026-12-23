@@ -722,17 +722,24 @@ class MainWindow(QMainWindow):
         # 먼저 저장해버리면 main이 hist보다 앞서가는 상태가 되므로, 최후의
         # 자동저장 시점 그대로 남기는 쪽이 더 안전하다(앱 종료 자체는
         # 막지 않는다).
+        import time
+        t0, note = time.perf_counter(), "저장 실패"      # [2026-12-23] 끄는 시간 로그용(main._log_close)
         try:
-            from database import flush_to_disk, wait_for_pending_flush, history_drain
-            wait_for_pending_flush()
-            history_drain()
+            # [2026-12-22 신민용 승인] 위 순서(자동저장 대기 → 기록 큐 비우기 → 마지막 저장)는 save_session 안에 그대로 있고,
+            # 마지막으로 저장한 뒤 바뀐 것이 없으면 저장만 건너뛴다.
+            from database import save_session
             # [2026-09 신설, 신민용 리포트: "끌 때 데이터가 많으면 시간이
             # 걸린다"] 여기 도달한 시점엔 위 wait_for_pending_flush()로
             # 진행 중이던 자동저장까지 이미 다 끝났고, 앱이 닫히는 중이라
             # 더 이상 게임 진행 스레드가 같은 DB를 건드리지 않는다 —
             # final=True로 자동저장용 청크(sleep 누적) 백업을 건너뛰고
             # 한 번에 저장한다(database.flush_to_disk 참고).
-            flush_to_disk(final=True)
+            note = "저장함" if save_session() else "바뀐 것이 없어 저장 안 함"
+        except Exception as e:
+            print(f"[저장] 종료 저장 실패(마지막 자동저장까지 남음): {e!r}")
+        try:
+            from PyQt6.QtWidgets import QApplication
+            QApplication.instance()._close_info = (time.perf_counter() - t0, note)
         except Exception:
             pass
         event.accept()

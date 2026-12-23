@@ -21,7 +21,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import constants as C          # noqa: E402
-import squad_targets as ST     # noqa: E402
+from squad import squad_targets as ST     # noqa: E402
 
 MID = ("CDM", "CM", "CAM")
 

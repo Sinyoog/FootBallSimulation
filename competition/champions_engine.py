@@ -68,7 +68,7 @@ def _get_field_pos(p):
         formation = (row["formation"] if row else None) or "4-4-2"
         slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
         # [2026-10 주포·부포] 내 부포 슬롯은 순위 SUB_POS_RANK(부포 = OVR −1, 클럽 대항전 = 클럽 범위)
-        import sub_positions as _subp
+        from squad import sub_positions as _subp
         _my_sub = _subp.my_entry()      # [2026-11-25 SUB_POS_V2] 2개면 튜플
         if _my_sub:
             return _subp.best_slot(primary, _my_sub, slots)
@@ -635,9 +635,9 @@ def _standings_or_pseudo(league_id, season):
     """season<1(1년차, 참고할 직전 시즌 자체가 없음)이면 가상 순위,
     아니면 실제 순위표. _select_entries/_is_my_team_cl_qualified 공용."""
     from game_engine import get_league_standings
-    if season < 1:
-        return _pseudo_season_standings(league_id)
-    return get_league_standings(league_id, season=season)
+    from competition.league_regions import qualification_order   # [2026-12-22] 권역 리그(미국 1부)는 출전권 순서가 따로 있다
+    rows = _pseudo_season_standings(league_id) if season < 1 else get_league_standings(league_id, season=season)
+    return qualification_order(league_id, rows, season)
 
 
 def _is_my_team_cl_qualified(p, my_tid, season, year=None):
@@ -889,14 +889,14 @@ def sim_my_cl_match_as_ai(week, p, reason="injury", day=None):
                             extra_time=(m["stage"] != "league" and _leg != 1),
                             agg_home=_agg[0], agg_away=_agg[1],
                             strength_rule=_cont_rule(CHAMPIONS_CFG, t),
-                            match_ctx=__import__("team_plan").match_ctx("cont", m["stage"], "cl_matches", m["id"],
+                            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx("cont", m["stage"], "cl_matches", m["id"],
                                                                         m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
     _sim_ai_match(t, m, my_played=False, reason=reason,
                   forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     from game_engine import update_player, _calc_manager_rel
     update_player(manager_relation=_calc_manager_rel(p, 0, "", played=False, not_played_penalty=2))
     # [2026-10 신민용 요청] 내가 결장한 이 경기도 경기 상세를 볼 수 있게 — 체인 엔진 기록(나 없음)을 관전 기록으로 저장.
-    import controlled_matches as _cm_abs
+    from match_sim import controlled_matches as _cm_abs
     finalize_ties(CHAMPIONS_CFG, t)   # [2026-11-13] 2차전이면 합산·진출팀 기록
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
                               (_stage_label(f"{t.get('name') or '챔피언스리그'} {stage_ko_of(CHAMPIONS_CFG, m, '')}", _leg)
@@ -938,7 +938,7 @@ def simulate_my_cl_match(week, p, day=None):
 
     # [2026-10 대회별 카드 규칙] UEFA 63조 — 3장(이후 홀수)째 정지, 8강 종료 후 누적 소멸.
     try:
-        import card_rules as _cr
+        from competition import card_rules as _cr
         _cr.prepare_club_europe_match(p, f"cl_tournaments:{t['id']}", m.get("stage"))
     except Exception as _cre:
         print("card_rules 챔스 경기 준비 오류(예전 규칙으로):", _cre)
@@ -1022,7 +1022,7 @@ def simulate_my_cl_match(week, p, day=None):
             agg_home=_agg[0], agg_away=_agg[1],
             me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
             strength_rule=_cont_rule(CHAMPIONS_CFG, t),   # [2026-11 전력 기준 통일] + 득점 배율
-            match_ctx=__import__("team_plan").match_ctx("cont", m["stage"], "cl_matches", m["id"],
+            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx("cont", m["stage"], "cl_matches", m["id"],
                                                         m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
@@ -1046,7 +1046,7 @@ def simulate_my_cl_match(week, p, day=None):
     _pso_res = None
     is_ko = (m["stage"] != "league")  # [2026-07 버그 수정] 조별리그->리그 스테이지 개편 후 남아있던 옛 스테이지명 비교
     if is_ko and needs_decider(_leg, hs, as_, _agg):   # [2026-11-13] 2차전은 합산 동점일 때
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
         win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
                                                          sim=_chain, comp="cl_matches", neutral=_neutral_stage)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -1203,7 +1203,7 @@ def simulate_my_cl_match(week, p, day=None):
     away_disp = f"{ae['flag']}{ae['team_name']}({ae.get('country','?')})"
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
     if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
-        import shootout as _so
+        from competition import shootout as _so
         pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,
@@ -1402,7 +1402,7 @@ def _award_cl_awards(t, my_tid, mode="finish"):
     # 우리 팀 AI 선수(예전엔 후보에서 빠져 있었다)는 실측 기록으로 후보에 넣는다(real_stats.apply_to_award_pool).
     # 추정치 난수 소비 순서는 위 루프 그대로다.
     try:
-        import real_stats as _rs
+        from match_sim import real_stats as _rs
         pool = _rs.apply_to_award_pool(conn, pool, "cl", f"cl_tournaments:{tid}", "cl_matches", tid, my_tid,
                                        GK_POS, ALL_POS)
     except Exception as _rse:

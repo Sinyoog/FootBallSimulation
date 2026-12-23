@@ -40,7 +40,7 @@
   계약 칸은 입대 때만 "2년". 선수검색 상세 표 9번째 칸 "군대"(한국 선수만
   보임, 어떤 난이도에서도 편집 불가): 면제/미필/복무중/군필.
 """
-import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
+from youth import virtual_youth as _VY   # [2026-11-22 1단계] 가상 유스 공통 판정
 from constants import (
     MILITARY_ENABLED, MILITARY_COUNTRY, MILITARY_TARGET_NATIONALITY,
     MILITARY_STATUS_NONE, MILITARY_STATUS_LABELS,
@@ -331,7 +331,7 @@ def national_regular_ids(conn, year) -> set:
 def compute_roles_for_teams(conn, team_ids) -> dict:
     """{player_id: 역할 라벨} — 팀 로스터 전체로 formation_logic.compute_squad_roles를
     돌린다(시즌 기록이 없는 게임 시작 시점용)."""
-    from formation_logic import compute_squad_roles
+    from squad.formation_logic import compute_squad_roles
     team_ids = sorted(set(t for t in team_ids if t))
     out = {}
     for i in range(0, len(team_ids), 500):
@@ -1045,7 +1045,7 @@ def _single_match(conn, year, stage, home, away):
     if res == "draw":
         # [2026-12-01] 승부차기 공통 시스템(킥별). 예전엔 resolve_pso가 돌려주는 (승자가 홈인가, 점수) 묶음을
         # 그대로 res에 넣어 아래 res == "home"이 늘 거짓 — 군 리그 PO 승부차기는 언제나 원정 팀이 이겼다(버그).
-        import shootout as _so
+        from competition import shootout as _so
         _wh, _pso_s, _pso_res = _so.resolve_club(home, away, h, a, comp="military", neutral=True, conn=conn,
                                                  year=year)
         res = "home" if _wh else "away"

@@ -149,9 +149,7 @@ def t5():
             if p["conceived_year"] - pby > F.PREG_LAST_AGE:
                 bad.append(("49세 초과 임신", m["id"]))
             prev = p["conceived_year"]
-        # [2026-12-20] 마지막 출산이 쌍둥이면 목표 + 1명까지 허용(남은 자리 1에서도 쌍둥이 가능)
-        last_twin = bool(preg) and preg[-1]["count"] == 2
-        if len(kids) > m["target_children"] + (1 if last_twin else 0):
+        if len(preg) > m["target_children"]:              # [2026-12-22] 쌍둥이는 1명으로 센다 = 출산 횟수가 목표 이하
             bad.append(("목표 초과", m["id"]))
         for k in kids:
             if k["birth_week"] != F.BIRTH_WEEK:
@@ -447,22 +445,26 @@ def t17():
     old = (F.TWIN_P, F.PREG_PROB)
     F.TWIN_P, F.PREG_PROB = 1.0, ((99, 1.0),)
     try:
-        n1 = F.judge_pregnancy(c, m, 2001, 1)                 # 자리 5 → 쌍둥이 2
+        # [2026-12-22] 쌍둥이는 1명으로 센다 — 첫 출산이 쌍둥이여도 자리는 하나만 쓰고 5번까지 낳는다
+        n1 = F.judge_pregnancy(c, m, 2001, 1)
+        r0 = F.remaining_slots(c, m)                          # 임신 중에도 1자리
         F.deliver(c, F._row(c, "SELECT * FROM family_pregnancies ORDER BY id DESC LIMIT 1"), 2001, 41, 1)
-        _force_preg(c, 1, 2003); F.on_week(2003, 41, c)      # 3명
-        _force_preg(c, 1, 2005); F.on_week(2005, 41, c)      # 4명
-        m = F._row(c, "SELECT * FROM family_members WHERE is_player=1")
-        n2 = F.judge_pregnancy(c, m, 2007, 1)                 # [2026-12-20] 자리 1이어도 쌍둥이 2 → 6명
-        F.deliver(c, F._row(c, "SELECT * FROM family_pregnancies ORDER BY id DESC LIMIT 1"), 2007, 41, 1)
+        rem = [r0, F.remaining_slots(c, m)]
+        for y in (2003, 2005, 2007):
+            _force_preg(c, 1, y); F.on_week(y, 41, c)
+            rem.append(F.remaining_slots(c, m))
+        n2 = F.judge_pregnancy(c, m, 2009, 1)                 # 마지막 자리에서도 쌍둥이 가능
+        F.deliver(c, F._row(c, "SELECT * FROM family_pregnancies ORDER BY id DESC LIMIT 1"), 2009, 41, 1)
+        n3 = F.judge_pregnancy(c, m, 2011, 1)                 # 자리 없음
     finally:
         F.TWIN_P, F.PREG_PROB = old
-    set_now(c, 2009, 1)
+    set_now(c, 2012, 1)
     full = F.player_birth_status(c)["reason"]
     kids = c.execute("SELECT COUNT(*) FROM family_members WHERE is_player=0").fetchone()[0]
     cap = c.execute("SELECT talent_cap FROM my_player").fetchone()[0]
-    check("T17 최대 5명 · 마지막이 쌍둥이면 6명(남은 자리 1에서도 쌍둥이)·누적 −6 · 그 뒤 full",
-          n1 == 2 and n2 == 2 and full == "full" and kids == 6 and cap == 84,
-          f"첫 임신 {n1}명, 마지막 {n2}명, 상태 {full}, 아이 {kids}, 한계 {cap}")
+    check("T17 최대 5명, 쌍둥이는 1명으로 셈(첫·마지막 출산 쌍둥이 → 아이 7명) · 페널티는 아이 수대로 · 그 뒤 full",
+          n1 == 2 and rem == [4, 4, 3, 2, 1] and n2 == 2 and n3 == 0 and full == "full" and kids == 7 and cap == 83,
+          f"첫 임신 {n1}명, 남은 자리 {rem}, 마지막 {n2}명, 그 뒤 {n3}, 상태 {full}, 아이 {kids}, 한계 {cap}")
 
 
 def t18():
@@ -482,7 +484,7 @@ def t18():
 # ── T19 가문 지도자 재능 꼬리(5단계) ─────────────────────────────────────────────────────────────────────
 def t19():
     import random as _r
-    import manager_ability as mab
+    from manager import manager_ability as mab
     from constants import MANAGER_ROOKIE_TALENT_TIERS as TT
     same_state = same_val = n_cmp = 0
     hits = {"genius": 0, "none": 0}
@@ -521,7 +523,7 @@ def t19():
 # ── T20 유스 감독 친정 우선 분기 지휘 재능 배율(2026-12-19 확정) ─────────────────────────────────────────
 def t20():
     import random as _r
-    import youth_coach as YC
+    from youth import youth_coach as YC
     import constants as C
     pool = {"대한민국": [(i, 1980, 60) for i in range(1, 11)]}
     home = {500: {1, 2, 3, 4}}
@@ -862,10 +864,10 @@ def t25():
     amer = lambda d: sum(v for k, v in d.items() if k in ("브라질", "미국"))
     near = lambda x, y, t=0.012: abs(x - y) < t
     ok = (near(a.get("잉글랜드", 0), 0.63) and near(a.get("대한민국", 0), 0.25) and near(eur(a), 0.08, 0.008)
-          and near(amer(a), 0.04, 0.006)
+          and near(amer(a) + asia(a), 0.04, 0.006) and asia(a) > 0      # [2026-12-23] 먼 나라에 아시아도 들어간다
           and near(a2.get("잉글랜드", 0), 0.55) and near(a2.get("일본", 0), 0.08, 0.008) and near(a2.get("대한민국", 0), 0.25)
           and near(b.get("잉글랜드", 0), 0.82) and near(b.get("대한민국", 0), 0.08, 0.008) and near(eur(b), 0.07, 0.008)
-          and near(amer(b), 0.03, 0.006)
+          and near(amer(b) + asia(b), 0.03, 0.006) and asia(b) > 0
           and near(h.get("대한민국", 0), 0.90) and near(asia(h), 0.07, 0.008)
           and near(sum(v for k, v in h.items() if k not in ("대한민국", "일본", "중국")), 0.03, 0.006)
           and all("군대" not in d for d in (a, b, h, a2)))
@@ -874,6 +876,22 @@ def t25():
           "빈 칸은 기본 나라로 · 군대 없음", ok,
           f"한국 국적 잉글랜드 거주 [{fmt(a)}] / + 일본 리그 경력 [{fmt(a2)}] / 이중국적 잉글랜드 거주 [{fmt(b)}] / "
           f"한국 거주 [{fmt(h)}]")
+
+
+def t34():
+    """[2026-12-23] 먼 나라 칸 — 전 대륙 · 강국 쪽으로 올라갈수록 어렵게(반대는 감점 없음)."""
+    meta = {"잉글랜드": ("유럽", 5, None, "S"), "스위스": ("유럽", 15, None, "A"), "라트비아": ("유럽", 128, None, "E"),
+            "일본": ("아시아", 20, None, "A"), "베트남": ("아시아", 112, None, "D"), "나이지리아": ("아프리카", 29, None, "B"),
+            "브라질": ("남미", 2, None, "S"), "미국": ("북미", 19, None, "A"), "호주": ("오세아니아", 30, None, "B")}
+    pool = lambda h: dict(F._far_pool(meta, h, {h}))
+    eng, vn = pool("잉글랜드"), pool("베트남")
+    raw = dict(F._far_pool({k: v[:3] + (None,) for k, v in meta.items()}, "베트남", {"베트남"}))     # 등급을 안 볼 때
+    ok = (set(eng) == set(meta) - {"잉글랜드", "스위스", "라트비아"} and "일본" not in vn
+          and abs(eng["일본"] + eng["베트남"] - F.SPOUSE_FAR_CONT_W["아시아"]) < 1e-9         # 강국 → 약한 나라 감점 없음
+          and abs(vn["잉글랜드"] / raw["잉글랜드"] - 0.125) < 1e-9 and abs(vn["스위스"] / raw["스위스"] - 0.25) < 1e-9
+          and abs(vn["라트비아"] / raw["라트비아"] - 1.0) < 1e-9)
+    check("T34 먼 나라 — 유럽인에게 아시아·아프리카 · 베트남 → 잉글랜드 1/8 · 내려가는 쪽 감점 없음", ok,
+          f"잉글랜드 기준 {eng} / 베트남 기준 {vn}")
 
 
 # ── T26 선수 출신 감독 연결(2026-12-20 성능 개선) — 예전 UPDATE 식과 결과가 같은가 ───────────────────────────────
@@ -927,7 +945,7 @@ def t26():
 
 # ── T27 가문 지도자 진입 — 유스 26세·수석 28세 · 재능에 맞는 자리 · 나라별 (유스 + 수석) 절반 상한(2026-12-20) ────────────
 def t27():
-    from assistant_coach import coach_center
+    from manager.assistant_coach import coach_center
     c = new_db(27)
     c.execute("CREATE TABLE managers(id INTEGER PRIMARY KEY, assistant_ability INTEGER, status TEXT, retired INTEGER)")
     c.executemany("INSERT INTO managers(assistant_ability, status, retired) VALUES(?, 'assistant', 0)",
@@ -1246,7 +1264,7 @@ def t33():
 
 def main():
     for t in (t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t15, t16, t17, t18, t19, t20, t21, t22, t23, t24, t25,
-              t26, t27, t28, t29, t30, t31, t32, t33):
+              t26, t27, t28, t29, t30, t31, t32, t33, t34):
         t()
     for name, ok, d in RESULTS:
         print(("통과 " if ok else "실패 ") + name + (f"  — {d}" if d else ""))

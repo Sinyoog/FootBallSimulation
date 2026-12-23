@@ -250,7 +250,7 @@ def natural_positions_for_slot(slot):
     가장 좋은 등록 포지션들. LM/RM은 LW/RW, LWB/RWB는 LB/RB가 된다."""
     v = _NATURAL_FOR_SLOT.get(slot)
     if v is None:
-        from formation_logic import _mismatch_rank
+        from squad.formation_logic import _mismatch_rank
         ranks = {p: _mismatch_rank(p, slot) for p in _REG_POSITIONS}
         best = min(ranks.values())
         v = frozenset(p for p, r in ranks.items() if r == best)
@@ -416,7 +416,7 @@ def _formation_rng(year, kind, country, mgr_id=0):
 def _choose_formation(pool, year, kind, country, style=None, mgr_id=0):
     """후보 풀 상위 26명(선발 점수)과 감독 성향으로 포메이션을 고른다 — 클럽·대표팀과 같은
     선택기(choose_formation_prepped). 전역 난수 불사용(나라·연도별 고정 난수)."""
-    from formation_logic import prep_roster, choose_formation_prepped
+    from squad.formation_logic import prep_roster, choose_formation_prepped
     top = sorted(pool, key=lambda c: (-c["_score"], c["id"]))[:26]
     rng = _formation_rng(year, kind, country, mgr_id)
     name, _pen = choose_formation_prepped(
@@ -426,7 +426,7 @@ def _choose_formation(pool, year, kind, country, style=None, mgr_id=0):
 
 
 def _eff(c, slot):
-    from formation_logic import _mismatch_penalty
+    from squad.formation_logic import _mismatch_penalty
     return c["_score"] * (1.0 - _mismatch_penalty(c["position"], slot))
 
 
@@ -968,7 +968,7 @@ def _create_qual(year, conf, p, my_nats, nat_info, committed):
         store_squad(tid, r["name"], None if r["name"] in cand_nats else plans[r["name"]])
     # [2026-11 국가대표 평가 v2] U-23 예선 목표 — 예선 명단 전력(oly_squad_meta)으로 굳힌다.
     try:
-        import national_eval as _nev
+        from manager import national_eval as _nev
         if _nev.enabled():
             _cq = get_conn()
             try:

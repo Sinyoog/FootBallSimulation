@@ -269,7 +269,7 @@ def _default_stages():
 def fix_objectives(tournament_id, conn=None):
     """본선 참가국의 U-23 전력 순위로 목표를 굳힌다(멱등). 전력 = 본선 명단 전력(oly_squad_meta.ovr).
     목표 규칙은 성인 대표팀 본선과 같다(national_manager.national_objective_in_field)."""
-    from national_manager import national_objective_in_field
+    from manager.national_manager import national_objective_in_field
     own = conn is None
     conn = conn or get_conn()
     try:
@@ -316,7 +316,7 @@ def fix_objectives(tournament_id, conn=None):
 def _olympic_results(conn, year, salt_stats):
     """올림픽 해 평가 재료 — {나라: (목표, 목표rank, 결과키, 결과rank, 약팀 보정용 백분위)}.
     본선 참가국 + 예선 탈락국. 예선 명단에도 못 든 나라(예선 진출 실패)는 없다(호출부가 중립 처리)."""
-    from national_manager import country_stage_results, national_objective_in_field
+    from manager.national_manager import country_stage_results, national_objective_in_field
     from constants import MANAGER_NAT_STAGE_RANK
     t = conn.execute("SELECT id FROM intl_tournaments WHERE year=? AND kind='olympic' "
                      "AND status='done' ORDER BY id LIMIT 1", (int(year),)).fetchone()
@@ -349,7 +349,7 @@ def _olympic_results(conn, year, salt_stats):
             q_conf[r[0]] = q["continent"] or ""
             q_tid[r[0]] = int(q["id"])
     # [2026-11 국가대표 평가 v2] 켜져 있으면 예선 탈락국은 예선 단계 목표(national_eval)로 평가한다.
-    import national_eval as _nev
+    from manager import national_eval as _nev
     if q_ovr and _nev.enabled():
         _ranks = _nev.u23_absent_ranks(conn, year)
         _world = sorted(q_ovr, key=lambda cn: (-q_ovr[cn], cn))
@@ -442,7 +442,7 @@ class _Ctx:
     """한 번의 패스(심기·연말 처리)에서 공석 여러 개를 채울 때 같이 쓰는 재료."""
 
     def __init__(self, conn, year, stats):
-        import team_plan as _tplan
+        from squad import team_plan as _tplan
         self.conn = conn
         self.year = int(year)
         self.salt = _salt()
@@ -570,7 +570,7 @@ def _fill(ctx, country_id, cname, contract_until):
 
 def _finish_pass(conn, year):
     try:
-        import manager_ability
+        from manager import manager_ability
         manager_ability.assign_missing_manager_abilities(conn, year=year, mode="rookie")
     except Exception as e:
         print(f"[U23-MGR] 감독 능력치 채움 실패(계속 진행): {e}")
@@ -618,7 +618,7 @@ def on_season_end(year):
     from constants import (national_result_rep, national_sack_pressure, manager_retire_prob,
                            MANAGER_REP_RECENT_ALPHA,
                            MANAGER_NAT_STAGE_RANK)
-    from national_manager import nat_renew_prob
+    from manager.national_manager import nat_renew_prob
     y = int(year)
     stats = {"year": y, "reconciled": 0, "evaluated": 0, "renewed": 0, "contract_end": 0,
              "sacked_offyear": 0, "retired": 0, "promo_candidates": 0, "vacancies": 0}

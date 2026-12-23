@@ -96,7 +96,7 @@ def run(n_seasons=3, out_root=None, seed=12345):
     os.chdir(out_dir)
     database.DB_PATH = db_path
     database.init_db()
-    import power_ranking
+    from records import power_ranking
     power_ranking.ensure_power_ranking_tables(database.get_conn())
 
     import ai_lifecycle  # noqa: F401

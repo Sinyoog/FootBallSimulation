@@ -31,7 +31,7 @@ TARGET_FILES = [
     "competition/lower_cup_engine.py",
     "competition/competition_common.py",
     "competition/domestic_super_cup_engine.py",
-    "promotion_playoff_engine.py",
+    "competition/promotion_playoff_engine.py",
 ]
 
 # SQL 조각 이름 → 그 조각이 품고 있는 '?' 개수. database.py의 정의와

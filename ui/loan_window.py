@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushBut
                              QFrame, QScrollArea, QWidget)
 from PyQt6.QtCore import Qt
 
-import my_loan as ml
+from player import my_loan as ml
 from game_engine import get_player, get_state, is_hard_mode
 
 

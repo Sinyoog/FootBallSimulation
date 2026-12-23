@@ -105,6 +105,7 @@ class OwnerBox(QFrame):
     """메인 화면 '내 구단' 상자. height_ref(예상 변화 표)와 같은 높이."""
     changed = pyqtSignal()            # 구단을 사거나 판 뒤(메인 화면 재산 갱신용)
     clicked = pyqtSignal()            # 목록(상자 위쪽)을 눌렀을 때 — 내 구단 창
+    open_record = pyqtSignal(str, int)      # [2026-12-22] 구매 창의 기록실 버튼("team", id)
 
     def __init__(self, parent=None, height_ref=None):
         super().__init__(parent)
@@ -157,8 +158,8 @@ class OwnerBox(QFrame):
     # ── 갱신 ──────────────────────────────────────────────────────────
     def owned_rows(self, conn=None):
         """대표 구단(최대 3) — [{team_id, name, league, rank_text, color, tip}] + 소유 구단 수."""
-        import club_owner as CO
-        import owner_records as OR
+        from club import club_owner as CO
+        from club import owner_records as OR
         from database import get_conn
         conn = conn or get_conn()
         n_owned = len(CO.current_ownerships(conn))
@@ -215,6 +216,7 @@ class OwnerBox(QFrame):
             win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
             win.destroyed.connect(lambda *_a: setattr(self, "_buy_win", None))
             win.changed.connect(self._on_changed)
+            win.open_record.connect(self.open_record)
             self._buy_win = win
         win.show()
         win.raise_()

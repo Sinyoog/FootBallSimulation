@@ -7,20 +7,22 @@
       맨 아래 '매각한 구단'(있을 때만, 회색) — 기록은 그대로 볼 수 있다.
     올리기·내리기는 누르는 즉시 저장되고 메인 화면 상자에 바로 반영된다(저장 버튼 없음).
   · 오른쪽: 처음엔 비어 있고, 왼쪽에서 구단 줄을 누르면 그 구단 정보가 뜬다:
-      머리 — 구단 이름(바꾼 이름) · [이름 변경](소유 중일 때, 비우면 원래 이름) · [세계 축구 기록실에서 보기]
+      머리 — 구단 이름(바꾼 이름) · [🛠 운영](소유 중일 때) · [세계 축구 기록실에서 보기]
+             이름 변경은 [2026-12-22 신민용 확정] 숨겼다(RENAME_ENABLED) — 이미 바꾼 구단만 [원래 이름으로]가 보인다
       요약 — 나라 · 리그(부수) · 이번 시즌 순위(현/전체, 승강 구역 색) · 전적 · 승점 / 구매 시점·구매가·지금 가격·평가 손익
       우승 — 대회 이름별 "K리그1 우승 3회 · K리그2 우승 1회"
-      탭 — 순위 기록(꺾은선 그래프, 10년 단위로 넘김 + 시즌 표) · 우승 기록(대회별 횟수·연도) ·
-           명세서(세계 축구 기록실 '구단 재정'과 같은 표 — 연도 선택 + 상반기/하반기/전체) · 구단주 거래(구매·매각 ±)
+      탭 — 순위 기록([리그 | 컵 | 클럽 대항전] 꺾은선 그래프, 10년 단위로 넘김 + 시즌 표) · 우승 기록(대회별 횟수·연도) ·
+           구단주 거래(구매·매각 ±). 명세서는 [2026-12-22] 운영 창(ui/owner_ops_window.py)의 재정 탭으로 옮겼다
+      [🛠 운영] — 소유 중인 구단만. 감독·코치 · 선수단(보기 전용) · 유스·B군 · 재정 창(하나만)을 연다.
 자료는 owner_records(읽기 전용)와 club_owner(이름 변경·대표 구단 저장)만 쓴다 — 이 파일에는 규칙이 없다."""
 from PyQt6.QtCore import Qt, pyqtSignal, QRect, QPointF, QTimer
 from PyQt6.QtGui import QPainter, QColor, QPen, QFont, QFontMetrics, QBrush, QPolygonF
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget, QTableWidget,
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QWidget, QLineEdit, QMessageBox,
-                             QSplitter, QFrame, QStackedWidget, QComboBox, QScrollArea)
+                             QSplitter, QFrame, QStackedWidget, QComboBox)
 
-import club_owner as CO
-import owner_records as OR
+from club import club_owner as CO
+from club import owner_records as OR
 
 _QSS = """
 QDialog { background:#1a1a1a; color:#dddddd; }
@@ -64,6 +66,17 @@ def _fmt(v):
 def _signed(v):
     v = int(v or 0)
     return ("+" if v > 0 else ("−" if v < 0 else "")) + _fmt(abs(v))
+
+
+# [2026-12-22 신민용 확정: "이름 변경은 일단 없애고"] 새로 바꾸기는 숨긴다. 저장된 이름·규칙(club_owner.rename_club)은 그대로라
+# 다시 켜려면 True로만 바꾸면 된다. 예전에 이름을 바꿔 둔 구단은 되돌릴 길이 없어지지 않게 "원래 이름으로" 버튼만 보인다.
+RENAME_ENABLED = False
+
+
+# [2026-12-22 신민용 확정] 순위 기록의 클럽 대항전 색 — 챔스 파랑 · 유로파 주황 · 컨퍼런스 초록(기록실과 같은 구분), 클럽 월드컵 보라
+_COMP_COLOR = {"champions": "#4d8dff", "europa": "#F28C28", "conference": "#A3C940", "cwc": "#b48cff"}
+_COMP_TEXT = {"champions": "챔스", "europa": "유로파", "conference": "컨퍼런스", "cwc": "클럽 월드컵"}
+_CHAMP_COLOR = "#ffcc33"
 
 
 class RankChart(QWidget):
@@ -152,7 +165,7 @@ class RankChart(QWidget):
         bold = QFont(small); bold.setBold(True)
         for d in seq:
             x, y = xpos(d["year"]), ypos(d["above"] + d["rank"])
-            champ = d["rank"] == 1 and not d["live"]
+            champ = d["title"] and not d["live"]
             fill = QColor("#00cc44") if d["owned"] else QColor("#9a9a9a")
             if champ:
                 self._star(p, x, y, 7, QColor("#ffcc33"))
@@ -186,8 +199,93 @@ class RankChart(QWidget):
         p.drawPolygon(poly)
 
 
+class StageChart(RankChart):
+    """[2026-12-22 신설, 신민용 확정] 컵·클럽 대항전에서 해마다 어디까지 갔는지 — 10년 단위 꺾은선. 세로축은 그 대회에 있는
+    라운드(위로 갈수록 높은 성적, 맨 위 우승), 못 나간 해는 비운다. 자료 = owner_records.comp_history의 한 묶음."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.stages = []
+
+    def set_comp(self, comp, start, loading=False):
+        self.stages = list(comp["stages"]) if comp else []
+        self.set_data(comp["rows"] if comp else [], start, loading)
+
+    def paintEvent(self, _ev):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w, h = self.width(), self.height()
+        p.fillRect(0, 0, w, h, QColor("#1e1e1e"))
+        if self.start is None or not self.stages:
+            p.setPen(QColor("#777777"))
+            p.drawText(QRect(0, 0, w, h), Qt.AlignmentFlag.AlignCenter,
+                       "불러오는 중…" if self.loading else "이 대회에 나간 기록이 아직 없습니다")
+            p.end()
+            return
+        years = list(range(self.start, self.start + 10))
+        pts = [d for d in self.data if self.start <= d["year"] < self.start + 10]
+        left, right, top, bottom = 52, 16, 14, 26
+        cw, ch = w - left - right, h - top - bottom
+        n = len(self.stages)
+        step = ch / n
+
+        def ypos(i):
+            return top + (n - 1 - i + 0.5) * step
+
+        def xpos(y):
+            return left + (years.index(y) + 0.5) * cw / 10.0
+        small = QFont(self.font()); small.setPointSizeF(max(7.5, small.pointSizeF() - 1.5))
+        p.setFont(small)
+        for i, name in enumerate(self.stages):
+            y0 = top + (n - 1 - i) * step
+            if i % 2:
+                p.fillRect(QRect(left, int(y0), cw, int(y0 + step) - int(y0)), QColor("#232323"))
+            p.setPen(QColor(_CHAMP_COLOR) if i == n - 1 else QColor("#999999"))
+            p.drawText(QRect(0, int(y0 + step / 2) - 8, left - 6, 16),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, name)
+        p.setPen(QColor("#666666"))
+        for y in years:
+            x = xpos(y)
+            p.drawLine(int(x), top + ch, int(x), top + ch + 3)
+            p.drawText(QRect(int(x) - 22, top + ch + 4, 44, 16), Qt.AlignmentFlag.AlignCenter, str(y))
+        p.setPen(QColor("#3a3a3a"))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(left, top, cw, ch)
+        seq = sorted(pts, key=lambda d: d["year"])
+        p.setPen(QPen(QColor("#56687a"), 2))
+        for a, b in zip(seq, seq[1:]):
+            if b["year"] - a["year"] == 1 and a["kind"] == b["kind"]:       # 빠진 해·다른 대회로 바뀐 해는 잇지 않는다
+                p.drawLine(QPointF(xpos(a["year"]), ypos(a["stage"])), QPointF(xpos(b["year"]), ypos(b["stage"])))
+        bold = QFont(small); bold.setBold(True)
+        p.setFont(bold)
+        for d in seq:
+            x, y = xpos(d["year"]), ypos(d["stage"])
+            intl = _COMP_COLOR.get(d["kind"])
+            fill = QColor(intl or ("#00cc44" if d["owned"] else "#9a9a9a"))
+            if d["place"] == "champ":
+                self._star(p, x, y, 7, QColor(_CHAMP_COLOR))
+                if intl:                                   # 어느 대회 우승인지 — 별 아래 대회 색 줄
+                    p.fillRect(QRect(int(x) - 6, int(y) + 7, 12, 3), fill)
+            elif d["live"]:
+                p.setPen(QPen(fill, 2)); p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(x, y), 4.5, 4.5)
+            else:
+                p.setPen(Qt.PenStyle.NoPen); p.setBrush(QBrush(fill))
+                p.drawEllipse(QPointF(x, y), 4.5, 4.5)
+            if intl and d["owned"] and d["place"] != "champ":
+                p.setPen(QPen(QColor("#ffffff"), 1)); p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(x, y), 7, 7)
+            label = {"third": "3위", "fourth": "4위"}.get(d["place"]) or ("진행" if d["live"] else "")
+            if label:
+                p.setPen(QColor("#dddddd"))
+                p.drawText(QRect(int(x) - 20, int(y) - 19, 40, 14), Qt.AlignmentFlag.AlignCenter, label)
+        p.end()
+
+
 class OwnerWindow(QDialog):
     changed = pyqtSignal()          # 이름 변경·대표 구단 저장 뒤(메인 화면 상자 갱신용)
+    open_record = pyqtSignal(str, int)      # [2026-12-22] 기록실 버튼("manager"/"player"/"team", id) — 메인 화면이 창 하나로 연다
+    money_changed = pyqtSignal()    # [2026-12-22] 감독 위약금으로 내 재산이 바뀐 뒤(메인 화면 재산 갱신용)
 
     def __init__(self, parent=None, team_id=None):
         super().__init__(parent)
@@ -197,6 +295,8 @@ class OwnerWindow(QDialog):
         self.resize(1240, 760)
         self._tid = None
         self._hist = []
+        self._comps = []                # owner_records.comp_history — 컵·클럽 대항전
+        self._mode = "league"           # 순위 기록 필터: league / cup / club
         self._decade = None
         v = QVBoxLayout(self)
         v.setContentsMargins(10, 10, 10, 10)
@@ -222,6 +322,12 @@ class OwnerWindow(QDialog):
         lay.addWidget(t1)
         self.feat_grid = self._club_grid()
         lay.addWidget(self.feat_grid)
+        # [2026-12-23 신민용 확정] 관전 기록(경기 상세)은 메인 화면에 올린 구단만 — controlled_matches.target_team_ids
+        self.feat_note = QLabel("여기 올린 구단의 1군 경기만 경기 상세(라인업·평점·득점자)가 남습니다. "
+                                "내리면 다음 경기부터 남지 않고, 이미 남은 기록은 계속 볼 수 있습니다.")
+        self.feat_note.setWordWrap(True)
+        self.feat_note.setStyleSheet("color:#9a9a9a; font-size:11px;")
+        lay.addWidget(self.feat_note)
         t2 = QLabel("🏟️ 구매한 구단")
         t2.setObjectName("secTitle")
         lay.addWidget(t2)
@@ -295,7 +401,11 @@ class OwnerWindow(QDialog):
         top.addWidget(self.name_lbl)
         top.addWidget(self.orig_lbl)
         top.addStretch(1)
+        self.ops_btn = QPushButton("🛠 운영")
+        self.ops_btn.setObjectName("saveBtn")
+        self.ops_btn.clicked.connect(self._on_ops)
         top.addWidget(self.rename_btn)
+        top.addWidget(self.ops_btn)
         top.addWidget(self.wb_btn)
         cl.addLayout(top)
         self.live_lbl = QLabel("")
@@ -315,6 +425,28 @@ class OwnerWindow(QDialog):
         rk = QWidget()
         rl = QVBoxLayout(rk)
         rl.setContentsMargins(8, 8, 8, 8)
+        # [2026-12-22 신민용 확정] 리그 | 컵 | 클럽 대항전 — 컵이 여러 개면 옆에서 고른다
+        filt = QHBoxLayout()
+        self.mode_btns = {}
+        for mode, text in (("league", "리그"), ("cup", "컵"), ("club", "클럽 대항전")):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setAutoDefault(False)
+            b.setStyleSheet("QPushButton:checked{background:#2d4a6b;color:#ffffff;border-color:#4a7ab0;}")
+            b.clicked.connect(lambda _=False, m=mode: self._set_mode(m))
+            self.mode_btns[mode] = b
+            filt.addWidget(b)
+        self.mode_btns["league"].setChecked(True)
+        self.comp_combo = QComboBox()
+        self.comp_combo.setMinimumWidth(190)
+        self.comp_combo.setStyleSheet("QComboBox{background:#2a2a2a;color:#dddddd;border:1px solid #444;border-radius:4px;padding:3px 8px;}"
+                                      "QComboBox QAbstractItemView{background:#2a2a2a;color:#dddddd;selection-background-color:#34404c;}")
+        self.comp_combo.currentIndexChanged.connect(lambda *_a: self._draw_rank())
+        self.comp_combo.setVisible(False)
+        filt.addSpacing(8)
+        filt.addWidget(self.comp_combo)
+        filt.addStretch(1)
+        rl.addLayout(filt)
         nav = QHBoxLayout()
         self.prev_btn = QPushButton("◀ 이전 10년")
         self.next_btn = QPushButton("다음 10년 ▶")
@@ -322,9 +454,7 @@ class OwnerWindow(QDialog):
         self.decade_lbl.setStyleSheet("color:#dddddd;font-weight:bold;")
         self.prev_btn.clicked.connect(lambda: self._move_decade(-10))
         self.next_btn.clicked.connect(lambda: self._move_decade(10))
-        legend = QLabel("<span style='color:#00cc44'>●</span> 소유한 시즌  <span style='color:#9a9a9a'>●</span> 그 밖  "
-                        "○ 진행 중  <span style='color:#ffcc33'>★</span> 우승  <span style='color:#00cc44'>▲</span> 승격  "
-                        "<span style='color:#ff4444'>▼</span> 강등")
+        legend = self.legend = QLabel("")
         legend.setTextFormat(Qt.TextFormat.RichText)
         legend.setObjectName("sub")
         nav.addWidget(self.prev_btn)
@@ -334,44 +464,19 @@ class OwnerWindow(QDialog):
         nav.addWidget(legend)
         rl.addLayout(nav)
         self.chart = RankChart()
-        rl.addWidget(self.chart, 3)
+        self.stage_chart = StageChart()
         self.season_tbl = self._table(["연도", "리그", "순위", "전적", "승점", "결과", "소유"])
-        rl.addWidget(self.season_tbl, 2)
+        self.comp_tbl = self._table(["연도", "대회", "성적", "전적", "소유"])
+        self.chart_stack, self.table_stack = QStackedWidget(), QStackedWidget()
+        for st, a, b in ((self.chart_stack, self.chart, self.stage_chart), (self.table_stack, self.season_tbl, self.comp_tbl)):
+            st.addWidget(a)
+            st.addWidget(b)
+        rl.addWidget(self.chart_stack, 3)
+        rl.addWidget(self.table_stack, 2)
         self.tabs.addTab(rk, "📈 순위 기록")
         # 우승 기록
         self.trophy_tbl = self._table(["대회", "대회 국가", "우승", "연도"])
         self.tabs.addTab(self.trophy_tbl, "🏆 우승 기록")
-        # 명세서 — [2026-12-19 신민용 확정] 세계 축구 기록실 팀 연도 펼침의 '구단 재정'과 같은 표(이적료·연봉 등)를
-        # 연도·반기(상반기/하반기/전체)로 골라 본다. 금액 계산은 world_browser.get_team_season_finance 그대로.
-        fw = QWidget()
-        fl = QVBoxLayout(fw)
-        fl.setContentsMargins(8, 8, 8, 8)
-        ctrl = QHBoxLayout()
-        ctrl.addWidget(QLabel("연도"))
-        self.fin_year = QComboBox()
-        self.fin_year.setMinimumWidth(90)
-        self.fin_year.currentIndexChanged.connect(lambda *_a: self._on_fin_year())
-        ctrl.addWidget(self.fin_year)
-        ctrl.addSpacing(10)
-        self.fin_btns = {}
-        for mode, text in (("first", "상반기"), ("second", "하반기"), ("both", "전체")):
-            b = QPushButton(text)
-            b.setCheckable(True)
-            b.setStyleSheet("QPushButton:checked{background:#2d4a6b;color:#ffffff;border-color:#4a7ab0;}")
-            b.clicked.connect(lambda _=False, m=mode: self._set_fin_mode(m))
-            self.fin_btns[mode] = b
-            ctrl.addWidget(b)
-        ctrl.addStretch(1)
-        fl.addLayout(ctrl)
-        self.fin_scroll = QScrollArea()
-        self.fin_scroll.setWidgetResizable(True)
-        self.fin_scroll.setStyleSheet("QScrollArea{border:none;background:#1e1e1e;}")
-        self.fin_scroll.viewport().setStyleSheet("background:#1e1e1e;")
-        fl.addWidget(self.fin_scroll, 1)
-        self._fin_mode = None
-        self._fin_dirty = False
-        self._fin_tab_idx = self.tabs.addTab(fw, "🧾 명세서")
-        self.tabs.currentChanged.connect(self._on_tab_changed)
         # 구단주 거래(구매·매각·예산 이동 ± — 내 재산 기준)
         st = QWidget()
         sl = QVBoxLayout(st)
@@ -433,6 +538,7 @@ class OwnerWindow(QDialog):
         if target is not None and target not in owned + sold:
             target = None
         self._select(target)
+        self._sync_ops()
 
     def _club_infos(self, conn, ids):
         """{tid: (표시 이름, 리그 이름, "나라 N부")}."""
@@ -535,14 +641,14 @@ class OwnerWindow(QDialog):
     # ── 상세 ──────────────────────────────────────────────────────────
     def show_club(self, tid):
         """[2026-12-19 신민용 리포트: "우측에 화면 띄워질 때 딜레이"] 가벼운 줄(이름·이번 시즌 순위·가격·구단주 거래)을
-        먼저 그리고, 무거운 부분(역대 기록 → 그래프·시즌 표·우승, 명세서)은 화면이 한 번 뜬 뒤에 채운다.
-        역대 기록은 게임 시점(연·주·일)이 그대로인 동안 구단별로 기억해 두므로 같은 구단을 다시 누르면 바로 뜬다.
-        명세서(구단 재정 표)는 그 탭을 볼 때만 만든다."""
+        먼저 그리고, 무거운 부분(역대 기록 → 그래프·시즌 표·우승)은 화면이 한 번 뜬 뒤에 채운다.
+        역대 기록은 게임 시점(연·주·일)이 그대로인 동안 구단별로 기억해 두므로 같은 구단을 다시 누르면 바로 뜬다."""
         self._tid = tid
         self._load_gen = getattr(self, "_load_gen", 0) + 1
         if tid is None:
             self.right_stack.setCurrentIndex(0)          # 아무 구단도 안 골랐으면 오른쪽은 비워 둔다
             self._hist = []
+            self._comps = []
             self._decade = None
             return
         self.right_stack.setCurrentIndex(1)
@@ -553,7 +659,10 @@ class OwnerWindow(QDialog):
         owning = CO.current_ownership(tid, conn) is not None
         self.name_lbl.setText(name)
         self.orig_lbl.setText(f"(원래 이름: {orig})" if name != orig else "")
-        self.rename_btn.setVisible(owning)
+        renamed = name != orig
+        self.rename_btn.setText("✏️ 이름 변경" if RENAME_ENABLED else "↩ 원래 이름으로")
+        self.rename_btn.setVisible(owning and (RENAME_ENABLED or renamed))
+        self.ops_btn.setVisible(owning)
         self._fill_live(conn)
         self._fill_money(conn)
         self._fill_statement(conn)
@@ -562,15 +671,15 @@ class OwnerWindow(QDialog):
             self._apply_heavy(cached)
             return
         self._hist = []
+        self._comps = []
         self._decade = None
         self.trophy_lbl.setText("🏆 불러오는 중…")
-        for t in (self.season_tbl, self.trophy_tbl):
+        for t in (self.season_tbl, self.trophy_tbl, self.comp_tbl):
             t.setRowCount(0)
         self.chart.set_data([], None, loading=True)
+        self.stage_chart.set_comp(None, None, loading=True)
         self.decade_lbl.setText("")
         self.prev_btn.setEnabled(False); self.next_btn.setEnabled(False)
-        self.fin_year.blockSignals(True); self.fin_year.clear(); self.fin_year.blockSignals(False)
-        self._set_fin_body(QLabel("불러오는 중…"))
         gen = self._load_gen
         QTimer.singleShot(0, lambda: self._load_heavy(tid, gen))
 
@@ -592,7 +701,8 @@ class OwnerWindow(QDialog):
         except Exception as e:
             print(f"[구단주] 구단 기록 읽기 오류({tid}): {e}")
             years = []
-        data = {"tid": tid, "hist": OR.rank_history(tid, conn, years), "trophies": OR.trophy_summary(tid, conn, years)}
+        data = {"tid": tid, "hist": OR.rank_history(tid, conn, years), "trophies": OR.trophy_summary(tid, conn, years),
+                "comps": OR.comp_history(tid, conn)}
         cache = self.__dict__.setdefault("_heavy_cache", {})
         if len(cache) > 30:
             cache.clear()
@@ -601,19 +711,20 @@ class OwnerWindow(QDialog):
             self._apply_heavy(data)
 
     def _apply_heavy(self, data):
-        from database import get_conn
         self._hist = data["hist"]
+        self._comps = data["comps"]
         trophies = data["trophies"]
         self.trophy_lbl.setText("🏆 " + (OR.trophy_text(trophies) if trophies else "우승 기록 없음"))
         self._fill_seasons()
         self._fill_trophies(trophies)
-        last = self._hist[-1]["year"] if self._hist else None
+        last = max([d["year"] for d in self._hist] + [r["year"] for c in self._comps for r in c["rows"]], default=None)
         self._decade = (last // 10) * 10 if last is not None else None
-        self._draw_chart()
-        self._fill_fin_years(get_conn())
+        self._set_mode(self._mode)
 
     def refresh_live(self):
-        """주간 진행 뒤 가벼운 갱신 — 이번 시즌 순위·가격 줄만(그래프·표는 창을 다시 열거나 구단을 다시 고를 때)."""
+        """주간 진행 뒤 가벼운 갱신 — 이번 시즌 순위·가격 줄만(그래프·표는 창을 다시 열거나 구단을 다시 고를 때).
+        운영 창이 열려 있으면 그 창도(지금 보는 탭만)."""
+        self._sync_ops()
         if self._tid is None:
             return
         from database import get_conn
@@ -627,9 +738,13 @@ class OwnerWindow(QDialog):
             st = OR.live_standing(self._tid, conn)
         except Exception as e:
             print(f"[구단주] 순위 읽기 오류: {e}")
+        self.live_lbl.setText(self.live_text(st))
+
+    @staticmethod
+    def live_text(st):
+        """이번 시즌 순위 줄(운영 창 머리와 같이 쓴다). st = owner_records.live_standing 결과."""
         if not st:
-            self.live_lbl.setText("<span style='color:#888'>리그 정보 없음</span>")
-            return
+            return "<span style='color:#888'>리그 정보 없음</span>"
         zone = st.get("zone")
         col = OR.ZONE_COLOR.get(zone, "#ffffff")
         if st.get("played"):
@@ -638,7 +753,7 @@ class OwnerWindow(QDialog):
             rec = f" · {st['w']}승 {st['d']}무 {st['l']}패 · 승점 {st['pts']} · 득실 {st['gd']:+d}"
         else:
             rank, rec = f"<b>개막 전</b> ({st['total']}팀)", ""
-        self.live_lbl.setText(f"{st['country']} · {st['league']} ({st['tier']}부) · {st['year']}시즌 {rank}{rec}")
+        return (f"{st['country']} · {st['league']} ({st['tier']}부) · {st['year']}시즌 {rank}{rec}")
 
     def _fill_money(self, conn):
         items, s = OR.statement(self._tid, conn)
@@ -647,7 +762,7 @@ class OwnerWindow(QDialog):
         if o:
             self.money_lbl.setText(
                 f"구매 {o['start_year']}년 {o['start_week']}주 · 구매가 {_fmt(o['price_paid'])} · "
-                f"지금 가격 {_fmt(s['value'])} · 구단 예산 {_fmt(s['budget'])} · "
+                f"지금 가격 {_fmt(s['value'])} · " + (f"구단 예산 {_fmt(s['budget'])} · " if s["budget"] else "") +
                 f"평가 손익 <b style='color:{plc}'>{_signed(s['pl'])}</b>")
         else:
             self.money_lbl.setText(f"매각한 구단 · 실현 손익 <b style='color:{plc}'>{_signed(s['pl'])}</b>")
@@ -658,14 +773,14 @@ class OwnerWindow(QDialog):
         t.setRowCount(len(rows))
         c = Qt.AlignmentFlag.AlignCenter
         for i, d in enumerate(rows):
-            col = "#ffcc33" if (d["rank"] == 1 and not d["live"]) else None
+            col = "#ffcc33" if (d["title"] and not d["live"]) else None
             self._cell(t, i, 0, str(d["year"]) + (" (진행)" if d["live"] else ""), align=c)
             self._cell(t, i, 1, f"{d['league']} ({d['tier']}부)")
             self._cell(t, i, 2, f"{d['rank']}/{d['total']}", col, c)
             self._cell(t, i, 3, d["record"])
             self._cell(t, i, 4, "" if d["pts"] is None else str(d["pts"]), align=c)
             res = _RESULT_TEXT.get(d.get("result") or "", "")
-            if d["rank"] == 1 and not d["live"]:
+            if d["title"] and not d["live"]:
                 res = "우승" + (f" · {res}" if res else "")
             mk = _RESULT_MARK.get(d.get("result") or "")
             self._cell(t, i, 5, res, col or (mk[1] if mk else None), c)
@@ -699,174 +814,17 @@ class OwnerWindow(QDialog):
                        Qt.AlignmentFlag.AlignRight)
             self._cell(t, i, 3, it.get("note") or "")
         plc = "#00cc44" if s["pl"] > 0 else ("#ff6644" if s["pl"] < 0 else "#cccccc")
-        lines = [f"낸 돈: 구매 {_fmt(s['paid'])} + 예산 투자 {_fmt(s['invested'])}",
+        lines = [f"낸 돈: 구매 {_fmt(s['paid'])}" + (f" + 예산 투자 {_fmt(s['invested'])}" if s["invested"] else "")
+                 + (f" + 감독·코치 위약금 {_fmt(s['severance'])}" if s.get("severance") else "")
+                 + (f" + 감독·코치 연봉 {_fmt(s['staff'])}" if s.get("staff") else ""),
                  f"받은 돈: {_fmt(s['returned'])}"]
         if s["owning"]:
-            lines.append(f"지금 가치: 구단 가격 {_fmt(s['value'])} + 남은 예산 {_fmt(s['budget'])}")
+            lines.append(f"지금 가치: 구단 가격 {_fmt(s['value'])}" + (f" + 남은 예산 {_fmt(s['budget'])}" if s["budget"] else ""))
             lines.append(f"평가 손익: <b style='color:{plc}'>{_signed(s['pl'])}</b>")
         else:
             lines.append(f"실현 손익: <b style='color:{plc}'>{_signed(s['pl'])}</b>")
-        lines.append("<span style='color:#777'>※ 아직 구단 수입·지출(연봉·중계권 등)은 없습니다 — 사고판 돈과 예산 이동만.</span>")
+        lines.append("<span style='color:#777'>※ 구단 가격에는 B군도 포함됩니다. 선수 연봉·중계권 같은 구단 수입·지출은 없습니다 — 사고판 돈, 감독·코치 연봉과 위약금만.</span>")
         self.stmt_sum.setText("<br>".join(lines))
-
-    # ── 명세서(구단 재정 — 세계 축구 기록실과 같은 표) ───────────────
-    def _fill_fin_years(self, conn):
-        """연도 목록 = 이 구단 리그 기록이 있는 해 + 올해(최근부터). 처음엔 올해, 반기는 볼 수 있는 가장 최근 반기."""
-        year_now = OR._state(conn)[0]
-        years = sorted({d["year"] for d in self._hist} | ({year_now} if year_now else set()), reverse=True)
-        self.fin_year.blockSignals(True)
-        self.fin_year.clear()
-        for y in years:
-            self.fin_year.addItem(f"{y}년", y)
-        self.fin_year.setCurrentIndex(0)
-        self.fin_year.blockSignals(False)
-        self._fin_mode = None
-        self._on_fin_year()
-
-    def _on_fin_year(self):
-        import world_browser as wb
-        from database import get_conn
-        y = self.fin_year.currentData()
-        avail = wb.finance_availability(get_conn(), y) if y is not None else {}
-        for m, b in self.fin_btns.items():
-            b.setEnabled(bool(avail.get(m)))
-            b.setToolTip("" if avail.get(m) else "아직 진행되지 않은 기간입니다")
-        if not avail.get(self._fin_mode or ""):
-            self._fin_mode = "second" if avail.get("second") else ("first" if avail.get("first") else None)
-        self._draw_finance()
-
-    def _set_fin_mode(self, mode):
-        self._fin_mode = mode
-        self._draw_finance()
-
-    def _fin_visible(self):
-        return self.tabs.currentIndex() == self._fin_tab_idx
-
-    def _on_tab_changed(self, idx):
-        if idx == self._fin_tab_idx and getattr(self, "_fin_dirty", False):
-            self._draw_finance()
-
-    def _set_fin_body(self, widget):
-        old = self.fin_scroll.takeWidget()
-        if old is not None:
-            old.deleteLater()
-        self.fin_scroll.setWidget(widget)
-
-    def _draw_finance(self):
-        """명세서 — 위: 구단 재정 요약(세계 축구 기록실과 같은 표) / 가운데: 선수 거래 세부(항목 | 이름 | 금액 | 건수,
-        한 줄씩) / 아래: 선수단(주전 → 후보, 포지션 순 — 이름 | 국적 | 포지션 | 연봉 | 이적료(영입 당시) | 몸값).
-        탭이 안 보이는 동안엔 만들지 않고 표시만 해 둔다(탭을 열 때 그린다)."""
-        for m, b in self.fin_btns.items():
-            b.setChecked(m == self._fin_mode)
-        if not self._fin_visible():
-            self._fin_dirty = True
-            return
-        self._fin_dirty = False
-        import world_browser as wb
-        from ui.world_browser_window import _build_team_finance_summary
-        from database import get_conn
-        body = QWidget()
-        body.setObjectName("finBody")
-        body.setStyleSheet("QWidget#finBody{background:#1e1e1e;}")
-        bl = QVBoxLayout(body)
-        bl.setContentsMargins(0, 0, 6, 0)
-        bl.setSpacing(8)
-        y = self.fin_year.currentData()
-        if self._tid is None or y is None or not self._fin_mode:
-            lb = QLabel("볼 수 있는 기간이 없습니다")
-            lb.setObjectName("placeholder")
-            bl.addWidget(lb)
-        else:
-            try:
-                conn = get_conn()
-                fin = wb.get_team_season_finance(self._tid, y, self._fin_mode)
-                summ = _build_team_finance_summary(fin, self._fin_mode)
-                for st in summ.findChildren(QTableWidget):     # 요약 표는 내용 높이 그대로(안쪽 스크롤 없이)
-                    st.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-                    st.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-                    st.setFixedHeight(st.horizontalHeader().sizeHint().height()
-                                      + sum(st.rowHeight(r) for r in range(st.rowCount())) + 2 * st.frameWidth() + 2)
-                bl.addWidget(summ)
-                word = {"first": "상반기", "second": "하반기", "both": "전체"}[self._fin_mode]
-                bl.addWidget(self._section(f"💰 선수 거래 세부 ({word})"))
-                bl.addWidget(self._detail_table(OR.finance_detail_rows(fin, conn)))
-                sal_note = "연봉 = 그 반기 연봉(1년 연봉 ÷ 2)" if self._fin_mode != "both" else \
-                    "연봉 = 상반기분 + 하반기분(두 반기 다 있었으면 1년치)"
-                bl.addWidget(self._section(f"👥 선수단 ({word})  ·  {sal_note}"))
-                bl.addWidget(self._squad_table(OR.squad_rows(self._tid, y, self._fin_mode, conn)))
-            except Exception as e:
-                import traceback
-                traceback.print_exc()
-                print(f"[구단주] 구단 재정 읽기 오류: {e}")
-                bl.addWidget(QLabel("구단 재정을 읽지 못했습니다"))
-        bl.addStretch(1)
-        self._set_fin_body(body)
-
-    @staticmethod
-    def _section(text):
-        lb = QLabel(text)
-        lb.setStyleSheet("color:#ffc14d;font-size:12px;font-weight:bold;")
-        return lb
-
-    def _fixed_table(self, cols, nrows):
-        t = self._table(cols)
-        t.setRowCount(nrows)
-        t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        t.verticalHeader().setDefaultSectionSize(24)
-        t.setFixedHeight(t.horizontalHeader().sizeHint().height() + max(1, nrows) * 24 + 2 * t.frameWidth() + 2)
-        t.setStyleSheet("QTableWidget{background:#1e1e1e;border:1px solid #3a3a3a;gridline-color:#333;}")
-        return t
-
-    def _detail_table(self, rows):
-        t = self._fixed_table(["항목", "이름", "금액", "건수"], len(rows))
-        right = Qt.AlignmentFlag.AlignRight
-        for i, r in enumerate(rows):
-            self._cell(t, i, 0, r["item"], "#bbbbbb")
-            self._cell(t, i, 1, r["name"], "#666666" if r["name"] == "기록 없음" else "#7fb2e5")
-            col = "#999999" if r.get("zero") else ("#ff7b7b" if r["negative"] else "#6fcf8b")
-            self._cell(t, i, 2, r["amount"], col, right)
-            self._cell(t, i, 3, r["count"], "#777777", Qt.AlignmentFlag.AlignCenter)
-        hh = t.horizontalHeader()
-        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        hh.setStretchLastSection(False)
-        return t
-
-    def _squad_table(self, rows):
-        if not rows:
-            lb = QLabel("이 기간 선수단 기록이 없습니다")
-            lb.setObjectName("placeholder")
-            return lb
-        # 구역 줄(주전 / 후보) 포함
-        lines, cur = [], None
-        for r in rows:
-            if r["section"] != cur:
-                cur = r["section"]
-                lines.append(("sec", cur))
-            lines.append(("row", r))
-        t = self._fixed_table(["이름", "국적", "포지션", "연봉", "이적료(영입 당시)", "몸값"], len(lines))
-        right, center = Qt.AlignmentFlag.AlignRight, Qt.AlignmentFlag.AlignCenter
-        for i, (kind, r) in enumerate(lines):
-            if kind == "sec":
-                t.setSpan(i, 0, 1, 6)
-                n = sum(1 for k, x in lines if k == "row" and x["section"] == r)
-                self._cell(t, i, 0, f"{r} ({n}명)", "#4da6ff")
-                continue
-            self._cell(t, i, 0, r["name"] + (f"  ({r['only']}만)" if r.get("only") else ""), "#eeeeee")
-            self._cell(t, i, 1, r["nat"], "#b0b0b0")
-            self._cell(t, i, 2, r["pos"], "#b0b0b0", center)
-            self._cell(t, i, 3, _fmt(r["salary"]) if r["salary"] else "-", "#ff9f7b" if r["salary"] else "#777777",
-                       right)
-            if r["fee"] is None:
-                fee_txt = r["fee_note"] or "-"
-            else:
-                fee_txt = _fmt(r["fee"]) + (f" ({r['fee_note']})" if r["fee_note"] == "임대" else "")
-            self._cell(t, i, 4, fee_txt, "#cccccc" if r["fee"] else "#777777", right)
-            self._cell(t, i, 5, _fmt(r["value"]) if r["value"] else "-", "#cccccc" if r["value"] else "#777777",
-                       right)
-        hh = t.horizontalHeader()
-        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        hh.setStretchLastSection(False)
-        return t
 
     # ── 그래프(10년 단위) ─────────────────────────────────────────────
     def _move_decade(self, step):
@@ -874,27 +832,121 @@ class OwnerWindow(QDialog):
             self._decade += step
             self._draw_chart()
 
+    def _set_mode(self, mode):
+        """[2026-12-22] 리그 | 컵 | 클럽 대항전. 고를 대회 목록은 이 구단이 실제로 나간 것만."""
+        self._mode = mode
+        for m, b in self.mode_btns.items():
+            b.setChecked(m == mode)
+        cb, cur = self.comp_combo, self.comp_combo.currentData()
+        cb.blockSignals(True)
+        cb.clear()
+        for c in self._comps:
+            if c["group"] == mode:
+                cb.addItem(c["name"], c["key"])
+        cb.setCurrentIndex(max(0, cb.findData(cur)))
+        cb.blockSignals(False)
+        cb.setVisible(cb.count() > 0)
+        self._draw_rank()
+
+    def _comp(self):
+        key = self.comp_combo.currentData()
+        return next((c for c in self._comps if c["group"] == self._mode and c["key"] == key), None)
+
+    def _draw_rank(self):
+        league = self._mode == "league"
+        self.chart_stack.setCurrentIndex(0 if league else 1)
+        self.table_stack.setCurrentIndex(0 if league else 1)
+        dot = "<span style='color:{}'>●</span> {}  "
+        own = dot.format("#00cc44", "소유한 시즌") + dot.format("#9a9a9a", "그 밖")
+        tail = "○ 진행 중  <span style='color:#ffcc33'>★</span> 우승"
+        if league:
+            self.legend.setText(own + tail + "  <span style='color:#00cc44'>▲</span> 승격  <span style='color:#ff4444'>▼</span> 강등")
+        elif self._mode == "cup":
+            self.legend.setText(own + tail)
+        else:
+            c = self._comp()
+            kinds = ("cwc",) if c and c["key"] == "cwc" else ("champions", "europa", "conference")
+            self.legend.setText("".join(dot.format(_COMP_COLOR[k], _COMP_TEXT[k]) for k in kinds) + "◎ 소유한 시즌  " + tail)
+        if not league:
+            self._fill_comp()
+        self._draw_chart()
+
+    def _fill_comp(self):
+        t, c = self.comp_tbl, self._comp()
+        rows = list(reversed(c["rows"])) if c else []
+        t.setRowCount(len(rows))
+        mid = Qt.AlignmentFlag.AlignCenter
+        for i, d in enumerate(rows):
+            col = {"champ": _CHAMP_COLOR, "runner": "#dddddd"}.get(d["place"])
+            self._cell(t, i, 0, str(d["year"]) + (" (진행)" if d["live"] else ""), align=mid)
+            self._cell(t, i, 1, d["comp"], _COMP_COLOR.get(d["kind"]))
+            self._cell(t, i, 2, d["result"], col, mid)
+            self._cell(t, i, 3, d["record"])
+            self._cell(t, i, 4, "●" if d["owned"] else "", "#00cc44", mid)
+
     def _draw_chart(self):
+        comp = self._comp() if self._mode != "league" else None
         if self._decade is None:
             self.chart.set_data([], None)
+            self.stage_chart.set_comp(None, None)
             self.decade_lbl.setText("")
             self.prev_btn.setEnabled(False); self.next_btn.setEnabled(False)
             return
-        first = (self._hist[0]["year"] // 10) * 10 if self._hist else self._decade
-        last = (self._hist[-1]["year"] // 10) * 10 if self._hist else self._decade
+        ys = [d["year"] for d in self._hist] + [d["year"] for d in (comp["rows"] if comp else [])]
+        first = (min(ys) // 10) * 10 if ys else self._decade
+        last = (max(ys) // 10) * 10 if ys else self._decade
         self._decade = max(first, min(last, self._decade))
         self.decade_lbl.setText(f"  {self._decade}~{self._decade + 9}  ")
         self.prev_btn.setEnabled(self._decade > first)
         self.next_btn.setEnabled(self._decade < last)
         self.chart.set_data(self._hist, self._decade)
+        self.stage_chart.set_comp(comp, self._decade)
 
     # ── 행동 ──────────────────────────────────────────────────────────
+    def _on_ops(self):
+        """운영 창 — 하나만. 이미 열려 있으면 그 창을 고른 구단으로 바꿔 앞으로."""
+        if self._tid is None:
+            return
+        win = getattr(self, "_ops_win", None)
+        if win is None:
+            from ui.owner_ops_window import OwnerOpsWindow
+            win = self._ops_win = OwnerOpsWindow(self)
+            self.finished.connect(win.close)          # 내 구단 창을 닫으면 같이 닫힌다
+            win.changed.connect(self._on_ops_changed)
+            win.open_record.connect(self.open_record)
+        win.set_team(self._tid)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+
+    def _on_ops_changed(self):
+        """운영 창에서 감독을 바꾼 뒤 — 이 창의 손익·거래 줄과 메인 화면 재산을 다시 읽는다."""
+        self.refresh(select=self._tid)
+        self.money_changed.emit()
+
+    def _sync_ops(self):
+        """열려 있는 운영 창을 지금 상태로 — 그 구단을 팔았으면 닫는다."""
+        win = getattr(self, "_ops_win", None)
+        if win is None or not win.isVisible():
+            return
+        if CO.current_ownership(win._tid) is None:
+            win.close()
+        else:
+            win.refresh()
+
     def _on_rename(self):
         if self._tid is None:
             return
         from database import get_conn
         conn = get_conn()
         orig = CO.original_team_name(self._tid, conn)
+        if not RENAME_ENABLED:                        # 숨김 상태 — 예전에 바꾼 이름을 되돌리기만
+            if QMessageBox.question(self, "원래 이름으로", f"구단 이름을 원래 이름 \"{orig}\"(으)로 되돌립니다.\n"
+                                    "지금은 이름을 다시 바꿀 수 없습니다. 되돌릴까요?") == QMessageBox.StandardButton.Yes:
+                CO.rename_club(self._tid, "", conn)
+                self.refresh(select=self._tid)
+                self.changed.emit()
+            return
         cur = CO.display_team_names([self._tid], conn).get(self._tid, "")
         dlg = QDialog(self)
         dlg.setWindowTitle("구단 이름 변경")
@@ -927,7 +979,6 @@ class OwnerWindow(QDialog):
         self.changed.emit()
 
     def _on_world_browser(self):
-        if self._tid is None:
-            return
-        from ui.world_browser_window import open_team_detail_window
-        open_team_detail_window(self, self._tid, CO.original_team_name(self._tid))
+        """[2026-12-22 신민용 요청] 누를 때마다 새 창을 만들지 않고 메인 화면의 기록실 창 하나를 같이 쓴다."""
+        if self._tid is not None:
+            self.open_record.emit("team", int(self._tid))

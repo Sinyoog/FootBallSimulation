@@ -152,8 +152,8 @@ def main():
     out["start"] = world_metrics(c)
 
     # ── 측정용 감싸기(게임 동작은 그대로 — 전후 인원만 센다) ──
-    import virtual_youth as VY
-    import youth_coach as YC
+    from youth import virtual_youth as VY
+    from youth import youth_coach as YC
     _orig_intake, _orig_yc = VY.sa_intake, YC.offseason_pass
     cmp_groups = {}
 

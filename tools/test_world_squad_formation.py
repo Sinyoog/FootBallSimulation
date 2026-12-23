@@ -12,7 +12,7 @@ import sys
 
 import constants as C
 import database as DB
-import squad_targets as ST
+from squad import squad_targets as ST
 
 FAILS = []
 
@@ -183,7 +183,7 @@ C.set_world_squad_by_formation(True)
 
 # ── [7] 2차: 대체 포메이션 대비 인원 ────────────────────────────────
 print("[7] 2차 — 대체 포메이션 대비 인원(상위 8) · 목표표")
-import formation_logic as FL
+from squad import formation_logic as FL
 C.set_world_squad_by_formation(True)
 bad = []
 for f in FORMS:

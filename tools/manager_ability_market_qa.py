@@ -134,8 +134,8 @@ def main():
     d.init_db()
 
     import ai_lifecycle as al
-    import national_manager as nm
-    import manager_ability as mab
+    from manager import national_manager as nm
+    from manager import manager_ability as mab
     conn = d.get_conn()
     c = conn.cursor()
     JA = getattr(mab, "JobAbility", None) or _FallbackJobAbility(mab)

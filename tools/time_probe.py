@@ -55,7 +55,7 @@ database.flush_to_disk_async = lambda: None
 import game_engine as ge
 import intl_engine
 import ai_lifecycle
-import power_ranking
+from records import power_ranking
 
 marks = {"prestige_scouting": 0.0, "update_country_b": 0.0}
 

@@ -116,6 +116,20 @@ def _add_team_detail_btn(lay, owner, team_id, team_name):
         row.addStretch(1)
         lay.addLayout(row)
 
+# [2026-12-23 신민용 승인] 진행 바를 실제 걸리는 시간에 맞춘다(ui/progress_time.py). 화면 전용이라 없거나 고장 나도 게임은 그대로
+# 진행되고, 바만 예전 방식(주 수·단계 수)으로 보인다.
+try:
+    from ui import progress_time as _PT
+except Exception as _pt_e:
+    print(f"[진행 바] 시간 예측을 쓸 수 없어 예전 방식으로 표시합니다: {_pt_e!r}")
+    _PT = None
+_PT_MIN_BAR = 3.0        # 1주·하루 진행은 이보다 오래 걸릴 것 같을 때만 바를 보여준다(초)
+
+
+def _pt_call(meter, name, *args):
+    return _PT.call(meter, name, *args) if _PT is not None else None
+
+
 class _ProcessingOverlay(QWidget):
     """[2026-07 추가] 진행 버튼 클릭 시 무거운 처리(advance_days, 특히
     52→1주 시즌전환)가 도는 동안 화면 전체를 덮는 반투명 오버레이.
@@ -184,6 +198,45 @@ class _ProcessingOverlay(QWidget):
 
         lay.addWidget(box, 0, Qt.AlignmentFlag.AlignCenter)
         self.hide()
+        # [2026-12-23] 시간에 맞춘 바 — 0.1초마다 예측(meter)을 읽어 그리기만 한다. 게임은 다른 스레드에서 돌고 이걸 기다리지 않는다.
+        self._meter, self._note = None, ""
+        self._tick = QTimer(self)
+        self._tick.setInterval(100)
+        self._tick.timeout.connect(self._draw_meter)
+
+    def show_timed(self, text, meter, note=""):
+        """시간에 맞춘 바. meter: ui.progress_time.Meter, note: 아래 줄 앞에 붙일 글("31 / 52주")."""
+        self._label.setText(text)
+        self._meter, self._note = meter, note
+        self._bar.setMaximum(1000)
+        self._bar.show()
+        self._sub_label.show()
+        self._draw_meter()
+        self._tick.start()
+        self._reposition_and_show()
+
+    def set_note(self, text, note):
+        """떠 있는 바의 글만 바꾼다(바는 그대로 흘러간다)."""
+        self._label.setText(text)
+        self._note = note
+
+    def _draw_meter(self):
+        v = _pt_call(self._meter, "view")
+        if v is None:
+            return
+        self._bar.setValue(int(v[0] * 1000))
+        self._bar.setFormat(f"{int(v[0] * 100)}%")
+        self._sub_label.setText(" · ".join(x for x in (self._note, _PT.left_text(v[1])) if x))
+
+    def _stop_meter(self):
+        self._tick.stop()
+        self._meter = None
+        self._bar.setFormat("%p%")
+
+    def hideEvent(self, e):
+        if not e.spontaneous():      # [2026-12-23 버그수정] 게임 창을 최소화한 것(운영체제가 보낸 숨김)이면 바를 멈추지 않는다
+            self._stop_meter()
+        super().hideEvent(e)
 
     def _reposition_and_show(self):
         if self.parent():
@@ -195,6 +248,7 @@ class _ProcessingOverlay(QWidget):
 
     def show_message(self, text):
         """단순 텍스트만 보여주는 기존 방식(진행률 바는 숨김)."""
+        self._stop_meter()
         self._label.setText(text)
         self._bar.hide()
         self._sub_label.hide()
@@ -209,6 +263,7 @@ class _ProcessingOverlay(QWidget):
         좋겠다"] unit 파라미터 추가 — 기존 1년 넘기기는 "N / 52주"(기본값
         그대로), 시즌전환 내부 단계 표시는 "N / 4단계"처럼 다른 단위를
         쓸 수 있게 일반화."""
+        self._stop_meter()
         self._label.setText(text)
         self._bar.show()
         self._sub_label.show()
@@ -470,6 +525,9 @@ class CenterPanel(QWidget):
         # {day(정수, 연중 일자): 사용자가 마지막으로 '직접' 고른 문자열}
         self._day_prefs    = {}
         self._proc_overlay = None   # 진행 중 오버레이(지연 생성)
+        self._pt_meter = None       # [2026-12-23] 진행 바 시간 예측(ui/progress_time) — 없으면 예전 방식 바
+        self._pt_at = []            # 1년 넘기기: 각 주가 시작하는 단계 번호
+        self._pt_season = None      # 지금 도는 시즌 전환(52주차)의 첫 단계 번호
         self._build()
         # 세이브에 저장된 메인 화면 상태(모드/묶음/콤보)를 복원한다.
         self._restore_ui_state()
@@ -727,6 +785,7 @@ class CenterPanel(QWidget):
             self.owner_box = OwnerBox(self, height_ref=pvbox)
             self.owner_box.changed.connect(self._on_owner_changed)
             self.owner_box.clicked.connect(self._open_owner_window)     # [2026-12-19] 누르면 내 구단 창
+            self.owner_box.open_record.connect(self._open_world_record)     # [2026-12-22] 구단 구매 창의 기록실 버튼
             _side_row.addWidget(self.owner_box, 2, Qt.AlignmentFlag.AlignTop)
         except Exception as _oe:
             print(f"[구단주] 내 구단 상자 생성 오류: {_oe}")
@@ -1457,7 +1516,7 @@ class CenterPanel(QWidget):
                     loc   = "홈" if match_info.get("is_home") else "원정"
                     hl.setText(f"스트레스 +{self._match_stress_preview(p, match_info.get('is_home', False))}")
                     if ml:
-                        ml.setText(_card_text("⚖", "승강 플레이오프", f"{stage} ({loc})", f"vs {opp}"))
+                        ml.setText(_card_text("⚖", match_info.get("league_name") or "승강 플레이오프", f"{stage} ({loc})", f"vs {opp}"))
                         ml.setStyleSheet("color:#ffee55;font-weight:bold;font-size:12px;"
                                          "background:#3a3315;border-radius:4px;padding:4px;")
                         ml.show()
@@ -1702,7 +1761,7 @@ class CenterPanel(QWidget):
             _off_lines.append("⚠ 임대추진 OFF — 구단의 임대 추진을 자동으로 거절해 불이익을 받을 수 있습니다 "
                               "(정리 목적 임대 거절 시 출전 기회 감소).")
         try:
-            import my_loan as _ml
+            from player import my_loan as _ml
             if _ml.bench_mult(p) > 1.0:
                 _off_lines.append(f"⚠ 정리 목적 임대 거절로 출전 불이익 적용 중 "
                                   f"({int(p.get('loan_refused_year') or 0) + 1}년 시즌까지, 팀을 옮기면 해제)")
@@ -2606,7 +2665,15 @@ class CenterPanel(QWidget):
         _last_day = schedule[-1][0]
         _is_season_transition = (
             _last_day % DAYS_PER_WEEK == 0 and day_to_week(_last_day) == 52)
-        if _is_season_transition:
+        # [2026-12-23] 1주(7일)·하루 진행 — 오래 걸릴 주와 시즌 전환은 시간에 맞춘 바로. 하루 진행은 한 주를 다 돈 것이 아니라 기록하지 않는다.
+        _pt_whole = len(schedule) == DAYS_PER_WEEK
+        if self._pt_begin(week, st["current_year"], 1, p) and (_is_season_transition or (
+                _pt_whole and self._pt_meter.total >= _PT_MIN_BAR)):
+            self._pt_keep = _pt_whole
+            self._pt_season = 0 if _is_season_transition else None
+            self._show_processing_overlay("⏳ 진행 중...")
+            self._proc_overlay.show_timed("⏳ 시즌 전환 처리 중..." if _is_season_transition else "⏳ 진행 중...", self._pt_meter)
+        elif _is_season_transition:
             self._show_processing_overlay(
                 "⏳ 시즌 전환 처리 중...\n(전세계 이적시장 · 신인 영입 · 승강제 반영)")
             # [2026-08 신설, 신민용 요청] 정적 문구만으론 얼마나 남았는지
@@ -2615,6 +2682,7 @@ class CenterPanel(QWidget):
             self._proc_overlay.show_progress(
                 "⏳ 시즌 전환 처리 중...", 0, 4, unit="단계")
         else:
+            self._pt_keep = _pt_whole
             self._show_processing_overlay("⏳ 진행 중...")
 
         self._advance_worker = _AdvanceWorker(schedule, self)
@@ -2641,11 +2709,40 @@ class CenterPanel(QWidget):
         """[2026-08 신설] run_ai_offseason의 4단계 진행을 오버레이 진행률
         바에 반영. 워커 스레드가 emit한 신호를 메인 스레드에서 받아
         처리하므로 위젯 접근이 안전하다(Qt의 자동 큐 연결)."""
+        if self._pt_meter is not None and self._pt_season is not None and self._proc_overlay is not None:
+            _pt_call(self._pt_meter, "step", self._pt_season + int(done) + 1)
+            if self._year_active:
+                self._proc_overlay.set_note(self._proc_overlay._label.text(),
+                                            f"{self._year_weeks_done} / {self._year_weeks_total}주 (시즌 전환)")
+            else:
+                self._proc_overlay.set_note(f"⏳ {label}...", "")
+            return
+        if self._year_active:
+            return
         if self._proc_overlay is not None:
             self._proc_overlay.show_progress(
                 f"⏳ {label}...", done, total, unit="단계")
 
+    # ── 진행 바 시간 예측(ui/progress_time — 화면 전용) ──
+    def _pt_begin(self, week, year, n, p):
+        """week주차부터 n주의 예측을 시작한다. 쓸 수 없으면 False(예전 방식 바)."""
+        self._pt_meter, self._pt_at, self._pt_season, self._pt_keep = None, [], None, True
+        if _PT is None:
+            return False
+        try:
+            steps, self._pt_at = _PT.week_steps(int(week), int(year), int(n))
+            self._pt_meter = _PT.start("team" if (p or {}).get("current_team_id") else "solo", steps)
+        except Exception as e:
+            print(f"[진행 바] 시간 예측 없이 진행합니다: {e!r}")
+        return self._pt_meter is not None
+
+    def _pt_end(self, ok):
+        """진행이 끝났다 — 정상 완료일 때만 걸린 시간을 기록한다."""
+        m, self._pt_meter, self._pt_season = self._pt_meter, None, None
+        _pt_call(m, "finish" if ok and self._pt_keep else "abort")
+
     def _on_advance_finished(self):
+        self._pt_end(True)
         from PyQt6.QtWidgets import QApplication
         QApplication.restoreOverrideCursor()
         self._hide_processing_overlay()
@@ -2831,6 +2928,7 @@ class CenterPanel(QWidget):
                 self.main_win.refresh_light()
 
     def _on_advance_failed(self, msg):
+        self._pt_end(False)
         from PyQt6.QtWidgets import QApplication
         QApplication.restoreOverrideCursor()
         self._hide_processing_overlay()
@@ -2999,7 +3097,14 @@ class CenterPanel(QWidget):
         target = self.main_win if self.main_win else self
         if self._proc_overlay is None or self._proc_overlay.parent() is not target:
             self._proc_overlay = _ProcessingOverlay(target)
-        self._proc_overlay.show_progress(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._year_weeks_done, self._year_weeks_total)
+        _st_pt, _pl_pt = get_state() or {}, get_player()
+        if self._pt_begin(_st_pt.get("current_week") or 1, _st_pt.get("current_year") or 0,
+                          self._year_weeks_total - self._year_weeks_done, _pl_pt):
+            self._pt_first = self._year_weeks_done          # 이어하기면 0이 아니다
+            self._proc_overlay.show_timed(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._pt_meter,
+                                          f"{self._year_weeks_done} / {self._year_weeks_total}주")
+        else:
+            self._proc_overlay.show_progress(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._year_weeks_done, self._year_weeks_total)
 
         self._advance_year_step()
 
@@ -3017,6 +3122,9 @@ class CenterPanel(QWidget):
         schedule = self._build_pattern_week_sched(day, p, st, self._year_pattern)
 
         self._advance_worker = _AdvanceWorker(schedule, self)
+        if self._pt_meter is not None and st["current_week"] == 52:      # 시즌 전환 — 단계 보고를 바에 반영
+            self._pt_season = self._pt_at[self._year_weeks_done - self._pt_first]
+            self._advance_worker.stage_progress.connect(self._on_advance_stage_progress)
         self._advance_worker.finished_ok.connect(self._on_year_step_finished)
         self._advance_worker.failed.connect(self._on_year_step_failed)
         self._advance_worker.finished.connect(self._advance_worker.deleteLater)
@@ -3032,7 +3140,13 @@ class CenterPanel(QWidget):
             refresh_population_in_open_browsers()
         except Exception:
             pass
-        if self._proc_overlay is not None:
+        if self._pt_meter is not None:
+            _pt_call(self._pt_meter, "step", self._pt_at[min(self._year_weeks_done - self._pt_first, len(self._pt_at) - 1)])
+            if self._pt_season is not None:                  # 한 해가 정상으로 끝났다 — 여기까지 걸린 시간을 기록
+                self._pt_season = None
+                _pt_call(self._pt_meter, "commit")
+            self._proc_overlay.set_note(self._proc_overlay._label.text(), f"{self._year_weeks_done} / {self._year_weeks_total}주")
+        elif self._proc_overlay is not None:
             self._proc_overlay.show_progress(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._year_weeks_done, self._year_weeks_total)
 
         # ── 중단 조건 확인 ──
@@ -3117,6 +3231,7 @@ class CenterPanel(QWidget):
         _year_weeks_done/_year_pattern은 그대로 유지해서 나중에 진행
         버튼을 다시 누르면 _advance_year_start가 재개 경로를 타게 한다.
         UI만 평소대로(버튼 활성화, 오버레이 숨김) 되돌린다."""
+        self._pt_end(False)
         from PyQt6.QtWidgets import QApplication
         QApplication.restoreOverrideCursor()
         if self._proc_overlay is not None:
@@ -3147,6 +3262,7 @@ class CenterPanel(QWidget):
         완료된 경우(revert_mode=False로 호출)엔 "🗓 1년" 선택 상태 자체는
         그대로 유지한다 — 진행 버튼을 또 누르면 바로 다음 1년을 새로
         시작할 수 있다."""
+        self._pt_end(bool(self._year_weeks_total) and self._year_weeks_done >= self._year_weeks_total)
         from PyQt6.QtWidgets import QApplication
         QApplication.restoreOverrideCursor()
         if self._proc_overlay is not None:
@@ -3276,7 +3392,7 @@ class CenterPanel(QWidget):
             return
         self.lbl_next_po.hide()
         try:
-            import promotion_playoff_engine as ppe
+            from competition import promotion_playoff_engine as ppe
             from game_engine import get_state
             from database import get_conn
             from constants import day_to_date_str
@@ -3302,10 +3418,12 @@ class CenterPanel(QWidget):
                 if opp_id else None
             conn.close()
             date_str = day_to_date_str(row["day"])
+            from competition import league_regions as _LR   # [2026-12-22 권역 리그]
+            _po_nm = _LR.COMP_LABEL if t.get("rule_id") == _LR.MLS_RULE_ID else "승강 플레이오프"
             if opp_row:
-                txt = f"⚖ 다음 일정: 승강 플레이오프 ({date_str} 예정) vs {opp_row['name']}"
+                txt = f"⚖ 다음 일정: {_po_nm} ({date_str} 예정) vs {opp_row['name']}"
             else:
-                txt = f"⚖ 다음 일정: 승강 플레이오프 ({date_str} 예정) · 상대 미정"
+                txt = f"⚖ 다음 일정: {_po_nm} ({date_str} 예정) · 상대 미정"
             self.lbl_next_po.setText(txt)
             self.lbl_next_po.show()
         except Exception:
@@ -3470,7 +3588,7 @@ class CenterPanel(QWidget):
         # 조건이 안 맞는 날엔 아예 PO 조회 자체가 호출되지도 않았다 —
         # intl/cwc처럼 이 게이트보다 앞에 둬야 day 기반 조회가 매일
         # 정상적으로 동작한다.
-        import promotion_playoff_engine
+        from competition import promotion_playoff_engine
         po = promotion_playoff_engine.get_my_po_match(week, day=day, p=p, st=st)
         if po:
             return po
@@ -4120,7 +4238,7 @@ class CenterPanel(QWidget):
             f"<b style='color:#fff'>{proposal['contract_years']}년</b>"))
         root.addWidget(card)
 
-        import my_loan as _ml
+        from player import my_loan as _ml
         _when = _ml.loan_end_text(p)
         note = QLabel(f"※ 수락하면 {_when} 원 소속팀으로 복귀하지 않고 이 팀으로 "
                       "완전 이적합니다. 거절하면 예정대로 복귀합니다.")
@@ -4684,7 +4802,7 @@ class CenterPanel(QWidget):
         # [2026-12-04 ③] 가상 유스 오퍼·자기 구단 제안 — 성인 오퍼(표시 상한 16)와 따로 만들어 뒤에 붙인다(창에서도 별도 구역).
         if not restore:
             try:
-                from my_youth import generate_youth_offers
+                from youth.my_youth import generate_youth_offers
                 offers = list(offers) + generate_youth_offers(adult=offers)   # [2026-12-05] 같은 구단은 성인 구역 오퍼 우선(구단당 1개)
             except Exception as _e:
                 print(f"[유스 오퍼 생성 오류] {_e}")
@@ -4748,7 +4866,7 @@ class CenterPanel(QWidget):
             # (시즌 시작 시점 반영)로 그대로 유지한다.
             # [2026-12-04 ③] 가상 유스 오퍼는 유스 소속만 바꾼다(프로 계약·커리어 기록 없음).
             if dlg.chosen.get("contract_kind") == "vyouth":
-                from my_youth import join_youth
+                from youth.my_youth import join_youth
                 join_youth(dlg.chosen)
                 if self.main_win: self.main_win.refresh_all()
                 return
@@ -4762,7 +4880,7 @@ class CenterPanel(QWidget):
         구역: ① 자기 구단 제안(1군 콜업·산하팀 승격 — 오퍼 ON/OFF와 무관) ② 성인 구단 오퍼 ③ 다른 유스팀 오퍼(②③은 오퍼 ON일 때만).
         직접 지원 칸은 무소속 입단 창과 같이 4칸. 고르지 않고 닫으면 유스에 그대로 남는다. 카드 난수는 offer_rng(공용 random 미사용)."""
         from game_engine import load_pending_offer_state
-        import my_youth as _MYV
+        from youth import my_youth as _MYV
         p = get_player()
         if not p or not _MYV.auto_window_due(p, week):
             return
@@ -4810,7 +4928,7 @@ class CenterPanel(QWidget):
             if self.main_win: self.main_win.refresh_all()
             return
         if dlg.chosen.get("contract_kind") == "vyouth":
-            from my_youth import join_youth
+            from youth.my_youth import join_youth
             join_youth(dlg.chosen)
         else:
             from game_engine import join_team
@@ -4972,7 +5090,7 @@ class CenterPanel(QWidget):
 
         elif kind == "youth_offer":
             # [2026-12-04 유스 흐름 A] 유스 자동 오퍼 창 — 자동 오퍼 창과 같이 다시 띄운다(만료·소속 변화는 _show_youth_offer가 판단).
-            import my_youth as _MYV_r
+            from youth import my_youth as _MYV_r
             st_r = get_state() or {}
             if not _MYV_r.auto_window_due(p, st_r.get("current_week")):
                 clear_pending_offer_state()
@@ -5014,13 +5132,17 @@ class CenterPanel(QWidget):
         if getattr(self, "_world_win", None) is not None:
             self._world_win.raise_(); self._world_win.activateWindow()
             return
+        self._new_world_win().show()
+
+    def _new_world_win(self):
+        """기록실 창을 만들기만 한다(표시는 부른 쪽에서) — 이 창 하나를 메인 메뉴·가족·내 구단·구단 구매가 같이 쓴다."""
         from ui.world_browser_window import WorldBrowserWindow
         self._world_win = WorldBrowserWindow(self)
 
         def _clear_world(*_a):
             self._world_win = None
         self._world_win.finished.connect(_clear_world)
-        self._world_win.show()
+        return self._world_win
 
     def _do_game_mode(self):
         """[2026-12-12] 게임 모드 창 — 같은 종류 창은 하나만(이미 떠 있으면 앞으로)."""
@@ -5309,9 +5431,10 @@ class CenterPanel(QWidget):
         lay.addWidget(card)
 
         btn_row = QHBoxLayout(); btn_row.setSpacing(8)
-        b_no  = QPushButton("계속 선수 생활")
+        # [2026-12-22 신민용 요청] "계속 선수 생활 / 은퇴하기" → "계속 하기 / 새 게임"(이 창은 "새 게임" 버튼으로 연다)
+        b_no  = QPushButton("계속 하기")
         b_no.setObjectName("dlgOk")          # 안전한 선택을 초록(기본)으로
-        b_yes = QPushButton("🏁 은퇴하기")
+        b_yes = QPushButton("새 게임")
         b_yes.setObjectName("dlgNo")          # 되돌릴 수 없는 선택을 빨강으로
         b_no.clicked.connect(dlg.reject)
         b_yes.clicked.connect(dlg.accept)
@@ -5367,6 +5490,8 @@ class CenterPanel(QWidget):
             if ob is not None:
                 ob.refresh()
         self._owner_win.changed.connect(_box_refresh)
+        self._owner_win.open_record.connect(self._open_world_record)       # [2026-12-22] 감독 후보 기록실 버튼
+        self._owner_win.money_changed.connect(self._on_owner_changed)     # [2026-12-22] 감독 위약금 — 상단 재산 갱신
 
         def _clear_owner(*_a):
             self._owner_win = None
@@ -5419,15 +5544,16 @@ class CenterPanel(QWidget):
 
     def _open_world_record(self, kind, rid):
         """[2026-12-19 신민용 요청] 가족 창 '세계 축구 기록실 가기' — 기록실 창은 하나만(이미 열려 있으면 그 창을 쓴다),
-        선수 검색/지도자 검색 탭에서 그 사람을 검색한 결과와 상세를 연다."""
-        self._do_world_browser()
-        w = getattr(self, "_world_win", None)
-        if w is None:
-            return
-        if kind == "manager":
-            w.open_search_manager(rid)
-        else:
-            w.open_search_player(rid)
+        선수 검색/지도자 검색 탭에서 그 사람을 검색한 결과와 상세를 연다.
+        [2026-12-22 신민용 요청: "켜지는데 1초 걸리더라"] kind "team"(내 구단·구단 구매 창)은 팀 검색 탭에서 그 구단만 찾는다.
+        창이 없으면 찾을 내용을 먼저 채운 뒤 한 번만 그린다(예전엔 첫 탭을 그렸다가 다시 바꿔 그렸다)."""
+        w = getattr(self, "_world_win", None) or self._new_world_win()
+        try:
+            {"manager": w.open_search_manager, "team": w.open_search_team}.get(kind, w.open_search_player)(rid)
+        finally:
+            if w.isMinimized():
+                w.setWindowState(w.windowState() & ~Qt.WindowState.WindowMinimized)
+            w.show()
         w.raise_()
         w.activateWindow()
 

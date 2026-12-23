@@ -24,7 +24,7 @@ import random
 import sys
 
 import game_engine as GE
-import ballon_award as B
+from awards import ballon_award as B
 
 FAILS = []
 

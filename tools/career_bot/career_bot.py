@@ -31,13 +31,13 @@ database.init_db()
 random.seed(SEED)
 import game_engine as ge
 import intl_engine
-import my_loan as ml
+from player import my_loan as ml
 try:
-    import my_youth as MYV
+    from youth import my_youth as MYV
 except ImportError:
     MYV = None
 try:
-    import offer_rng as OFFER_RNG          # [2026-12-04] 새 코드에만 있음
+    from player import offer_rng as OFFER_RNG          # [2026-12-04] 새 코드에만 있음
 except ImportError:
     OFFER_RNG = None
 if os.environ.get("BOT_MYV_E") not in (None, ""):

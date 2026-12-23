@@ -482,7 +482,7 @@ class ScheduleWindow(QDialog):
                 ("전체 일정", lambda: self._make_lower_cup_tab(my_view=False), True),
                 ("본선", lambda: self._make_lower_cup_bracket_tab(), False),   # [2026-12] 컵대회와 같은 본선 대진표
             ]),
-            ("⚖ 승강 플레이오프", [
+            ("⚖ 플레이오프", [
                 ("대진표", lambda: self._make_po_tab(), False),
             ]),
         ]
@@ -647,8 +647,8 @@ class ScheduleWindow(QDialog):
                 from competition import lower_cup_engine
                 _lt = lower_cup_engine._my_lower_cup_tournament(p, year)
                 return bool(_lt) and self._my_team_in_lower_cup(_lt["id"], my_tid)
-            if cat_label == "⚖ 승강 플레이오프":
-                import promotion_playoff_engine as ppe
+            if cat_label == "⚖ 플레이오프":
+                from competition import promotion_playoff_engine as ppe
                 t = ppe.get_my_po_tournament(my_tid, year)
                 return bool(t) and bool(ppe.get_po_bracket_matches(t["id"]))
         except Exception:
@@ -2331,7 +2331,7 @@ class ScheduleWindow(QDialog):
         """[2026-07 신설, 신민용 리포트: "경기 일정 창에 승강전 탭이 안
         뜬다"] 클럽월드컵 본선 탭과 동일한 패턴 — 44주에 내 팀이 승강
         플레이오프에 걸렸으면(브래킷 어느 자리든) 대진표로 보여준다."""
-        import promotion_playoff_engine as ppe
+        from competition import promotion_playoff_engine as ppe
         from game_engine import get_state, get_player
 
         st = get_state()
@@ -2358,7 +2358,11 @@ class ScheduleWindow(QDialog):
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(10)
 
-        hdr = QLabel(f"⚖ {t['year']}년 승강 플레이오프  (44주)")
+        # [2026-12-22 권역 리그] 미국 1부는 같은 탭에 MLS컵 플레이오프 대진표가 뜬다(38~43주)
+        from competition import league_regions as _LR
+        _mls = t["rule_id"] == _LR.MLS_RULE_ID
+        hdr = QLabel(f"🏆 {t['year']}년 {_LR.COMP_LABEL}  (38~43주 · 1라운드는 3전 2선승 — 승수 표시)" if _mls
+                     else f"⚖ {t['year']}년 승강 플레이오프  (44주)")
         hdr.setStyleSheet("color:#ffee55;font-size:14px;font-weight:bold;")
         lay.addWidget(hdr)
 
@@ -2370,6 +2374,17 @@ class ScheduleWindow(QDialog):
         # 결승"/"최종 승강전")이라 stage_order도 한글 키로 바로 준다 —
         # promotion_playoff_engine.get_po_bracket_matches 참고.
         stage_order_named = {"예선": 0, "준결승": 0, "하위리그 결승": 1, "최종 승강전": 2}
+        if _mls:
+            stage_order_named = _LR.STAGE_ORDER
+            # 와일드카드(권역별 1경기)는 1라운드 8칸 중 2칸에만 이어져 대진표 연결선이 맞지 않는다 — 위에 한 줄씩 따로
+            for _m in [m for m in bracket_matches if m["stage"] == "와일드카드"]:
+                _sc = f"{_m['hs']} - {_m['as_']}" if _m["hs"] >= 0 else "vs"
+                _sc += f" (승부차기 {_m['pso']})" if _m["pso"] else ""
+                _wl = QLabel(f"와일드카드  {_m['home']}  {_sc}  {_m['away']}"
+                             + (f"   →  {_m['winner']} 1라운드 진출" if _m["winner"] else ""))
+                _wl.setStyleSheet("color:#ccc;font-size:12px;")
+                lay.addWidget(_wl)
+            bracket_matches = [m for m in bracket_matches if m["stage"] != "와일드카드"]
         rounds = build_rounds_from_matches(bracket_matches, stage_order_named)
         bracket = BracketWidget(rounds)
         lay.addWidget(bracket)

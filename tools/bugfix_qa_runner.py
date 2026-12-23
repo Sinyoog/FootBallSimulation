@@ -39,7 +39,7 @@ def run(n_seasons, tag="bugfix", out_root=None, seed=12345, src_db=None, extra_d
     print(f"[qa] 출력 폴더: {out_dir}", flush=True)
 
     database.init_db()
-    import power_ranking
+    from records import power_ranking
     conn = database.get_conn()
     power_ranking.ensure_power_ranking_tables(conn)
 

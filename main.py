@@ -1,11 +1,14 @@
 """
 main.py - 진입점
 """
+import time
+_T0 = time.perf_counter()    # 켜는 시간 재기 — 아래 불러오기(import)까지 포함하려고 맨 앞에 둔다(_log_open)
 import sys
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout,
                               QLabel, QProgressBar, QPushButton)
 from PyQt6.QtCore import Qt
-from database import init_db, seed_initial_data, sync_countries, get_conn, flush_to_disk
+from database import init_db, seed_initial_data, sync_countries, get_conn, flush_to_disk, main_changed, end_session
+from database import check_save, history_locked
 from ui.start_screen import StartScreen
 
 
@@ -185,7 +188,83 @@ class _SeedProgressWindow(QWidget):
             raise SeedCancelled()
 
 
+# ── 켜고 끄는 시간 로그 ───────────────────────────────────────────
+# [2026-12-23 신민용 요청: "게임 켜질 때랑 꺼질 때 얼마나 걸리는지 로그에 표시해줘"] 콘솔과 DB/live_sim.log에 한 줄씩 남긴다.
+def _log_time(msg):
+    try:
+        from database import _history_log
+        _history_log(msg)
+    except Exception:
+        pass                  # 로그는 편의 기능 — 켜고 끄는 일을 막지 않는다
+
+
+def _file_mb(path):
+    import os
+    try:
+        return f"{os.path.getsize(path) / 1048576:.0f}MB"
+    except OSError:
+        return "없음"
+
+
+def _log_open(marks):
+    """marks = [(구간 이름, 그 구간이 끝난 시각), ...] — 시작 화면이 뜬 직후에 부른다."""
+    import database
+    parts, prev = [], _T0
+    for name, t in marks:
+        parts.append(f"{name} {t - prev:.2f}초")
+        prev = t
+    _log_time(f"[켜기] 총 {prev - _T0:.2f}초 ({' | '.join(parts)}) | 세이브 {_file_mb(database.DB_PATH)}, "
+              f"기록 {_file_mb(database._history_db_path())}")
+
+
+def _log_close(app, t_end, ok):
+    """창 닫기(MainWindow.closeEvent가 잰 값)와 마무리(app.exec()가 끝난 뒤)를 더한다 — 메인 창을 닫은 뒤 다른 창을 열어 둔
+    시간은 꺼지는 시간이 아니라서 넣지 않는다. 게임 화면에 들어가지 않고 시작 화면에서 끄면 창 닫기는 0초."""
+    t_win, note = getattr(app, "_close_info", (0.0, "게임 화면에 들어가지 않음"))
+    t_fin = time.perf_counter() - t_end
+    _log_time(f"[끄기] 총 {t_win + t_fin:.2f}초 (창 닫기 {t_win:.2f}초, {note} | 마무리 {t_fin:.2f}초"
+              f"{'' if ok else ', 저장 실패'})")
+
+
+HIST_LOCK_WAIT = 15          # 기록 파일이 잠겨 있을 때 기다리는 시간(초)
+
+
+def _refuse_to_start(path, why, tip=None):
+    """[2026-12-23 신민용 승인] 세이브를 열 수 없으면 이유를 알리고 끝낸다 — 파일은 고치지도, 새로 만들지도 않는다."""
+    import os
+    from PyQt6.QtWidgets import QMessageBox
+    tip = tip or ("백업해 둔 DB 폴더가 있으면 게임을 끈 상태에서 되돌려 주세요.\n"
+                  "처음부터 새로 시작하려면 DB 폴더의 파일을 다른 곳으로 옮긴 뒤 다시 켜세요.")
+    print(f"[세이브 확인] {path}: {why}", flush=True)
+    QMessageBox.critical(None, "세이브를 열 수 없습니다",
+                         f"{os.path.basename(path)}\n{why}\n\n세이브를 지키기 위해 게임을 시작하지 않았습니다. "
+                         f"파일은 바꾸지 않았습니다.\n\n{tip}\n\n위치: {os.path.dirname(os.path.abspath(path))}")
+    sys.exit(1)
+
+
+def _wait_for_history():
+    """다른 프로그램이 기록 파일을 쓰고 있으면 풀릴 때까지 안내를 띄우고 기다린다. 끝내 안 풀리면 False."""
+    if not history_locked():
+        return True
+    import time
+    w = QLabel("다른 프로그램이 기록 파일을 쓰고 있어 기다리는 중입니다...")
+    w.setWindowTitle("세이브 여는 중")
+    w.setStyleSheet(_SEED_STYLE + "QLabel { padding: 24px; font-size: 13px; }")
+    w.show()
+    end = time.monotonic() + HIST_LOCK_WAIT
+    try:
+        while time.monotonic() < end:
+            QApplication.processEvents()
+            time.sleep(0.1)
+            if not history_locked():
+                return True
+        return False
+    finally:
+        w.close()
+
+
 def main():
+    marks = [("프로그램 불러오기", time.perf_counter())]
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     # 표 칸 다시 누르면 선택 해제(_TableClickToggle 주석 참고). app에 붙여 두어 수명을 같이 한다.
@@ -196,8 +275,27 @@ def main():
     app._table_grid_copy = TableGridCopy(app)
     app.installEventFilter(app._table_grid_copy)
 
+    # 망가진 세이브를 열어 덮어쓰지 않게 먼저 확인한다(읽기 전용)
+    import os
+    import database
+    first_run = not os.path.exists(database.DB_PATH)
+    bad = check_save()
+    if bad:
+        _refuse_to_start(*bad)
+    if not _wait_for_history():
+        _refuse_to_start(database._history_db_path(), "다른 프로그램이 기록 파일을 쓰고 있습니다.",
+                         "덜 꺼진 게임이 남아 있을 수 있습니다. 작업 관리자에서 python.exe(또는 게임)를 모두 끝내고 다시 켜세요.")
+
     # DB 초기화 (최초 1회 데이터 삽입)
-    init_db()
+    try:
+        init_db()
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        _refuse_to_start(database.DB_PATH, f"세이브를 읽다가 오류가 났습니다({type(e).__name__}: {e}).",
+                         "이 창의 내용과 콘솔의 오류를 알려 주세요.")
+
+    marks.append(("세이브 열기", time.perf_counter()))
 
     # [최초 1회 세계 생성 시에만] 진행률 창을 띄운다. 이미 seed된 세이브는
     # seed_initial_data()가 바로 리턴하므로 창이 뜨자마자 사라져 눈에 안 띈다.
@@ -220,13 +318,30 @@ def main():
     # game.db에 아무것도 저장되지 않았다. 다음 실행 시 meta.seeded 플래그를
     # 못 찾아 "초기 데이터 삽입 중..."이 처음부터 반복되는 원인이었다.
     # 세계 생성 직후 여기서 1회 명시적으로 디스크에 백업해 이 문제를 없앤다.
-    flush_to_disk()
+    # [2026-12-22 신민용 승인] 방금 읽은 세이브에서 바뀐 것이 없으면(새 세계도, 구조 변경도 없음) 다시 쓰지 않는다.
+    if main_changed():
+        flush_to_disk()
 
     sync_countries()   # COUNTRY_DATA 변경분 기존 세이브에 반영
 
+    marks.append(("새 세계 만들기" if first_run else "데이터 확인", time.perf_counter()))
     win = StartScreen()
     win.show()
-    sys.exit(app.exec())
+
+    def _shown():
+        marks.append(("시작 화면", time.perf_counter()))
+        _log_open(marks)
+    from PyQt6.QtCore import QTimer
+    QTimer.singleShot(0, _shown)
+    code = app.exec()
+    t_end, ok = time.perf_counter(), True
+    try:
+        end_session()          # [2026-12-22] 바뀐 것이 있으면 저장 + 다음에 빨리 켜지게 두 DB의 짝 표시(database '짝 표시' 주석)
+    except Exception as e:
+        print(f"[저장] 종료 처리 실패(다음 실행 때 기록을 전부 검사합니다): {e!r}")
+        ok = False
+    _log_close(app, t_end, ok)
+    sys.exit(code)
 
 
 if __name__ == "__main__":

@@ -71,7 +71,7 @@ def collect(db, out):
 
 
 def report(paths, calib=False):
-    import ballon_award as B
+    from awards import ballon_award as B
     import award_baseline as AB
     G = AB.pos_group
     seeds = []

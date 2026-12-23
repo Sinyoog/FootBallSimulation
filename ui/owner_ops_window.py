@@ -1,0 +1,1082 @@
+# -*- coding: utf-8 -*-
+"""[2026-12-22 신설, 신민용 확정 — 구단 운영 1단계] 구단 운영 창 — 내 구단 창에서 소유 구단을 고르고 "🛠 운영"을 누르면 연다
+(창은 하나만 — 다른 구단의 운영을 누르면 같은 창이 그 구단으로 바뀐다).
+
+  · 📊 현황      : 이번 시즌 순위 · 감독 · 선수단 요약(인원·나이·외국인·몸값·연봉·계약 만료) · B군 · 최근 이적
+  · 🧑‍🏫 감독·코치 : 1군·B군 감독과 수석코치, 유스 감독 — 연봉·계약, 올해 낼 감독·코치 연봉
+  · 👥 선수단    : 1군·B군·유스를 골라 본다. 보기 전용 — 선수 영입·판매는 감독 몫(역할 구분, 신민용 확정)
+  · 🧾 재정      : 구단 가격 구성·구단 예산 + 명세서(예전 내 구단 창의 명세서 탭을 옮겨 옴 — 감독·코치 줄 추가)
+[2026-12-22 2단계] 감독·코치 탭의 감독 줄(1군·B군)에 "감독 교체" — ManagerChangeDialog에서 후보(무직 → 신인 → 수석 승격)와
+계약 기간을 고른다. 위약금·부임 규칙은 owner_manager.py. 나머지는 보기 전용.
+[2026-12-22 3-1단계] 유스 감독 줄에도 교체 버튼(YouthChangeDialog). 감독 교체 창은 수석코치의 뜻(동행·잔류·감독 희망)과 새 수석을
+같이 보여준다. 후보의 희망 연봉·기간 협상과 가족·은퇴를 앞둔 선수 후보는 owner_talks.py. '유스·B군' 탭은 없앴다 — B군 표는 현황, 유스 감독은 감독·코치 탭. 연봉·계약 규칙은 owner_staff.py.
+탭은 볼 때 만든다 — 창을 열거나 주가 넘어가면 지금 보는 탭만 다시 읽고 나머지는 열 때 읽는다.
+자료는 owner_records(읽기 전용)와 club_owner만 쓴다 — 이 파일에는 규칙이 없다."""
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTabWidget, QTableWidget,
+                             QHeaderView, QWidget, QFrame, QComboBox, QScrollArea, QAbstractItemView, QMessageBox, QCheckBox)
+
+from club import club_owner as CO
+from club import owner_manager as OM
+from club import owner_records as OR
+from club import owner_staff as OS
+from club import owner_talks as OT
+from ui.owner_window import OwnerWindow, _QSS, _fmt
+
+_table = OwnerWindow._table
+_cell = OwnerWindow._cell
+_COMBO_QSS = """
+QComboBox { background:#2a2a2a; color:#e0e0e0; border:1px solid #444; border-radius:3px; padding:3px 6px; font-size:12px; }
+QComboBox QAbstractItemView { background:#2a2a2a; color:#e0e0e0; selection-background-color:#34404c; }
+QTableWidget::item:selected { background:#34404c; color:#ffffff; }
+QCheckBox { color:#e0e0e0; font-size:12px; }
+QCheckBox:disabled { color:#777777; }
+QPushButton#saveBtn:disabled { background:#222222; color:#555555; border-color:#333333; }
+"""
+_CENTER = Qt.AlignmentFlag.AlignCenter
+_RIGHT = Qt.AlignmentFlag.AlignRight
+
+
+def _section(text):
+    lb = QLabel(text)
+    lb.setStyleSheet("color:#ffc14d;font-size:12px;font-weight:bold;")
+    return lb
+
+
+def _note(text):
+    lb = QLabel(text)
+    lb.setWordWrap(True)
+    lb.setStyleSheet("color:#888888;font-size:11px;")
+    return lb
+
+
+def _rich(text=""):
+    lb = QLabel(text)
+    lb.setTextFormat(Qt.TextFormat.RichText)
+    lb.setWordWrap(True)
+    return lb
+
+
+def _fixed_table(cols, nrows):
+    """안쪽 스크롤 없이 줄 수만큼 높이를 잡는 표(스크롤 영역 안에 쌓을 때)."""
+    t = _table(cols)
+    t.setRowCount(nrows)
+    t.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    t.verticalHeader().setDefaultSectionSize(24)
+    t.horizontalHeader().setFixedHeight(28)      # 창에 붙기 전엔 스타일이 안 먹어 높이를 작게 잰다 — 마지막 줄이 잘리지 않게 고정
+    t.setFixedHeight(28 + max(1, nrows) * 24 + 2 * t.frameWidth() + 4)
+    t.setStyleSheet("QTableWidget{background:#1e1e1e;border:1px solid #3a3a3a;gridline-color:#333;}")
+    return t
+
+
+def _stretch(t, col):
+    hh = t.horizontalHeader()
+    hh.setStretchLastSection(False)
+    hh.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+    return t
+
+
+def _staff_table(rows, on_change=None, hard=False):
+    """소속 | 직책 | 이름 | 국적 | 나이 | 능력 | 성향 | 부임 | 계약 | 연봉 (| 감독·유스 감독 줄의 [교체] — on_change(줄)을 준 경우)."""
+    cols = ["소속", "직책", "이름", "국적", "나이", "OVR", "성향", "부임", "계약", "연봉"]
+    t = _fixed_table(cols + ([""] if on_change else []), len(rows))
+    if on_change:
+        for i, r in enumerate(rows):
+            if r.get("next"):
+                _cell(t, i, len(cols), f"다음 시즌: {r['next']}", "#6fcf8b", _CENTER)
+                continue
+            if r["job"] == "수석코치":          # 감독 사단 — 따로 바꾸는 버튼은 없다
+                continue
+            b = QPushButton("감독 교체")
+            b.setStyleSheet("padding:0px 8px;font-size:11px;")
+            b.clicked.connect(lambda _=False, x=r: on_change(x))
+            t.setCellWidget(i, len(cols), b)
+    for i, r in enumerate(rows):
+        head = r["job"] != "수석코치"
+        _cell(t, i, 0, r["team"], "#b0b0b0")
+        _cell(t, i, 1, r["job"], "#ffc14d" if head else "#cccccc")
+        _cell(t, i, 2, r["name"], "#777777" if r["vacant"] else "#eeeeee")
+        _cell(t, i, 3, r["nat"], "#b0b0b0")
+        _cell(t, i, 4, "" if r["age"] is None else str(r["age"]), None, _CENTER)
+        _cell(t, i, 5, "-" if hard else str(r["ability"] or "-"), None, _CENTER)
+        _cell(t, i, 6, r["style"], "#b0b0b0")
+        _cell(t, i, 7, f"{r['since']}년" if r["since"] else "-", None, _CENTER)
+        _cell(t, i, 8, f"~{r['until']}년" if r["until"] else "-", None, _CENTER)
+        _cell(t, i, 9, _fmt(r["salary"]) if r["salary"] else "-", "#ff9f7b" if r["salary"] else "#777777", _RIGHT)
+    return _stretch(t, 6)
+
+
+class _ScrollTab(QWidget):
+    """세로로 쌓는 탭 — draw(레이아웃)이 내용을 채운다."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setStyleSheet("QScrollArea{border:none;background:#1e1e1e;}")
+        self.scroll.viewport().setStyleSheet("background:#1e1e1e;")
+        lay.addWidget(self.scroll, 1)
+
+    def fill(self, draw):
+        pos = self.scroll.verticalScrollBar().value()
+        body = QWidget()
+        body.setObjectName("opsBody")
+        body.setStyleSheet("QWidget#opsBody{background:#1e1e1e;}")
+        bl = QVBoxLayout(body)
+        bl.setContentsMargins(0, 0, 6, 0)
+        bl.setSpacing(8)
+        try:
+            draw(bl)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f"[구단주] 운영 창 읽기 오류: {e}")
+            bl.addWidget(QLabel("자료를 읽지 못했습니다"))
+        bl.addStretch(1)
+        old = self.scroll.takeWidget()
+        if old is not None:
+            old.deleteLater()
+        self.scroll.setWidget(body)
+        self.scroll.verticalScrollBar().setValue(pos)      # 주가 넘어가 다시 그려도 보던 자리 유지
+
+
+def _fee_parts(s):
+    """위약금 식의 괄호 안 — "남은 21주 ÷ 43주 + 이후 2시즌"."""
+    return " + ".join(x for x in ((f"남은 {s['weeks']}주 ÷ {OM.SEASON_WEEKS}주" if s["weeks"] else ""),
+                                  (f"이후 {s['seasons']}시즌" if s["seasons"] else "")) if x)
+
+
+def _hard():
+    """어려움 난이도 — OVR·능력을 숨긴다(세계 축구 기록실과 같은 기준)."""
+    from game_engine import is_hard_mode
+    return is_hard_mode()
+
+
+class _HireDialog(QDialog):
+    """감독·유스 감독 교체 공통 창 — 창을 먼저 띄우고(후보를 찾는 중) 바로 이어서 후보를 채운다. 위: 지금 사람·위약금, 가운데: 후보 표,
+    아래: 고른 후보의 설명, 연봉·기간 협상, 확정. 규칙은 전부 owner_manager·owner_staff·owner_talks.
+    열어 둔 채 기록실을 보거나 게임을 진행할 수 있게 다른 창을 막지 않는다."""
+    open_record = pyqtSignal(str, int)              # 기록실에서 열 곳("manager"/"player", id)
+    COLS = ()
+    STRETCH = 1
+    HINT = ""
+    SRC = OM.SOURCE_KO                              # 구분 이름(보여줄 순서)
+    SRC_COLOR = {"family": "#e59ad8", "club": "#ffb27d", "nation": "#f2d16b", "free": "#7fb2e5", "player": "#c9a0ff",
+                 "rookie": "#6fcf8b", "assistant": "#ffc14d", "own": "#ffc14d", "asst": "#8fd3d9"}
+
+    def __init__(self, parent, title):
+        super().__init__(parent)
+        self.setModal(False)
+        self.setWindowTitle(title)
+        self.setStyleSheet(_QSS + _COMBO_QSS)
+        self.resize(940, 600)
+        self.cands, self.sv, self._clk, self._assets = [], None, None, 0
+        self._hard = _hard()
+        v = self._lay = QVBoxLayout(self)
+        v.setContentsMargins(12, 12, 12, 12)
+        v.setSpacing(8)
+        self.head_lbl = _rich("후보를 찾는 중입니다…")
+        v.addWidget(self.head_lbl)
+        self.tbl = _table(list(self.COLS))
+        self.tbl.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tbl.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.tbl.itemSelectionChanged.connect(self._sync)
+        self.tbl.setColumnHidden(self.COLS.index("OVR"), self._hard)
+        # 칸 폭 고정 — 후보를 채울 때마다 폭을 다시 재지 않게(선수단 탭과 같은 이유)
+        hh = self.tbl.horizontalHeader()
+        hh.setStretchLastSection(False)
+        width = {"구분": 76, "이름": 130, "국적": 96, "나이": 44, "OVR": 48, "희망 연봉": 110, "기록실": 84}
+        for i, name in enumerate(self.COLS):
+            if i == self.STRETCH:
+                hh.setSectionResizeMode(i, QHeaderView.ResizeMode.Stretch)
+            else:
+                hh.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+                self.tbl.setColumnWidth(i, width.get(name, 90))
+        v.addWidget(self.tbl, 1)
+        self.pick_lbl = _rich("후보를 고르면 희망 조건이 나옵니다")
+        v.addWidget(self.pick_lbl)
+        row = QHBoxLayout()
+        self.sal_btn = QPushButton("연봉 협상")
+        self.sal_btn.clicked.connect(self._on_talk_salary)
+        self.sal_lbl = QLabel("")
+        self.years = QComboBox()
+        for y in range(OM.CONTRACT_YEARS[0], OM.CONTRACT_YEARS[1] + 1):
+            self.years.addItem(f"{y}년", y)
+        self.years.currentIndexChanged.connect(lambda *_a: self._sync_talk())
+        self.yrs_btn = QPushButton("기간 협상")
+        self.yrs_btn.clicked.connect(self._on_talk_years)
+        self.yrs_lbl = QLabel("")
+        self.agreed_lbl = QLabel("")             # [2026-12-23 신민용 리포트] 실제 계약은 늘 "합의된" 기간 — 고르는 칸은 협상에서 부를 기간
+        self.agreed_lbl.setStyleSheet("color:#6fcf8b;font-weight:bold;")
+        for w in (self.sal_btn, self.sal_lbl, self.agreed_lbl, QLabel("원하는 기간"), self.years, self.yrs_btn, self.yrs_lbl):
+            row.addWidget(w)
+        for lb in (self.sal_lbl, self.yrs_lbl):
+            lb.setObjectName("sub")
+        row.addStretch(1)
+        no = QPushButton("닫기")
+        no.clicked.connect(self.reject)
+        self.ok_btn = QPushButton("교체하기")
+        self.ok_btn.setObjectName("saveBtn")
+        self.ok_btn.clicked.connect(self._on_ok)
+        for b in (self.sal_btn, self.yrs_btn, no, self.ok_btn):
+            b.setAutoDefault(False)
+        row.addWidget(no)
+        row.addWidget(self.ok_btn)
+        v.addLayout(row)
+        self._sync_talk()
+        self.ok_btn.setEnabled(False)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.load)
+        self._timer.start(0)
+
+    # ── 자료 ──
+    def _read(self, conn):
+        """후보·위약금을 읽는다(하위 클래스)."""
+        raise NotImplementedError
+
+    def load(self):
+        """후보를 (다시) 읽어 채운다 — 창을 연 직후와, 창을 열어 둔 채 주가 넘어갔을 때."""
+        from database import get_conn
+        self._timer.stop()
+        old = self._picked()
+        import time
+        t0, OM.PERF[:] = time.perf_counter(), []
+        conn = get_conn()
+        try:
+            self._clk = OS.refresh(conn)
+            OM.PERF.append(("계약·장부", time.perf_counter() - t0))
+            self._assets = CO._assets(conn)
+            self._read(conn)
+            conn.commit()                            # 맡아 둔 MG 번호
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f"[구단주] 교체 후보 읽기 오류: {e}")
+            self.cands = []
+            self.head_lbl.setText("후보를 읽지 못했습니다")
+            return
+        if self._hard:                               # 능력순 정렬도 실력을 드러내므로 구분 안에서 이름순
+            order = {s: i for i, s in enumerate(self.SRC)}
+            self.cands.sort(key=lambda c: (order[c["source"]], c["name"]))
+        t1 = time.perf_counter()
+        self._fill()
+        t2 = time.perf_counter()
+        if t2 - t0 > 1.0:            # [2026-12-22] 느린 곳을 바로 알 수 있게 부분별 시간을 남긴다
+            got = sum(s for _n, s in OM.PERF)
+            print(f"[구단주] 후보 찾기 {t2 - t0:.2f}초 — " + " · ".join(f"{n} {s:.2f}" for n, s in OM.PERF if s >= 0.05)
+                  + f" · 위약금·수석 {max(0.0, t1 - t0 - got):.2f} · 표 {t2 - t1:.2f}")
+        i = next((k for k, c in enumerate(self.cands) if old and c["cand"] == old["cand"]), None)
+        if i is not None:
+            self.tbl.selectRow(i)
+        self._sync()
+
+    def _cells(self, c):
+        """{칸 이름: (글, 색, 정렬)}"""
+        t = c["terms"]
+        return {"구분": (self.SRC[c["source"]], self.SRC_COLOR[c["source"]], _CENTER), "이름": (c["name"], "#eeeeee", None),
+                "국적": (c["nationality"], "#b0b0b0", None), "나이": (str(c["age"]), None, _CENTER),
+                "OVR": ("-" if self._hard else str(c["ability"] or "-"), None, _CENTER), "성향": (c.get("style", ""), "#b0b0b0", None),
+                "희망 연봉": ("결렬" if t["broken"] else _fmt(t["salary"]),
+                          "#777777" if t["broken"] else "#6fcf8b" if t["salary"] < t["ask_salary"] else "#ff9f7b", _RIGHT)}
+
+    def _fill(self):
+        t = self.tbl
+        t.blockSignals(True)
+        t.setUpdatesEnabled(False)
+        t.clearSelection()
+        t.setRowCount(0)
+        t.setRowCount(len(self.cands))
+        rec = self.COLS.index("기록실")
+        for i, c in enumerate(self.cands):
+            for name, (text, col, al) in self._cells(c).items():
+                if name in self.COLS:
+                    _cell(t, i, self.COLS.index(name), text, col, *((al,) if al is not None else ()))
+            if c["record"]:
+                b = QPushButton("기록실")
+                b.setStyleSheet("padding:0px 6px;font-size:11px;")
+                b.setAutoDefault(False)
+                b.clicked.connect(lambda _=False, r=c["record"]: self.open_record.emit(r[0], int(r[1])))
+                t.setCellWidget(i, rec, b)
+        t.setUpdatesEnabled(True)
+        t.blockSignals(False)
+
+    def _picked(self):
+        rows = self.tbl.selectionModel().selectedRows()
+        return self.cands[rows[0].row()] if rows and rows[0].row() < len(self.cands) else None
+
+    # ── 협상 ──
+    def _talk_key(self):
+        """(팀 id, 자리) — owner_talks 협상 저장 자리."""
+        raise NotImplementedError
+
+    def _talk(self, fn, *args):
+        from database import get_conn
+        c = self._picked()
+        if not c:
+            return None
+        r = fn(get_conn(), *self._talk_key(), self._clk[0], c["terms"], *args)
+        i = self.cands.index(c)
+        _cell(self.tbl, i, self.COLS.index("희망 연봉"), *self._cells(c)["희망 연봉"])
+        self._sync(keep_years=True)
+        return r
+
+    def _on_talk_salary(self):
+        c = self._picked()
+        before = c["terms"]["salary"] if c else 0
+        r = self._talk(OT.talk_salary)
+        if r and r["ok"]:
+            self.sal_lbl.setText((f"✅ {_fmt(before)} → {_fmt(c['terms']['salary'])}  " if r["success"] else "❌ 연봉 그대로  ")
+                                 + self.sal_lbl.text())
+
+    def _on_talk_years(self):
+        c = self._picked()
+        r = self._talk(OT.talk_years, self.years.currentData())
+        if not r or not r["ok"]:
+            return
+        if c["terms"]["broken"]:
+            QMessageBox.information(self, "협상 결렬", f"{c['name']}과(와)의 계약 기간 협상이 결렬됐습니다. 올해는 데려올 수 없습니다.")
+            return
+        self.yrs_lbl.setText((f"✅ {c['terms']['years']}년으로  " if r["success"] else "❌ 기간 그대로  ") + self.yrs_lbl.text())
+
+    def _sync_talk(self):
+        """협상 버튼·남은 기회 — 성공률은 쉬움에서만, 어려움에서는 남은 기회도 숨긴다(선수 협상과 같은 규칙)."""
+        c = self._picked() if self.cands else None
+        t = c["terms"] if c else None
+        self.agreed_lbl.setText(f"   합의된 계약 {t['years']}년  " if t and not t["broken"] else "   ")
+        self.years.setEnabled(bool(t) and not t["broken"])
+        if not t or t["broken"]:
+            for b in (self.sal_btn, self.yrs_btn):
+                b.setEnabled(False)
+            self.sal_lbl.setText("")
+            self.yrs_lbl.setText("")
+            return
+        from game_engine import get_difficulty
+        easy = get_difficulty() == "easy"
+        at_floor = t["salary"] <= t["floor"]
+        self.sal_btn.setEnabled(bool(t["sal_left"]) and not at_floor)
+        self.sal_lbl.setText("더 내릴 수 없음" if at_floor else "" if self._hard else
+                             f"남은 기회 {t['sal_left']}번" + (f" · 성공률 {OT.salary_chance(t) * 100:.0f}%" if easy and t["sal_left"] else ""))
+        other = self.years.currentData() != t["years"]
+        self.yrs_btn.setEnabled(bool(t["yrs_left"]) and other)
+        self.yrs_lbl.setText("" if self._hard else
+                             f"남은 기회 {t['yrs_left']}번" + (f" · 성공률 {OT.years_chance(t) * 100:.0f}%" if easy and t["yrs_left"] else ""))
+
+    def _set_years(self, y):
+        self.years.blockSignals(True)
+        self.years.setCurrentIndex(self.years.findData(y))
+        self.years.blockSignals(False)
+
+    # ── 고르기·확정 ──
+    def _total_fee(self):
+        raise NotImplementedError
+
+    def _comp(self):
+        """고른 후보가 다른 구단·대표팀 현직이면 그쪽에 낼 보상금."""
+        c = self._picked()
+        return c["comp"]["fee"] if c and c["source"] in OM.AWAY else 0
+
+    @staticmethod
+    def _comp_line(c):
+        s = c["comp"]
+        return (f"<br>{c['club']['team']}에 줄 보상금 <b style='color:#ff7b7b'>{_fmt(s['fee'])}</b> = 다음 시즌 연봉 {_fmt(s['salary'])} × 남은 "
+                f"{s['seasons']}년" if s["fee"] else "<br><span style='color:#6fcf8b'>올해로 계약이 끝나 보상금 없음</span>")
+
+    def _head(self):
+        raise NotImplementedError
+
+    def _detail(self, c):
+        """고른 후보 설명 줄(하위 클래스가 덧붙인다)."""
+        t = c["terms"]
+        cut = f" (희망 {_fmt(t['ask_salary'])})" if t["salary"] < t["ask_salary"] else ""
+        return (f"<b>{c['name']}</b> · {c['note']} · 연봉 <b style='color:#ff9f7b'>{_fmt(t['salary'])}</b>{cut} · 희망 기간 "
+                f"{t['ask_years']}년" + (f" → {t['years']}년" if t["years"] != t["ask_years"] else ""))
+
+    def _sync(self, *_a, keep_years=False):
+        if self.sv is None:
+            return
+        c = self._picked()
+        total = self._total_fee()
+        stop = "재산이 부족해 교체할 수 없습니다" if total > self._assets else None
+        self.head_lbl.setText("<br>".join(self._head() + [
+            f"내는 위약금{'·보상금' if c and c['source'] in OM.AWAY else ''} <b style='color:#ff7b7b'>{_fmt(total) if total else '없음'}</b> · 내 재산 {_fmt(self._assets)}"
+            + (f" <b style='color:#ff4444'>— {stop}</b>" if stop else "")]))
+        if c and not keep_years:
+            self._set_years(c["terms"]["years"])
+        self._sync_talk()
+        ok = c is not None and not stop and not c["terms"]["broken"]
+        self.ok_btn.setEnabled(ok)
+        if c is None:
+            self.pick_lbl.setText("후보를 고르면 희망 조건이 나옵니다" + self.HINT if self.cands else "지금은 이 자리의 수준에 맞는 후보가 없습니다")
+        elif c["terms"]["broken"]:
+            self.pick_lbl.setText(f"<b>{c['name']}</b> · 협상이 결렬돼 올해는 데려올 수 없습니다")
+        else:
+            self.pick_lbl.setText(self._detail(c))
+
+    def _confirm_text(self, c):
+        raise NotImplementedError
+
+    def _cost_text(self, c):
+        fee = self._total_fee()
+        return f"위약금 {_fmt(fee)}이 내 재산에서 빠집니다.\n" if fee else "위약금은 없습니다.\n"
+
+    def _apply(self, c):
+        raise NotImplementedError
+
+    def _on_ok(self):
+        c = self._picked()
+        if not c:
+            return
+        t = c["terms"]
+        want = self.years.currentData()
+        msg = (self._confirm_text(c) + f"\n\n합의된 계약 {t['years']}년"
+               + (f" (원하는 기간 {want}년은 협상에서 합의되지 않음)" if want != t["years"] else "")
+               + f" · 연봉 {_fmt(t['salary'])}\n" + self._cost_text(c) + "\n진행할까요?")
+        if QMessageBox.question(self, "교체 확인", msg) != QMessageBox.StandardButton.Yes:
+            return
+        r = self._apply(c)
+        if not r.get("ok"):
+            QMessageBox.information(self, "교체", r.get("reason") or "바꾸지 못했습니다")
+            self.load()
+            return
+        self.accept()
+
+
+class YouthChangeDialog(_HireDialog):
+    """유스 감독 교체 — U-15: 가족 · 무직 유스 감독 · 신인. U-18·U-21: 가족 · 승격 · 현직(44~52주) · 무직 유스 감독 · 무직 수석코치,
+    맞는 경력자가 5명이 안 되면 신인도(owner_staff.youth_candidates)."""
+    COLS = ("구분", "이름", "국적", "나이", "OVR", "경력", "희망 연봉", "기록실")
+    STRETCH = 5
+    SRC = OS.YOUTH_SOURCE_KO
+
+    def __init__(self, parent, vy_id, seat, title):
+        self._vy, self._seat, self._title = int(vy_id), seat, title
+        self.HINT = "" if "U-15" in title else " · 다른 구단의 현직 유스 감독은 44~52주에 연락할 수 있습니다."
+        super().__init__(parent, title + " 교체")
+
+    def _talk_key(self):
+        return self._vy, self._seat
+
+    def _read(self, conn):
+        owner = conn.execute("SELECT parent_team_id FROM teams WHERE id=?", (self._vy,)).fetchone()[0]
+        self.cands = OS.youth_candidates(owner, self._vy, self._seat, conn, self._clk)
+        self.sv = OS.coach_severance(conn, self._vy, self._seat, self._clk)
+        self._old = OM._name(conn, self.sv["manager_id"]) if self.sv["manager_id"] else None
+
+    def _total_fee(self):
+        return self.sv["fee"] + self._comp()
+
+    def _late(self):
+        c = self._picked()
+        return bool(c and c["source"] == "club")
+
+    def _cells(self, c):
+        return dict(super()._cells(c), 경력=(c["note"], "#b0b0b0", None))
+
+    def _detail(self, c):
+        return super()._detail(c) + (self._comp_line(c) if c["source"] == "club" else
+                                     f"<br>올라가면 {c['club']['title']} 감독 자리는 비고, 새로 뽑지 않으면 연말에 저절로 채워집니다."
+                                     if c["source"] == "own" else "")
+
+    def _cost_text(self, c):
+        if c["source"] != "club":
+            return super()._cost_text(c)
+        t, comp, old = c["terms"], self._comp(), self.sv["fee"]
+        return (f"  · {c['club']['team']} 보상금: {_fmt(comp) if comp else '없음 (올해 계약 만료)'}\n"
+                f"  · 지금 감독 위약금: {_fmt(old) if old else '없음'}\n"
+                f"  · 오늘 내 재산에서 빠지는 돈: {_fmt(self._total_fee())}\n"
+                f"  · 새 감독 연봉: 해마다 {_fmt(t['salary'])}, {t['years']}년 모두 {_fmt(t['salary'] * t['years'])}\n")
+
+    def _head(self):
+        s = self.sv
+        when = "다음 시즌부터 부임(그때까지는 지금 감독이 맡습니다)" if self._late() else "바로 부임"
+        if not self._old:
+            return ["지금 공석입니다" + (f" · 새 감독은 {when}" if self._late() else "")]
+        return [f"지금 <b>{self._old}</b> · 계약 ~{s['until']}년 · 새 감독은 {when}",
+                f"위약금 {_fmt(s['fee'])} = 연봉 {_fmt(s['salary'])} × ({_fee_parts(s)})" if s["fee"] else "계약이 끝나 위약금 없음"]
+
+    def _confirm_text(self, c):
+        return (f"{self._title}을 {c['name']}({self.SRC[c['source']]})(으)로 바꿉니다."
+                + ("\n합의하면 올해 12월까지는 지금 구단에 남고 다음 해 1주차에 부임하며, 취소하거나 바꿀 수 없습니다." if c["source"] == "club" else
+                   f"\n{c['club']['title']} 감독 자리는 비게 됩니다." if c["source"] == "own" else ""))
+
+    def _apply(self, c):
+        return OS.change_youth_coach(self._vy, self._seat, c["source"], c["key"])
+
+
+class ManagerChangeDialog(_HireDialog):
+    """1군·B군 감독 교체 — 가족 · 무직 · 은퇴를 앞둔 선수 · 신인 · 수석 승격. 수석코치의 뜻과 새 수석도 같이 보여준다."""
+    COLS = ("구분", "이름", "국적", "나이", "OVR", "성향", "희망 연봉", "기록실")
+    STRETCH = 5
+    HINT = " · 다른 구단·대표팀 감독은 44~52주에 연락할 수 있습니다(대표팀은 그 나라의 대회가 끝난 뒤). 51~52주에 후보가 가장 많습니다."
+
+    def __init__(self, parent, team_id, team_name):
+        self._tid, self._team, self.wish, self._asst_line = int(team_id), team_name, None, ""
+        super().__init__(parent, f"감독 교체 — {team_name}")
+        self.keep = QCheckBox("수석코치 잔류를 허용합니다 (수석 위약금 없음)")
+        self.keep.setVisible(False)
+        self.keep.toggled.connect(lambda *_a: self._sync(keep_years=True))
+        self._lay.insertWidget(1, self.keep)
+
+    def _talk_key(self):
+        return self._tid, "manager"
+
+    def _read(self, conn):
+        self.cands = OM.candidates(self._tid, conn)
+        end = OM.end_clock(self._clk)
+        self.sv = OM.severance(self._tid, conn)
+        self.sv_end = OM.severance(self._tid, conn, at_end=True)        # 은퇴를 앞둔 선수 — 지금 감독이 시즌을 마친다
+        self.wish = OS.assistant_wish(conn, self._tid, self._clk)
+        self.asv = OS.coach_severance(conn, self._tid, "assistant", self._clk)
+        self.asv_end = OS.coach_severance(conn, self._tid, "assistant", end)
+        self._old = OM._name(conn, self.sv["manager_id"]) if self.sv["manager_id"] else None
+        self._asst = OM._name(conn, self.wish["manager_id"]) if self.wish else None
+        self.keep.setVisible(bool(self.wish and self.wish["stay"]))
+
+    def _late(self):
+        """고른 후보가 연말에 부임하나(은퇴를 앞둔 선수)."""
+        c = self._picked()
+        return bool(c and c["source"] == "player")
+
+    def _asst_fee(self):
+        """지금 고른 대로면 낼 수석 위약금 — 남거나 승격하면 0."""
+        c = self._picked()
+        if not self.wish or self.keep.isChecked() or (c and c["source"] == "assistant"):
+            return 0
+        return (self.asv_end if self._late() else self.asv)["fee"]
+
+    def _total_fee(self):
+        return (self.sv_end if self._late() else self.sv)["fee"] + self._asst_fee() + self._comp()
+
+    def _cost_text(self, c):
+        if c["source"] not in OM.AWAY:
+            return super()._cost_text(c)
+        t, m, comp = c["terms"], c["club"], self._comp()
+        old = self.sv["fee"]
+        return (f"  · {m['team']} 보상금: {_fmt(comp) if comp else '없음 (올해 계약 만료)'}\n"
+                f"  · 지금 감독 위약금: {_fmt(old) if old else '없음'}\n"
+                f"  · 지금 수석코치 위약금: {_fmt(self._asst_fee()) if self._asst_fee() else '없음'}\n"
+                f"  · 오늘 내 재산에서 빠지는 돈: {_fmt(self._total_fee())}\n"
+                f"  · 새 감독 연봉: 해마다 {_fmt(t['salary'])}, {t['years']}년 모두 {_fmt(t['salary'] * t['years'])}\n")
+
+    def _head(self):
+        late = self._late()
+        s, a = (self.sv_end, self.asv_end) if late else (self.sv, self.asv)
+        when = "바로 부임" if self.sv["in_season"] and not late else "다음 시즌부터 부임(올해 시즌은 지금 감독 기록으로 남습니다)"
+        out = []
+        if not self._old:
+            out.append(f"지금 감독이 없습니다 · 새 감독은 {when}")
+        elif s["fee"]:
+            out += [f"지금 감독 <b>{self._old}</b> · 계약 ~{s['until']}년 · 새 감독은 {when}",
+                    f"감독 위약금 {_fmt(s['fee'])} = 연봉 {_fmt(s['salary'])} × ({_fee_parts(s)})"]
+        else:
+            out.append(f"지금 감독 <b>{self._old}</b> · 이번 시즌으로 계약이 끝나 <b style='color:#6fcf8b'>위약금 없음</b> · 새 감독은 {when}"
+                       + ("" if self.sv["in_season"] else
+                          "<br><span style='color:#ff8844'>올해 안에 바꾸지 않으면 2년 자동 재계약됩니다.</span>"))
+        w = self.wish
+        if not w:
+            return out + ["수석코치 공석"]
+        mind = " · ".join(x for x in ("감독이 되기를 원함" if w["head"] else "", "팀에 남기를 원함" if w["stay"] else "") if x) \
+            or "감독과 함께 떠남"
+        return out + [f"수석코치 <b>{self._asst}</b> · 계약 ~{a['until']}년 · <span style='color:#ffc14d'>{mind}</span>"
+                      + (f" · 위약금 {_fmt(a['fee'])} = 연봉 {_fmt(a['salary'])} × ({_fee_parts(a)})" if a["fee"] else "")]
+
+    def _sync(self, *_a, keep_years=False):
+        c = self._picked()
+        if self.sv is not None:
+            self.keep.setEnabled(not (c and c["source"] == "assistant"))
+        super()._sync(keep_years=keep_years)
+
+    def _detail(self, c):
+        from database import get_conn
+        conn = get_conn()
+        sp = OM.staff_plan(self._tid, c["source"], c["key"], self.keep.isChecked(), conn, self._clk)
+        conn.commit()
+        n = sp["new"]
+        self._asst_line = (f"수석코치는 {self._asst} 그대로" if sp["keep"] else
+                           f"새 수석코치 {n['name']} ({OS.ASST_SOURCE_KO[n['source']]} · {n['age']}세"
+                           + ("" if self._hard else f" · 능력 {n['ability'] or '-'}") + ")")
+        out = super()._detail(c)
+        if c["source"] in OM.AWAY:
+            out += self._comp_line(c)
+        return out + f"<br>{self._asst_line}"
+
+    def _confirm_text(self, c):
+        return (f"{self._team} 감독을 {c['name']}({OM.SOURCE_KO[c['source']]})(으)로 바꿉니다.\n{self._asst_line}"
+                + (f"\n합의하면 올해 12월까지는 지금 {'구단' if c['source'] == 'club' else '대표팀'}에 남고 다음 해 1주차에 부임하며, 취소하거나 바꿀 수 "
+                   "없습니다." if c["source"] in OM.AWAY else
+                   "\n이 선수는 이번 시즌 뒤 반드시 은퇴하고 다음 시즌부터 부임하며, 정한 뒤에는 바꿀 수 없습니다." if c["source"] == "player" else
+                   "" if self.sv["in_season"] else "\n새 감독은 다음 시즌부터 부임하며, 정한 뒤에는 바꿀 수 없습니다."))
+
+    def _apply(self, c):
+        return OM.change_manager(self._tid, c["source"], c["key"], keep_assistant=self.keep.isChecked())
+
+
+# 최근 이적 '구분' 색 — owner_records.transfer_label
+_DIR_COLOR = {"영입": "#7fb2e5", "매각": "#6fcf8b", "방출": "#ff9f7b", "연장": "#e0d08a", "임대": "#b9a3e3"}
+
+
+class OwnerOpsWindow(QDialog):
+    open_record = pyqtSignal(str, int)      # 후보의 기록실 버튼 — 메인 화면이 기록실 창을 연다
+    changed = pyqtSignal()          # 감독을 바꾼 뒤(위약금으로 내 재산이 바뀐다 — 메인 화면 갱신용)
+    TABS = ("now", "staff", "squad", "money")
+
+    def __init__(self, parent=None, team_id=None):
+        super().__init__(parent)
+        self.setModal(False)
+        self.setStyleSheet(_QSS + _COMBO_QSS)
+        self.resize(1040, 720)
+        self._tid = None
+        self._dirty = set(self.TABS)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(6)
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(12, 8, 12, 8)
+        cl.setSpacing(3)
+        self.name_lbl = QLabel("")
+        self.name_lbl.setObjectName("clubName")
+        self.live_lbl = _rich()
+        cl.addWidget(self.name_lbl)
+        cl.addWidget(self.live_lbl)
+        v.addWidget(card)
+
+        self.tabs = QTabWidget()
+        self.now_tab, self.staff_tab = _ScrollTab(), _ScrollTab()
+        self.tabs.addTab(self.now_tab, "📊 현황")
+        self.tabs.addTab(self.staff_tab, "🧑‍🏫 감독·코치")
+        self.tabs.addTab(self._build_squad(), "👥 선수단")
+        self.tabs.addTab(self._build_money(), "🧾 재정")
+        self.tabs.currentChanged.connect(lambda *_a: self._draw_current())
+        v.addWidget(self.tabs, 1)
+        if team_id is not None:
+            self.set_team(team_id)
+
+    # ── 공통 ──────────────────────────────────────────────────────────
+    def set_team(self, tid):
+        from database import get_conn
+        conn = get_conn()
+        if tid != self._tid:
+            self._tid = int(tid)
+            name = CO.display_team_name(tid, CO.original_team_name(tid, conn), conn)
+            self.setWindowTitle(f"구단 운영 — {name}")
+            self.name_lbl.setText(name)
+            self._fill_team_combo(conn)
+            self._fill_fin_years(conn)
+        self.refresh()
+
+    def refresh(self):
+        """주가 넘어갔거나 구단이 바뀜 — 머리 줄과 지금 보는 탭만 다시 읽고, 나머지는 열 때 읽는다."""
+        if self._tid is None:
+            return
+        self._dirty = set(self.TABS)
+        self._draw_head()
+        self._draw_current()
+        dlg = getattr(self, "_hire", None)
+        if dlg is not None and dlg._clk is not None:         # 교체 창을 열어 둔 채 주가 넘어갔으면 후보·위약금도 다시
+            from database import get_conn
+            if tuple(dlg._clk) != tuple(OM._now(get_conn())):
+                dlg.load()
+
+    def _draw_head(self):
+        from database import get_conn
+        try:
+            st = OR.live_standing(self._tid, get_conn())
+        except Exception as e:
+            print(f"[구단주] 순위 읽기 오류: {e}")
+            st = None
+        self.live_lbl.setText(OwnerWindow.live_text(st))
+
+    def _draw_current(self):
+        key = self.TABS[self.tabs.currentIndex()]
+        if self._tid is None or key not in self._dirty:
+            return
+        self._dirty.discard(key)
+        {"now": lambda: self.now_tab.fill(self._draw_now), "staff": lambda: self.staff_tab.fill(self._draw_staff),
+         "squad": self._draw_squad, "money": self._draw_finance}[key]()
+
+    # ── 현황 ──────────────────────────────────────────────────────────
+    def _draw_now(self, bl):
+        from database import get_conn
+        conn = get_conn()
+        year = OR._state(conn)[0]
+        hard = _hard()
+        sq = OR.live_squad(self._tid, conn)
+        mgr = next((r for r in OR.staff_rows(self._tid, conn) if r["job"] == "감독"), None)
+        lines = []
+        if mgr and mgr.get("next"):
+            lines.append(f"다음 시즌 감독 <b style='color:#6fcf8b'>{mgr['next']}</b> (연말에 부임)")
+        if mgr and not mgr["vacant"]:
+            more = " · ".join(x for x in ("" if hard else f"능력 {mgr['ability'] or '-'}",
+                                          f"계약 ~{mgr['until']}년" if mgr["until"] else "",
+                                          f"연봉 {_fmt(mgr['salary'])}" if mgr["salary"] else "") if x)
+            lines.append(f"감독 <b>{mgr['name']}</b>" + (f" ({more})" if more else ""))
+        else:
+            lines.append("감독 <b style='color:#ff6644'>공석</b>")
+        if sq:
+            home = conn.execute("SELECT cn.name FROM teams t JOIN countries cn ON cn.id=t.country_id WHERE t.id=?",
+                                (self._tid,)).fetchone()
+            ages = [p["age"] for p in sq if p["age"]]
+            first = [p["ovr"] or 0 for p in sq if p["slot"]]
+            foreign = sum(1 for p in sq if home and p["nat"] and p["nat"] != home[0])
+            end = [p for p in sq if p["until"] and p["until"] <= year]
+            lines.append(f"선수 <b>{len(sq)}명</b> · 평균 {sum(ages) / max(1, len(ages)):.1f}세 · 외국인 {foreign}명"
+                         + ("" if hard else f" · 주전 11명 평균 OVR <b>{sum(first) / max(1, len(first)):.1f}</b>"))
+            lines.append(f"선수단 몸값 합 <b>{_fmt(sum(p['value'] or 0 for p in sq))}</b> · "
+                         f"선수 연봉 합 <b>{_fmt(sum(p['salary'] for p in sq))}</b>(1년)")
+            lines.append(f"올해 계약이 끝나는 선수 <b>{len(end)}명</b>"
+                         + (": " + ", ".join(f"{p['name']}({p['pos']}" + ("" if hard else f" {p['ovr']}") + ")" for p in end[:8])
+                            + (" …" if len(end) > 8 else "") if end else ""))
+        bl.addWidget(_section("📋 지금 상태"))
+        bl.addWidget(_rich("<br>".join(lines)))
+        self._draw_b_teams(bl, conn)
+        rows = OR.recent_transfers(self._tid, conn)
+        bl.addWidget(_section("🔁 최근 이적 (올해·지난해)"))
+        if not rows:
+            bl.addWidget(_note("최근 2년 이적 기록이 없습니다"))
+            return
+        t = _fixed_table(["시점", "구분", "이름", "포지션", "OVR", "상대 구단", "이적료", "방식"], len(rows))
+        for i, r in enumerate(rows):
+            _cell(t, i, 0, r["when"])
+            _cell(t, i, 1, r["dir"], _DIR_COLOR.get(r["dir"], "#bbbbbb"), _CENTER)
+            _cell(t, i, 2, r["name"], "#eeeeee")
+            _cell(t, i, 3, r["pos"], "#b0b0b0", _CENTER)
+            _cell(t, i, 4, "-" if hard else str(r["ovr"] or "-"), None, _CENTER)
+            _cell(t, i, 5, r["other"], "#b0b0b0")
+            _cell(t, i, 6, ("−" if r["in"] else "+") + _fmt(r["fee"]) if r["fee"] else "-",
+                  "#777777" if not r["fee"] else ("#ff7b7b" if r["in"] else "#6fcf8b"), _RIGHT)
+            _cell(t, i, 7, r["type"], "#999999")
+        bl.addWidget(_stretch(t, 5))
+
+    def _draw_b_teams(self, bl, conn):
+        rows = OR.b_team_rows(self._tid, conn)
+        if not rows:
+            return
+        bl.addWidget(_section("🅱 B군 — 구단을 살 때 함께 넘어온 팀"))
+        t = _fixed_table(["팀", "리그", "순위", "선수", "구단 가격 속 몫"], len(rows))
+        for i, r in enumerate(rows):
+            _cell(t, i, 0, r["name"], "#eeeeee")
+            _cell(t, i, 1, r["league"], "#b0b0b0")
+            _cell(t, i, 2, f"{r['rank']}/{r['total']}" if r["rank"] and r["played"] else
+                  (f"-/{r['total']}" if r["total"] else "-"), None, _CENTER)
+            _cell(t, i, 3, f"{r['n']}명", None, _CENTER)
+            _cell(t, i, 4, _fmt(r["part"]), None, _RIGHT)
+        bl.addWidget(_stretch(t, 0))
+
+    # ── 감독·코치 ─────────────────────────────────────────────────────
+    def _draw_staff(self, bl):
+        from database import get_conn
+        conn = get_conn()
+        pv = None
+        if self._tid in CO.owned_team_ids(conn, with_b=False):      # 매각한 구단 창이 열려 있을 때는 연봉 줄 없이
+            pv = OS.payroll_view(conn, self._tid, OS.refresh(conn))
+        rows = OR.staff_rows(self._tid, conn)
+        coming = OS.arrivals(conn)               # 다음 해 부임이 정해진 유스 감독 — 그 자리는 교체 버튼 대신 이름
+        for r in rows:
+            o = coming.get((r["team_id"], r.get("seat")))
+            if o:
+                r["next"] = OM._name(conn, o["manager_id"])
+        if pv:
+            bl.addWidget(_rich(
+                (f"💰 {pv['year']}년 감독·코치 연봉 <b style='color:#ff7b7b'>{_fmt(pv['total'])}</b>을 냈습니다 · 다음 시즌 예상 "
+                 f"<b>{_fmt(pv['next'])}</b>" if pv["settled"] and pv["total"] else
+                 f"💰 {pv['year'] + 1}년 감독·코치 연봉 예상 <b>{_fmt(pv['next'])}</b> · {pv['year'] + 1}년 리그가 끝나면 내 재산에서 한 번 "
+                 "나갑니다" if pv["settled"] else
+                 f"💰 {pv['year']}년 감독·코치 연봉 예상 <b style='color:#ff7b7b'>{_fmt(pv['total'])}</b> · 리그가 끝나면 내 재산에서 한 번 "
+                 "나갑니다" + (f" ({pv['from_week']}주차부터 계산)" if pv["from_week"] > 1 else ""))
+                + (f"<br><b style='color:#ff4444'>미지급 {_fmt(pv['debt'])}</b> — 재산이 생기면 먼저 빠지고, 구단을 팔면 매각 대금에서 뺍니다"
+                   if pv["debt"] else "")))
+        first = rows[0]["team"] if rows else ""
+        own = [r for r in rows if r["team"] == first]
+        b = [r for r in rows if r["job"] in ("감독", "수석코치") and r["team"] != first]
+        y = [r for r in rows if r not in own and r not in b]
+        for title, part in (("🏟 1군", own), ("🅱 B군", b), ("🌱 유스", y)):
+            if part:
+                bl.addWidget(_section(title))
+                bl.addWidget(_staff_table(part, self._on_change_manager if pv else None, _hard()))
+        bl.addWidget(_note("※ 감독과 유스 감독은 언제든 바꿀 수 있습니다. 위약금 = 남은 계약 기간 × 연봉(내 재산에서). 감독은 시즌 중에는 바로, "
+                           "시즌이 끝난 뒤에는 다음 시즌부터 부임합니다. 수석코치는 감독과 함께 떠나며, 남기를 원하면 교체할 때 남길 수 있습니다."))
+
+    def _on_change_manager(self, row):
+        dlg = (YouthChangeDialog(self, row["team_id"], row["seat"], f"{row['team']} {row['job']}") if row.get("seat") else
+               ManagerChangeDialog(self, row["team_id"], row["team"]))
+        self._close_hire()
+        self._hire = dlg
+        dlg.open_record.connect(self.open_record)
+        dlg.finished.connect(lambda code, d=dlg: self._on_hire_done(d, code))
+        dlg.show()
+
+    def _close_hire(self):
+        old = getattr(self, "_hire", None)
+        if old is not None:
+            old.close()
+
+    def _on_hire_done(self, dlg, code):
+        if getattr(self, "_hire", None) is dlg:
+            self._hire = None
+        dlg.deleteLater()
+        if code == QDialog.DialogCode.Accepted.value:
+            self.refresh()
+            self.changed.emit()
+
+    # ── 선수단(보기 전용) ─────────────────────────────────────────────
+    def _build_squad(self):
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(8, 8, 8, 8)
+        top = QHBoxLayout()
+        self.team_combo = QComboBox()
+        self.team_combo.setMinimumWidth(260)
+        self.team_combo.currentIndexChanged.connect(lambda *_a: self._draw_squad())
+        top.addWidget(self.team_combo)
+        self.squad_sum = QLabel("")
+        self.squad_sum.setObjectName("sub")
+        top.addWidget(self.squad_sum)
+        top.addStretch(1)
+        lay.addLayout(top)
+        self.squad_tbl = _table(["자리", "이름", "국적", "나이", "포지션", "OVR", "역할", "연봉", "몸값", "계약", "비고"])
+        # 칸 폭 고정 — 내용에 맞춰 폭을 재면(ResizeToContents) 칸을 채울 때마다 다시 재서 한 번에 0.25~0.6초 걸렸다
+        hh = self.squad_tbl.horizontalHeader()
+        hh.setStretchLastSection(False)
+        for i, cw in ((0, 50), (2, 100), (3, 44), (4, 56), (5, 48), (6, 70), (7, 105), (8, 105), (9, 72), (10, 190)):
+            hh.setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
+            self.squad_tbl.setColumnWidth(i, cw)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.squad_tbl, 1)
+        lay.addWidget(_note("※ 보기 전용 — 선수 영입·판매는 감독이 합니다."))
+        return w
+
+    def _fill_team_combo(self, conn):
+        cb = self.team_combo
+        cb.blockSignals(True)
+        cb.clear()
+        teams = OR.club_teams(self._tid, conn)
+        for t in teams:
+            if t["kind"] == "youth":            # [2026-12-22] 유스는 저장된 팀이 하나 — 나이로 U-21·U-18·U-15를 나눠 보여 준다
+                for name, lo, hi in OR.youth_stages(self._tid, conn):
+                    cb.addItem(f"[유스] {teams[0]['name']} {name}", (t["id"], (lo, hi)))
+                continue
+            tag = {"first": "1군", "b": "B군"}[t["kind"]]
+            cb.addItem(f"[{tag}] {t['name']}" + (f" · {t['league']}" if t["league"] != "-" else ""), (t["id"], None))
+        cb.setCurrentIndex(0)
+        cb.blockSignals(False)
+
+    def _draw_squad(self):
+        from database import get_conn
+        tid, ages = self.team_combo.currentData() or (None, None)
+        rows = []
+        if tid is not None:
+            try:
+                rows = OR.live_squad(tid, get_conn(), ages)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print(f"[구단주] 선수단 읽기 오류({tid}): {e}")
+        val = [p["value"] for p in rows if p["value"] is not None]
+        self.squad_sum.setText(f"{len(rows)}명 · 연봉 합 {_fmt(sum(p['salary'] for p in rows))}"
+                               + (f" · 몸값 합 {_fmt(sum(val))}" if val else ""))
+        hard = _hard()
+        if hard:                    # 후보 줄은 원래 OVR 순 — 실력이 드러나므로 포지션·이름 순으로
+            rows.sort(key=lambda p: (p["slot"] is None, 0 if p["slot"] else OR._pos_key(p["pos"]), "" if p["slot"] else p["name"]))
+        t = self.squad_tbl
+        t.setUpdatesEnabled(False)
+        for col in (0, 6, 8):               # 유스는 경기를 뛰지 않는다 — 자리·역할·몸값 칸을 감춘다
+            t.setColumnHidden(col, bool(ages))
+        t.setRowCount(len(rows))
+        for i, p in enumerate(rows):
+            _cell(t, i, 0, p["slot"] or "후보", "#4da6ff" if p["slot"] else "#777777", _CENTER)
+            _cell(t, i, 1, p["name"], "#eeeeee")
+            _cell(t, i, 2, p["nat"], "#b0b0b0")
+            _cell(t, i, 3, str(p["age"] or "-"), None, _CENTER)
+            _cell(t, i, 4, p["pos"], None, _CENTER)
+            _cell(t, i, 5, "-" if hard else str(p["ovr"] or "-"), None, _CENTER)
+            _cell(t, i, 6, p["role"], "#b0b0b0", _CENTER)
+            _cell(t, i, 7, _fmt(p["salary"]) if p["salary"] else "-", None, _RIGHT)
+            _cell(t, i, 8, _fmt(p["value"]) if p["value"] else "-", None, _RIGHT)
+            _cell(t, i, 9, f"~{p['until']}년" if p["until"] else "-", None, _CENTER)
+            _cell(t, i, 10, f"임대 (원소속 {p['loan_from']})" if p["loan_from"] else "", "#999999")
+        t.setUpdatesEnabled(True)
+
+    # ── 재정(명세서 — 내 구단 창에서 옮겨 옴) ─────────────────────────
+    def _build_money(self):
+        fw = QWidget()
+        fl = QVBoxLayout(fw)
+        fl.setContentsMargins(8, 8, 8, 8)
+        self.price_lbl = _rich()
+        fl.addWidget(self.price_lbl)
+        ctrl = QHBoxLayout()
+        ctrl.addWidget(QLabel("연도"))
+        self.fin_year = QComboBox()
+        self.fin_year.setMinimumWidth(90)
+        self.fin_year.currentIndexChanged.connect(lambda *_a: self._on_fin_year())
+        ctrl.addWidget(self.fin_year)
+        ctrl.addSpacing(10)
+        self.fin_btns = {}
+        for mode, text in (("first", "상반기"), ("second", "하반기"), ("both", "전체")):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setStyleSheet("QPushButton:checked{background:#2d4a6b;color:#ffffff;border-color:#4a7ab0;}")
+            b.clicked.connect(lambda _=False, m=mode: self._set_fin_mode(m))
+            self.fin_btns[mode] = b
+            ctrl.addWidget(b)
+        ctrl.addStretch(1)
+        fl.addLayout(ctrl)
+        self.fin_body = _ScrollTab()
+        self.fin_body.layout().setContentsMargins(0, 0, 0, 0)
+        fl.addWidget(self.fin_body, 1)
+        self._fin_mode = None
+        return fw
+
+    def _fill_fin_years(self, conn):
+        """연도 목록 = 이 구단 리그 기록이 있는 해 + 올해(최근부터). 보던 연도가 있으면 그대로."""
+        cur = self.fin_year.currentData()
+        years = OR.finance_years(self._tid, conn)
+        self.fin_year.blockSignals(True)
+        self.fin_year.clear()
+        for y in years:
+            self.fin_year.addItem(f"{y}년", y)
+        i = self.fin_year.findData(cur) if cur is not None else -1
+        self.fin_year.setCurrentIndex(max(0, i))
+        self.fin_year.blockSignals(False)
+        self._fin_mode = None
+
+    def _on_fin_year(self):
+        self._draw_finance()
+
+    def _set_fin_mode(self, mode):
+        self._fin_mode = mode
+        self._draw_finance()
+
+    def _pick_fin_mode(self, conn):
+        """볼 수 있는 반기만 켠다. 고른 반기가 이 연도에 없으면 볼 수 있는 가장 최근 반기로."""
+        import world_browser as wb
+        y = self.fin_year.currentData()
+        avail = wb.finance_availability(conn, y) if y is not None else {}
+        for m, b in self.fin_btns.items():
+            b.setEnabled(bool(avail.get(m)))
+            b.setToolTip("" if avail.get(m) else "아직 진행되지 않은 기간입니다")
+        if not avail.get(self._fin_mode or ""):
+            self._fin_mode = "second" if avail.get("second") else ("first" if avail.get("first") else None)
+        for m, b in self.fin_btns.items():
+            b.setChecked(m == self._fin_mode)
+
+    def _draw_finance(self):
+        """위: 구단 가격 구성·구단 예산 / 아래: 구단 재정 요약(세계 축구 기록실과 같은 표) → 감독·코치 → 선수 거래 세부 →
+        선수단(주전 → 후보, 포지션 순)."""
+        if self._tid is None:
+            return
+        from database import get_conn
+        conn = get_conn()
+        now = OR._state(conn)[0]
+        if now and self.fin_year.findData(now) < 0:        # 창을 열어 둔 채 해가 바뀜 — 새 해를 목록 맨 위에
+            follow = self.fin_year.currentIndex() == 0      # 올해를 보고 있었으면 새 올해로 따라간다
+            self._fill_fin_years(conn)
+            if follow:
+                self.fin_year.blockSignals(True)
+                self.fin_year.setCurrentIndex(0)
+                self.fin_year.blockSignals(False)
+        self._draw_price(conn)
+        self._pick_fin_mode(conn)
+        self.fin_body.fill(self._draw_finance_body)
+
+    def _draw_price(self, conn):
+        p = CO.club_price_parts(self._tid, None, conn) or {}
+        o = CO.current_ownership(self._tid, conn)
+        budget = CO.club_budget(self._tid, conn)
+        txt = (f"구단 가격 <b>{_fmt(p.get('price'))}</b> = 선수단 {_fmt(p.get('squad_part'))} + 브랜드 {_fmt(p.get('brand'))}"
+               + (f" + B군 {len(p['b_teams'])}팀 {_fmt(p.get('b_part'))}" if p.get("b_teams") else "")
+               + (f"<br>구단 예산 <b>{_fmt(budget)}</b>" if budget else ""))      # 돈을 넣는 화면이 아직 없어 있을 때만
+        if o:
+            txt += (" · " if budget else "<br>") + f"구매가 {_fmt(o['price_paid'])} ({o['start_year']}년 {o['start_week']}주)"
+        self.price_lbl.setText(txt)
+
+    def _draw_finance_body(self, bl):
+        import world_browser as wb
+        from ui.world_browser_window import _build_team_finance_summary
+        from database import get_conn
+        y, mode = self.fin_year.currentData(), self._fin_mode
+        if y is None or not mode:
+            bl.addWidget(_note("아직 볼 수 있는 명세서 기간이 없습니다(상반기가 끝나면 나옵니다)"))
+            return
+        conn = get_conn()
+        fin = wb.get_team_season_finance(self._tid, y, mode)
+        summ = _build_team_finance_summary(fin, mode)
+        for st in summ.findChildren(QTableWidget):     # 요약 표는 내용 높이 그대로(안쪽 스크롤 없이)
+            st.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            st.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            st.setFixedHeight(st.horizontalHeader().sizeHint().height()
+                              + sum(st.rowHeight(r) for r in range(st.rowCount())) + 2 * st.frameWidth() + 2)
+        bl.addWidget(summ)
+        word = {"first": "상반기", "second": "하반기", "both": "전체"}[mode]
+        # [2026-12-22 신민용 요청: "명세서에 감독이랑 코치들도 떠야"] 감독 연봉은 위 '연봉 지출'에 이미 들어 있는 값 그대로
+        bl.addWidget(_section(f"🧑‍🏫 감독·코치 ({word})"))
+        staff = OR.finance_staff_rows(self._tid, y, fin, conn, mode)
+        t = _fixed_table(["직책", "이름", "연봉"], len(staff))
+        for i, r in enumerate(staff):
+            _cell(t, i, 0, r["job"], "#bbbbbb")
+            _cell(t, i, 1, r["name"], "#7fb2e5" if r["name"] != "공석" else "#777777")
+            _cell(t, i, 2, "-" + _fmt(r["amount"]) if r["amount"] else "-", "#ff7b7b" if r["amount"] else "#777777", _RIGHT)
+        bl.addWidget(_stretch(t, 1))
+        bl.addWidget(_note("※ 감독·코치 연봉은 B군까지 합쳐 리그가 끝날 때 내 재산에서 한 번 나갑니다(감독·코치 탭). 수석코치·유스 감독 연봉은 "
+                           "위 구단 재정 요약의 연봉 지출에는 들어가지 않습니다."))
+        bl.addWidget(_section(f"💰 선수 거래 세부 ({word})"))
+        bl.addWidget(self._detail_table(OR.finance_detail_rows(fin, conn)))
+        sal_note = "연봉 = 그 반기 연봉(1년 연봉 ÷ 2)" if mode != "both" else \
+            "연봉 = 상반기분 + 하반기분(두 반기 다 있었으면 1년치)"
+        bl.addWidget(_section(f"👥 선수단 ({word})  ·  {sal_note}"))
+        bl.addWidget(self._fin_squad_table(OR.squad_rows(self._tid, y, mode, conn)))
+
+    def _detail_table(self, rows):
+        t = _fixed_table(["항목", "이름", "금액", "건수"], len(rows))
+        right = Qt.AlignmentFlag.AlignRight
+        for i, r in enumerate(rows):
+            _cell(t, i, 0, r["item"], "#bbbbbb")
+            _cell(t, i, 1, r["name"], "#666666" if r["name"] == "기록 없음" else "#7fb2e5")
+            col = "#999999" if r.get("zero") else ("#ff7b7b" if r["negative"] else "#6fcf8b")
+            _cell(t, i, 2, r["amount"], col, right)
+            _cell(t, i, 3, r["count"], "#777777", Qt.AlignmentFlag.AlignCenter)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        hh.setStretchLastSection(False)
+        return t
+
+    def _fin_squad_table(self, rows):
+        if not rows:
+            lb = QLabel("이 기간 선수단 기록이 없습니다")
+            lb.setObjectName("placeholder")
+            return lb
+        # 구역 줄(주전 / 후보) 포함
+        lines, cur = [], None
+        for r in rows:
+            if r["section"] != cur:
+                cur = r["section"]
+                lines.append(("sec", cur))
+            lines.append(("row", r))
+        t = _fixed_table(["이름", "국적", "포지션", "연봉", "이적료(영입 당시)", "몸값"], len(lines))
+        right, center = Qt.AlignmentFlag.AlignRight, Qt.AlignmentFlag.AlignCenter
+        for i, (kind, r) in enumerate(lines):
+            if kind == "sec":
+                t.setSpan(i, 0, 1, 6)
+                n = sum(1 for k, x in lines if k == "row" and x["section"] == r)
+                _cell(t, i, 0, f"{r} ({n}명)", "#4da6ff")
+                continue
+            _cell(t, i, 0, r["name"] + (f"  ({r['only']}만)" if r.get("only") else ""), "#eeeeee")
+            _cell(t, i, 1, r["nat"], "#b0b0b0")
+            _cell(t, i, 2, r["pos"], "#b0b0b0", center)
+            _cell(t, i, 3, _fmt(r["salary"]) if r["salary"] else "-", "#ff9f7b" if r["salary"] else "#777777",
+                       right)
+            if r["fee"] is None:
+                fee_txt = r["fee_note"] or "-"
+            else:
+                fee_txt = _fmt(r["fee"]) + (f" ({r['fee_note']})" if r["fee_note"] == "임대" else "")
+            _cell(t, i, 4, fee_txt, "#cccccc" if r["fee"] else "#777777", right)
+            _cell(t, i, 5, _fmt(r["value"]) if r["value"] else "-", "#cccccc" if r["value"] else "#777777",
+                       right)
+        hh = t.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        hh.setStretchLastSection(False)
+        return t

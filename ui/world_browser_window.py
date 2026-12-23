@@ -30,8 +30,8 @@ from database import (get_conn, get_game_start_year, TEAM_POSITIONS,
                        get_ai_player_custom_name, set_ai_player_custom_name,
                        get_ai_player_custom_names)
 from constants import ai_player_code, FORMATION_SLOTS
-from sub_positions import get as _subp_get   # [2026-10 주포·부포] 부포 표시(스위치 OFF면 항상 None)
-from sub_positions import (get_all as _subp_get_all, display_subs as _subp_display,   # [2026-11-25 부포 2개]
+from squad.sub_positions import get as _subp_get   # [2026-10 주포·부포] 부포 표시(스위치 OFF면 항상 None)
+from squad.sub_positions import (get_all as _subp_get_all, display_subs as _subp_display,   # [2026-11-25 부포 2개]
                            sub_label as _subp_label, TIP_CROSS as _SUBP_TIP_CROSS, TIP_SAME as _SUBP_TIP_SAME)
 from game_engine import is_hard_mode as _ge_is_hard_mode, is_easy_mode as _ge_is_easy_mode, fmt_money
 # [2026-10 성능, 신민용 리포트: "AI 인물 100만 명 넘으니 세계 기록실 딜레이"] 난이도 확인은
@@ -61,7 +61,7 @@ def is_hard_mode(p=None):
 def is_easy_mode(p=None):
     return _ge_is_easy_mode(p) if p is not None else _diff_cached("easy", _ge_is_easy_mode)
 from database import get_ai_player_intl_caps
-import power_ranking as pr
+from records import power_ranking as pr
 # [2026-08 신설, 신민용 요청: "내가 분명 포메이션 형태로 보내달라 했는데
 # 왜 없어?"] 국가대표 스쿼드/팀 시즌 라인업을 실제 포메이션 화면과 똑같은
 # 초록 피치 배치로 그리기 위해, 그 화면(_FormationCanvas)이 쓰는 순수
@@ -75,7 +75,7 @@ from ui.formation_widget import (
 # [2026-09 신설, 신민용 리포트 26번] 피치 행(밴드) 계산은 포메이션 이름에서
 # 파생돼야 하므로(라벨 기준으론 4-2-3-1과 4-3-3의 LW/RW를 구분할 수 없다)
 # Qt 의존성 없는 공용 모듈의 함수를 쓴다 — formation_row_bands 주석 참고.
-from formation_logic import formation_row_bands, roster_line_sort_key
+from squad.formation_logic import formation_row_bands, roster_line_sort_key
 # [2026-11] 포메이션 명단 줄 칸 나누기(포지션 | 이름 | OVR / 감독: 이름 | OVR | 국적)
 from ui.roster_row import (install_player_columns, set_player_columns,
                            install_manager_columns, set_manager_columns, set_column_color)
@@ -87,6 +87,7 @@ import pitch_names as _pn   # [2026-10] 피치 이름 축약 표기(T. 몬테이
 # 저장하기 위한 전용 데이터 롤. 기존에 이미 UserRole(연도/시즌, team_id 등)을
 # 여러 곳에서 쓰고 있어서 충돌을 피하려고 +50 오프셋을 둔다.
 _CLEAN_TEXT_ROLE = Qt.ItemDataRole.UserRole + 50
+_OTHER_CUP_ROLE = Qt.ItemDataRole.UserRole + 60   # [2026-12-22] 컵대회 검색 "그 외" 목록 줄의 대회 키(wb.OTHER_CUPS)
 # [2026-11-23 신설] 수상 연도 칸 원본(연도 목록) — 칸 너비가 바뀌면 이걸로 줄바꿈을 다시 한다(_apply_years_wrap).
 _YEARS_ROLE = Qt.ItemDataRole.UserRole + 53
 
@@ -976,7 +977,6 @@ def _strip_cutoff_year_cwc(entry):
 
 
 import re as _re_rank
-_RANK1_RE = _re_rank.compile(r"\[1등(?:/\d+팀)?\]")
 
 
 def _awards_from_year_rows(rows):
@@ -990,7 +990,7 @@ def _awards_from_year_rows(rows):
         e = r.get("entry") or {}
         if r.get("is_retired_row") or not e:
             continue
-        if e.get("league") and _RANK1_RE.search(e["league"]):
+        if wb.is_league_title_text(e.get("league")):
             a["league"] += 1
         if e.get("cup") and "[우승]" in e["cup"]:
             a["cup"] += 1
@@ -1048,7 +1048,7 @@ def _title_lines_from_year_rows(rows):
             continue
         y = r.get("year")
         nat = (r.get("team_country") or "").strip()
-        if e.get("league") and not e.get("_is_half") and _RANK1_RE.search(e["league"]):
+        if not e.get("_is_half") and wb.is_league_title_text(e.get("league")):
             lname, tier = e.get("league_name"), e.get("league_tier")
             if not lname or tier is None:
                 m = _LEAGUE_NAME_TIER_RE.match(e["league"])
@@ -4218,13 +4218,20 @@ class WorldBrowserWindow(QDialog):
 
     def _assistant_year_grid(self, r):
         """[2026-12-18 신민용 요청] 수석 시절 줄 펼침 — "모신 감독 | MG0HZD" 그리드. 값 칸을 누르고 Ctrl+C(또는
-        우클릭 → 복사)하면 그 값만 복사된다(_enable_plain_copy). 줄은 앞으로 더 늘릴 수 있다."""
-        items = [("모신 감독", r.get("served") or "-")]
+        우클릭 → 복사)하면 그 값만 복사된다(_enable_plain_copy).
+        [2026-12-23 신민용 요청] 모신 감독 오른쪽에 그 해 연봉·계약 기간(wb.get_assistant_pay)."""
+        pay = wb.get_assistant_pay(self._mgr_detail_id, r)
+        _amt = fmt_money(pay[0]) if pay else "기록 없음"
+        # (항목, 화면 글자, 복사할 글자, 항목 폭, 값 폭)
+        items = [("모신 감독", r.get("served") or "-", r.get("served") or "", 84, 170),
+                 ("연봉", _amt + ("" if not pay or pay[4] else " (감독 연봉 기준)"), _amt if pay else "", 56, 200),
+                 ("계약", f"{pay[1]}년 ({pay[2]}~{pay[3]})" if pay else "기록 없음",
+                  f"{pay[1]}년 ({pay[2]}~{pay[3]})" if pay else "", 56, 140)]
         wrap = QWidget()
         wrap.setStyleSheet("background:#2b2b33;")
         lay = QVBoxLayout(wrap)
         lay.setContentsMargins(14, 6, 14, 6)
-        g = QTableWidget(len(items), 2)
+        g = QTableWidget(1, 2 * len(items))
         g.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         g.horizontalHeader().setVisible(False)
         g.verticalHeader().setVisible(False)
@@ -4234,21 +4241,21 @@ class WorldBrowserWindow(QDialog):
         g.setStyleSheet("QTableWidget{background:#1e1e24;color:#eee;gridline-color:#44444c;"
                         "border:1px solid #44444c;font-size:12px;}"
                         "QTableWidget::item:selected{background:#3b4a7a;color:#fff;}")
-        for _i, (k_, v_) in enumerate(items):
+        for _i, (k_, v_, copy_, kw_, vw_) in enumerate(items):
             ki, vi = QTableWidgetItem(k_), QTableWidgetItem(v_)
             ki.setForeground(QColor("#9fb7bd"))
             ki.setData(_CLEAN_TEXT_ROLE, k_)
             vi.setForeground(QColor("#ffffff"))
-            vi.setData(_CLEAN_TEXT_ROLE, "" if v_ == "-" else v_)
+            vi.setData(_CLEAN_TEXT_ROLE, copy_)
             vi.setToolTip("클릭 후 Ctrl+C(또는 우클릭 → 복사)로 이 값만 복사할 수 있습니다")
-            g.setItem(_i, 0, ki)
-            g.setItem(_i, 1, vi)
-        g.setColumnWidth(0, 110)
-        g.setColumnWidth(1, 220)
+            g.setItem(0, 2 * _i, ki)
+            g.setItem(0, 2 * _i + 1, vi)
+            g.setColumnWidth(2 * _i, kw_)
+            g.setColumnWidth(2 * _i + 1, vw_)
         _enable_plain_copy(g)
-        g.setFixedSize(110 + 220 + 4, 24 * len(items) + 4)
+        g.setFixedSize(sum(x[3] + x[4] for x in items) + 4, 24 + 4)
         lay.addWidget(g, 0, Qt.AlignmentFlag.AlignLeft)
-        _h = 24 * len(items) + 4 + 12
+        _h = 24 + 4 + 12
         wrap._wb_measure = (lambda w, _h=_h: _h)
         return wrap
 
@@ -5049,6 +5056,32 @@ class WorldBrowserWindow(QDialog):
             refresh_fn=self._refresh_league_list, debounce_timer=self._search_debounce)
         right_lay.addWidget(self._league_recent_row)
 
+        # [2026-12-22 신설, 신민용 확정: "연도 최종 순위 맨 위에 순위표 | 승강 버튼 — 승강을 누르면 승강전만, 순위표를 누르면
+        # 순위표만"] 시즌 상세(season_detail)에서만 보인다. 예전엔 순위표 아래에 승강 플레이오프 표가 같이 붙어 있었다.
+        self.season_tab_bar = QWidget()
+        _stb = QHBoxLayout(self.season_tab_bar)
+        _stb.setContentsMargins(0, 0, 0, 4)
+        _stb.setSpacing(6)
+        self._season_tab_group = QButtonGroup(self.season_tab_bar)
+        self._season_tab_group.setExclusive(True)
+        self._season_tab_btns = {}
+        for _k, _lab in (("table", "순위표"), ("po", "승강")):
+            _b = QPushButton(_lab)
+            _b.setCheckable(True)
+            _b.setAutoDefault(False)
+            _b.setDefault(False)
+            _b.setStyleSheet(
+                "QPushButton{background:#2a2a2a;color:#888;border:1px solid #3a3a3a;"
+                "border-radius:4px;padding:4px 16px;font-size:12px;}"
+                "QPushButton:checked{background:#0d3d1a;color:#00cc44;border-color:#00cc44;}")
+            _b.clicked.connect(lambda _c, k=_k: self._show_season_tab(k))
+            self._season_tab_group.addButton(_b)
+            self._season_tab_btns[_k] = _b
+            _stb.addWidget(_b)
+        _stb.addStretch(1)
+        self.season_tab_bar.setVisible(False)
+        right_lay.addWidget(self.season_tab_bar)
+
         title_row = QHBoxLayout()
         self.standing_title = QLabel("← 왼쪽에서 리그를 선택하세요")
         self.standing_title.setStyleSheet("color:#00cc44;font-size:14px;font-weight:bold;")
@@ -5161,7 +5194,27 @@ class WorldBrowserWindow(QDialog):
         po_right.addWidget(self.po_results_tbl)
         po_row.addLayout(po_right)
 
-        right_lay.addLayout(po_row, 0)
+        # [2026-12-22] 승강 버튼을 눌렀을 때만 보이는 영역(순위표 자리를 대신 쓴다). 표가 많아지면 이 안에서만 스크롤.
+        self.po_empty_lbl = QLabel("이 시즌에는 이 리그의 승강 플레이오프가 없습니다")
+        self.po_empty_lbl.setStyleSheet("color:#888;font-size:12px;padding:10px 0;")
+        _po_in = QWidget()
+        _po_lay = QVBoxLayout(_po_in)
+        _po_lay.setContentsMargins(0, 0, 0, 0)
+        _po_lay.addWidget(self.po_empty_lbl)
+        for _side in (po_left, po_right):
+            _side.addStretch(1)
+        _po_lay.addLayout(po_row)
+        _po_lay.addStretch(1)
+        self.po_area = QScrollArea()
+        self.po_area.setWidgetResizable(True)
+        self.po_area.setFrameShape(QFrame.Shape.NoFrame)
+        _po_in.setObjectName("poAreaInner")
+        self.po_area.setStyleSheet("QScrollArea{background:transparent;border:none;}"
+                                   "QWidget#poAreaInner{background:transparent;}")
+        self.po_area.viewport().setAutoFillBackground(False)
+        self.po_area.setWidget(_po_in)
+        self.po_area.setVisible(False)
+        right_lay.addWidget(self.po_area, 1)
         split.addWidget(right)
         split.setSizes([440, 680])
         # [2026-08 버그수정, 신민용 리포트: "몇부 배지와 우측 패널 사이 공간이
@@ -5534,10 +5587,7 @@ class WorldBrowserWindow(QDialog):
         if lid is None:
             return
         self._current_league_id = lid
-        self.po_promo_title.setVisible(False)
-        self.po_promo_tbl.setVisible(False)
-        self.po_results_title.setVisible(False)
-        self.po_results_tbl.setVisible(False)
+        self._hide_season_tabs()
         self.standing_title.setText("⏳ 불러오는 중...")
         self.standing_sub.setText("")
         self.history_btn.setVisible(False)
@@ -5557,7 +5607,8 @@ class WorldBrowserWindow(QDialog):
         self.history_btn.blockSignals(False)
         self.history_btn.setVisible(True)
         self.rank_leaders_btn.setVisible(True)
-        self._fill_standing_table(standings)
+        self.standing_sub.setText(self._region_sub(lid, standings))   # [2026-12-22 권역 리그]
+        self._fill_standing_table(standings, regions=self._region_tabs(lid, standings))
         # [2026-08 신설] 최근 검색 기록은 "클릭해서 들어간 항목"의 정식
         # 이름으로 남긴다(검색창에 타이핑한 문자열이 아니라).
         clean_name = item.data(_CLEAN_TEXT_ROLE) or ""
@@ -5582,8 +5633,35 @@ class WorldBrowserWindow(QDialog):
         else:
             self._standing_view_mode = "current"
             self.history_btn.setText("🏆 역대 우승팀")
-            self.standing_sub.setText("")
-            self._fill_standing_table(getattr(self, "_current_standings", []))
+            _cs = getattr(self, "_current_standings", [])
+            self.standing_sub.setText(self._region_sub(lid, _cs))   # [2026-12-22 권역 리그]
+            self._fill_standing_table(_cs, regions=self._region_tabs(lid, _cs))
+
+    def _region_tabs(self, lid, rows, season=None):
+        """[2026-12-22 권역 리그] 미국 1부: [("동부", 행들), ("서부", 행들)] — 권역 시즌이 아니면 []."""
+        from competition import league_regions as LR
+        if season is None:
+            from game_engine import get_state
+            season = (get_state() or {}).get("current_season")
+        self._standing_cup = LR.cup_results(lid, season)     # 순위표 "MLS컵" 칸(_fill_standing_table이 쓴다)
+        return LR.region_tables(lid, rows, season)
+
+    def _region_sub(self, lid, rows, season=None):
+        """권역 리그 안내 한 줄 — MLS컵 우승팀(정해졌으면)과 동부·서부 1위."""
+        from competition import league_regions as LR
+        if season is None:
+            from game_engine import get_state
+            season = (get_state() or {}).get("current_season")
+        if not LR.regions_of(lid, season) or not rows:
+            return ""
+        ch = LR.champion_id(lid, season=season)
+        txt = "  ·  ".join(f"{nm} 1위: {rs[0]['name']} (승점 {rs[0]['pts']})"
+                           for nm, rs in LR.region_tables(lid, rows, season) if rs)
+        if ch:
+            txt = "🏆 MLS컵 우승: " + next((r["name"] for r in rows if r["id"] == ch), "?") + "  ·  " + txt
+        if LR.cup_results(lid, season):
+            txt += "  ·  🟡 MLS컵 우승  🔵 준우승  🟢 MLS컵 진출"
+        return txt
 
     def _on_rank_leaders_clicked(self):
         """[2026-08 신설, 신민용 요청] '🥇🥈 최다 순위' 버튼 — 이 리그에서
@@ -5603,13 +5681,18 @@ class WorldBrowserWindow(QDialog):
             return
         title = getattr(self, "_current_league_title", "") or ""
         data = wb.get_league_rank_leaders(lid)
+        from competition import league_regions as LR
+        if LR.config(lid):      # [2026-12-22] 동부·서부 각각의 1~4위로 센다(역대 기록 표와 같은 기준)
+            data = dict(data, **wb._rank_leaders_from_rows(
+                self._with_region_rows(wb.get_league_champions(lid)), ("first", "second", "third", "fourth"), "{key}"))
 
         keys = ["first", "second", "third", "fourth"]
         key_labels = ["🥇 1위 팀", "🥈 2위 팀", "🥉 3위 팀", "4위 팀"]
-        if wb.league_has_upper_tier(lid):   # 1부가 아니면 승격이 있을 수 있음
+        # [2026-12-22] 승강이 없어진 리그라도 예전 시즌 기록이 남아 있으면 그 열은 보여 준다
+        if wb.league_has_upper_tier(lid) or data.get("most_promoted"):   # 1부가 아니면 승격이 있을 수 있음
             keys.append("most_promoted")
             key_labels.append("⬆ 최다 승격")
-        if wb.league_has_lower_tier(lid):   # 최하위가 아니면 강등이 있을 수 있음
+        if wb.league_has_lower_tier(lid) or data.get("most_relegated"):   # 최하위가 아니면 강등이 있을 수 있음
             keys.append("most_relegated")
             key_labels.append("⬇ 최다 강등")
 
@@ -5658,7 +5741,8 @@ class WorldBrowserWindow(QDialog):
         self.history_btn.setVisible(False)
         self.season_back_btn.setVisible(True)
         title_text = getattr(self, "_current_league_title", "")
-        self.standing_title.setText(f"📊 {year}년 시즌 최종 순위 — {title_text}")
+        self._season_titles = {"table": f"📊 {year}년 시즌 최종 순위 — {title_text}",
+                               "po": f"⚖ {year}년 승강 플레이오프 — {title_text}"}
 
         # [2026-08 신설, 신민용 요청: "승강 플레이오프 들어간 애들은 주황으로
         # 표시하고 싶다"] 승격/강등 PO(둘 다)에 참가한 팀 이름을 전부 모아
@@ -5691,15 +5775,46 @@ class WorldBrowserWindow(QDialog):
             pass
         _legend = []
         if promoted_names or relegated_names:
-            _legend.append(f"🔵 파란색 = {'진급' if _mo is not None else '승격'}  ·  🔴 빨간색 = 강등")
+            _legend.append("  ·  ".join(                     # 그 시즌에 실제로 있는 것만(1부는 승격이 없다)
+                ([f"🔵 파란색 = {'진급' if _mo is not None else '승격'}"] if promoted_names else [])
+                + (["🔴 빨간색 = 강등"] if relegated_names else [])))
         if po_names:
             _legend.append("🟠 주황색 = 승강 플레이오프 진출(잔류)")
-        self.standing_sub.setText("  ·  ".join(_legend))
+        _rs = self._region_sub(lid, rows, season)   # [2026-12-22 권역 리그]
+        self._season_table_sub = "  ·  ".join(([_rs] if _rs else []) + _legend)
         self._fill_standing_table(rows, promoted_names=promoted_names,
-                                   relegated_names=relegated_names, po_names=po_names)
+                                   relegated_names=relegated_names, po_names=po_names,
+                                   regions=self._region_tabs(lid, rows, season))
 
+        # [2026-12-22 신민용 확정] 여기에는 승강 플레이오프만 — MLS컵 같은 대회는 컵대회 검색 "그 외"(wb.OTHER_CUPS)에 둔다.
         self._fill_po_panel(self.po_promo_title, self.po_promo_tbl, promo_po_rows)
         self._fill_po_panel(self.po_results_title, self.po_results_tbl, releg_po_rows)
+        self.po_empty_lbl.setText("이 시즌에는 이 리그의 승강 플레이오프가 없습니다")
+        _has_po = bool(promo_po_rows or releg_po_rows)
+        self.po_empty_lbl.setVisible(not _has_po)
+        # [2026-12-22 신민용 확정] 승강이 없는 리그(미국 1부)는 순위표만 — 버튼도 없다. 승강이 있던 예전 시즌은 그대로 볼 수 있다.
+        self.season_tab_bar.setVisible(_has_po or wb.league_has_upper_tier(lid) or wb.league_has_lower_tier(lid))
+        self._show_season_tab("table")      # 시즌을 새로 열면 늘 순위표부터
+
+    def _show_season_tab(self, key):
+        """[2026-12-22 신설] 시즌 상세의 순위표 | 승강 전환 — 한 번에 하나만 보인다."""
+        self._season_tab_btns[key].setChecked(True)
+        po = key == "po"
+        if po:
+            self.standing_tbl.setVisible(False)
+            self.standing_split_holder.setVisible(False)
+        else:                               # 팀이 많은 리그는 좌우 2단 표(_fill_standing_table이 고른 쪽)
+            self.standing_split_holder.setVisible(self._standing_is_split)
+            self.standing_tbl.setVisible(not self._standing_is_split)
+        self.po_area.setVisible(po)
+        self.standing_title.setText(self._season_titles[key])
+        self.standing_sub.setText("🔵 파란색 = 이긴 팀  ·  🔴 빨간색 = 진 팀" if po and self.po_empty_lbl.isHidden()
+                                  else "" if po else self._season_table_sub)
+
+    def _hide_season_tabs(self):
+        """시즌 상세에서 나갈 때 — 버튼과 승강 영역을 숨긴다(순위표는 다음에 채우는 쪽이 다시 보이게 한다)."""
+        self.season_tab_bar.setVisible(False)
+        self.po_area.setVisible(False)
 
     def _fill_po_panel(self, title_widget, tbl_widget, po_rows):
         """[2026-07 신설] 승급/강등 PO 패널 채우기 — 두 방향(promotion/
@@ -5716,9 +5831,10 @@ class WorldBrowserWindow(QDialog):
                 if pr["pso_score"]:
                     score_str += f"  (PSO {pr['pso_score']})"
                 stage_item = QTableWidgetItem(pr["stage"])
-                home_item = QTableWidgetItem(f"{pr['home']} ({pr['home_tier']}부)")
+                _ht, _at = (f" ({pr[k]}부)" if pr.get(k) else "" for k in ("home_tier", "away_tier"))
+                home_item = QTableWidgetItem(pr["home"] + _ht)
                 score_item = QTableWidgetItem(score_str)
-                away_item = QTableWidgetItem(f"{pr['away']} ({pr['away_tier']}부)")
+                away_item = QTableWidgetItem(pr["away"] + _at)
                 score_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 # 승자 쪽 팀명을 파란색으로 강조 — 순위표의 "파란색=승격" 색
                 # 규칙과 통일. 예선(준결승 등)은 그 경기 자체의 승자만
@@ -5753,10 +5869,7 @@ class WorldBrowserWindow(QDialog):
 
     def _on_season_back_clicked(self):
         """시즌 상세 순위표에서 '역대 우승팀' 목록으로 되돌아간다."""
-        self.po_promo_title.setVisible(False)
-        self.po_promo_tbl.setVisible(False)
-        self.po_results_title.setVisible(False)
-        self.po_results_tbl.setVisible(False)
+        self._hide_season_tabs()
         lid = getattr(self, "_current_league_id", None)
         if lid is None:
             return
@@ -5778,7 +5891,7 @@ class WorldBrowserWindow(QDialog):
 
     _STANDING_SPLIT_THRESHOLD = 12  # 이 팀 수를 넘으면 좌/우 2단 표로 전환
 
-    def _fill_standing_table(self, rows, promoted_names=None, relegated_names=None, po_names=None):
+    def _fill_standing_table(self, rows, promoted_names=None, relegated_names=None, po_names=None, regions=None):
         promoted_names = promoted_names or set()
         relegated_names = relegated_names or set()
         po_names = po_names or set()
@@ -5801,7 +5914,8 @@ class WorldBrowserWindow(QDialog):
                 return Qt.GlobalColor.white
             return QColor("#ccc")
 
-        if len(rows) <= self._STANDING_SPLIT_THRESHOLD:
+        self._standing_is_split = len(rows) > self._STANDING_SPLIT_THRESHOLD   # [2026-12-22] _show_season_tab이 쓴다
+        if not self._standing_is_split:
             self.standing_split_holder.setVisible(False)
             self.standing_tbl.setVisible(True)
             self._fill_one_standing_table(self.standing_tbl, cols, rows, 0, _row_color)
@@ -5811,15 +5925,34 @@ class WorldBrowserWindow(QDialog):
             # 우: n/2+1~n위로 나눠서 스크롤 없이 한 화면에 다 보여준다.
             self.standing_tbl.setVisible(False)
             self.standing_split_holder.setVisible(True)
+            if regions:   # [2026-12-22 권역 리그] 왼쪽 동부 · 오른쪽 서부(각자 1위부터)
+                # [2026-12-22 신민용 요청: "MLS컵 나갔으면 순위표에 강등같이 색으로"] 맨 오른쪽 "MLS컵" 칸에 결과, 줄 색으로도
+                # 구분한다. 실제로 강등된 팀(빨강)·승강 PO(주황)가 더 확정적인 정보라 그 색이 먼저다.
+                _cup = getattr(self, "_standing_cup", None) or {}
+                _cname = {r["name"]: _cup.get(r["id"]) for r in rows}
+
+                def _cup_color(name, rank0):
+                    res = _cname.get(name)
+                    if not _cup or name in relegated_names or name in promoted_names or (name in po_names and not res):
+                        return _row_color(name, rank0)
+                    return QColor({"우승": "#ffd700", "준우승": "#9fb4d0", None: "#ffffff"}.get(res, "#3ddc84"))
+                for _t, (_nm, _rr) in zip((self.standing_tbl_l, self.standing_tbl_r), regions):
+                    self._fill_one_standing_table(_t, [cols[0], f"{_nm} 팀명", *cols[2:]], _rr, 0, _cup_color, _cup)
+                self._grow_split_standing_to_fit()
+                return
             half = -(-len(rows) // 2)  # 올림 나눗셈 — 홀수면 왼쪽이 한 팀 더 많음
             self._fill_one_standing_table(self.standing_tbl_l, cols, rows[:half], 0, _row_color)
             self._fill_one_standing_table(self.standing_tbl_r, cols, rows[half:], half, _row_color)
             self._grow_split_standing_to_fit()
 
-    def _fill_one_standing_table(self, tbl, cols, rows, rank_offset, row_color_fn):
+    def _fill_one_standing_table(self, tbl, cols, rows, rank_offset, row_color_fn, cup=None):
         """표 하나에 순위표 행을 채운다. rank_offset은 2단 분할 시 오른쪽
-        표의 순위 번호를 이어서 매기기 위한 시작 오프셋(왼쪽=0)."""
+        표의 순위 번호를 이어서 매기기 위한 시작 오프셋(왼쪽=0).
+        cup: {팀 id: MLS컵 결과} — 있으면 맨 오른쪽에 칸을 하나 더 만든다(권역 리그)."""
+        if cup:
+            cols = [*cols, "MLS컵"]
         tbl.clear()
+        tbl.clearSpans()
         tbl.setRowCount(len(rows))
         tbl.setColumnCount(len(cols))
         tbl.setHorizontalHeaderLabels(cols)
@@ -5830,11 +5963,15 @@ class WorldBrowserWindow(QDialog):
             vals = [str(rank0 + 1), r["name"], str(r["wins"]), str(r["draws"]), str(r["losses"]),
                     str(r["goals_for"]), str(r["goals_against"]),
                     str(r["goals_for"] - r["goals_against"]), str(r["pts"])]
+            if cup:
+                vals.append(cup.get(r["id"], "-"))
             row_color = row_color_fn(r["name"], rank0)
             for j, v in enumerate(vals):
                 cell = QTableWidgetItem(v)
                 cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
                 cell.setForeground(row_color)
+                if j == 1:
+                    cell.setToolTip(v)      # 화면이 좁아 "…"로 줄어도 전체 이름을 볼 수 있게
                 tbl.setItem(i, j, cell)
 
     def _grow_split_standing_to_fit(self):
@@ -5855,10 +5992,40 @@ class WorldBrowserWindow(QDialog):
             max_rows = max(max_rows, tbl.rowCount())
         total_w += 60  # extra_w, _grow_to_fit과 동일한 여유분
         needed_h = min(700, max_rows * 28 + 140)
+        if self.standing_tbl_l.columnCount() > 9:
+            # [2026-12-22] "MLS컵" 칸이 하나 더 있는 권역 리그 — 예전 계산은 왼쪽 리그 목록 폭을 빼먹어 팀명이 "뉴욕 …"처럼
+            # 잘렸다. 목록 폭까지 더하고, 15팀이 스크롤 없이 보이게 높이도 잡는다(화면 밖으로는 _clamp_and_resize가 막는다).
+            total_w += self._league_split.sizes()[0] + 30
+            needed_h = max_rows * 30 + 360
         new_w = max(self.width(), total_w)
         new_h = max(self.height(), needed_h)
         if new_w != self.width() or new_h != self.height():
             _clamp_and_resize(self, new_w, new_h)
+
+    def _with_region_rows(self, rows):
+        """[2026-12-22 신민용 확정] 권역 리그 시즌은 역대 기록을 권역마다 한 줄 — 연도 칸은 하나로 합치고
+        그 옆 "구분" 칸에 동부·서부(각자 1~4위). 동부·서부는 따로 순위를 매기므로 30팀을 합친 순위는 보여주지 않는다. 강등팀은 자기 권역 줄에,
+        올라온 팀은 첫 줄에. MLS컵 결과는 컵대회 검색 "그 외"와 시즌 순위표의 MLS컵 칸에서 본다. 그 밖의 시즌·리그는 그대로."""
+        from competition import league_regions as LR
+        lid = getattr(self, "_current_league_id", None)
+        if not LR.config(lid):
+            return rows
+        from game_engine import get_league_standings
+        out = []
+        for r in rows:
+            tabs = LR.region_tables(lid, get_league_standings(lid, season=r["season"]), r["season"])
+            if not tabs:
+                out.append(r)
+                continue
+            for i, (nm, rs) in enumerate(tabs):
+                names = {x["name"] for x in rs}
+                top = ([x["name"] for x in rs] + ["-"] * 4)[:4]
+                out.append(dict(r, region=nm, region_first=i == 0, region_span=len(tabs), promoted=[],
+                                relegated=[x for x in (r.get("relegated") or []) if x["name"] in names],
+                                relegated_in=(r.get("relegated_in") or []) if i == 0 else [],
+                                promoted_in=(r.get("promoted_in") or []) if i == 0 else [],
+                                **dict(zip(("first", "second", "third", "fourth"), top))))
+        return out
 
     def _fill_champions_table(self, rows, has_lower_tier=True):
         """'🏆 역대 우승팀' 토글 시 표시되는 시즌별 1~4위 + 강등 순위별 컬럼.
@@ -5899,6 +6066,7 @@ class WorldBrowserWindow(QDialog):
         # 쓰므로 전환 시 분할 표는 숨기고 단일 표를 다시 보여준다.
         self.standing_split_holder.setVisible(False)
         self.standing_tbl.setVisible(True)
+        rows = self._with_region_rows(rows)
         # 강등 순위 집합(같은 리그면 시즌마다 보통 동일하지만, 방어적으로
         # 전체 행에서 등장한 순위를 다 모아 오름차순으로 컬럼을 만든다).
         releg_ranks = sorted({item["rank"] for r in rows for item in (r.get("relegated") or [])})
@@ -5926,6 +6094,7 @@ class WorldBrowserWindow(QDialog):
         RELEG_IN_COLS = max_relegated_in
         tbl = self.standing_tbl
         tbl.clear()
+        tbl.clearSpans()
         tbl.setRowCount(len(rows))
         tbl.setColumnCount(len(cols))
         tbl.setHorizontalHeaderLabels(cols)
@@ -5989,6 +6158,16 @@ class WorldBrowserWindow(QDialog):
                     f = cell.font(); f.setBold(True); cell.setFont(f)
                     cell.setToolTip("클릭하면 이 시즌 전체 순위표를 볼 수 있어요")
                 tbl.setItem(i, j, cell)
+        if any(r.get("region") for r in rows):      # [2026-12-22 권역 리그] 연도 | 구분(동부·서부) | 1~4위 …
+            tbl.insertColumn(1)
+            tbl.setHorizontalHeaderItem(1, QTableWidgetItem("구분"))
+            for i, r in enumerate(rows):
+                cell = QTableWidgetItem(r.get("region") or "통합")
+                cell.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                cell.setForeground(QColor("#ffcc66"))
+                tbl.setItem(i, 1, cell)
+                if r.get("region_first"):
+                    tbl.setSpan(i, 0, r["region_span"], 1)
         self._grow_to_fit(tbl, stretch_col=None)
 
     # ─────────────────────────────────────────
@@ -6278,7 +6457,8 @@ class WorldBrowserWindow(QDialog):
         split.setStretchFactor(1, 1)
         lay.addWidget(split, 1)
 
-        self._refresh_team_list()
+        if not getattr(self, "_skip_tab_initial_list", False):   # [2026-12-22] open_search_team이면 검색 뒤 한 번만
+            self._refresh_team_list()
         return w
 
     def _on_team_continent_changed(self, *_a):
@@ -6416,7 +6596,9 @@ class WorldBrowserWindow(QDialog):
         # 정규식으로 바꾼다. "[우승]"은 팀 수 개념이 없어 그대로 고정.
         # [2026-11-13 신민용 리포트: "올림픽은 우승해도 금메달이 금색으로 안 보인다"] 올림픽 우승은
         # "[🥇 금메달]"(또는 "[금메달]")로 붙는다 — "[우승]"과 같이 그 부분만 금색.
-        _GOLD_PATTERN = _re.compile(r"\[우승\]|\[(?:🥇 ?)?금메달\]|\[1등(?:/\d+팀)?\]")
+        # [2026-12-22] 권역 리그(미국 1부)는 권역 1위가 우승이 아니다 — "[MLS컵 우승]"만 금색.
+        _GOLD_PATTERN = _re.compile(r"\[(?:MLS컵 )?우승\]|\[(?:🥇 ?)?금메달\]"
+                                    + ("" if wb.is_region_league_text(main_text) else r"|\[1등(?:/\d+팀)?\]"))
         _gold_matches = list(_GOLD_PATTERN.finditer(main_text)) if main_text else []
         if _gold_matches:
             _parts, _pos = [], 0
@@ -6714,7 +6896,7 @@ class WorldBrowserWindow(QDialog):
         (대회 상세 팝업)에서 팀명 칸을 클릭하면 이 메서드를 통해 "팀 검색"
         탭으로 전환하고 그 팀 상세를 띄운다(open_team_by_id 참고)."""
         try:                                   # [2026-12-19] 구단주가 바꾼 이름이면 그 이름(원래 이름은 괄호)
-            import club_owner as _CO
+            from club import club_owner as _CO
             _disp = _CO.display_team_name(tid, "")
         except Exception:
             _disp = ""
@@ -9767,6 +9949,32 @@ class WorldBrowserWindow(QDialog):
         self._show_player_detail(pid)
         self._fm_player_id = pid
 
+    def open_search_team(self, team_id):
+        """[2026-12-22 신설, 신민용 요청: 내 구단·구단 구매 창의 "세계 축구 기록실에서 보기"를 빠르게] 팀 검색 탭에서 그 구단을
+        찾은 결과(목록)와 상세. 탭을 처음 여는 경우 전 세계 팀 목록(약 1만 1천 줄)은 읽지 않고, 이름으로 한 번만 찾는다."""
+        tid, _n = youth_parent_target(int(team_id))
+        r = wb.get_conn().execute("SELECT name FROM teams WHERE id=?", (tid,)).fetchone()
+        if not r:
+            return
+        self._skip_tab_initial_list = True
+        try:
+            self.tabs.setCurrentIndex(1)          # "🏟 팀 검색" 탭
+        finally:
+            self._skip_tab_initial_list = False
+        self._on_team_filter_reset(refresh=False)
+        self.team_search_box.blockSignals(True)
+        self.team_search_box.setText(r[0])
+        self.team_search_box.blockSignals(False)
+        self._team_search_debounce.stop()
+        self._refresh_team_list()
+        for i in range(self.team_list.count()):
+            it = self.team_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == tid:
+                self.team_list.setCurrentItem(it)
+                self.team_list.scrollToItem(it)
+                break
+        self._show_team_detail(tid, r[0])
+
     def open_search_manager(self, manager_id):
         if self._manager_search_tab_idx is not None:
             self._skip_tab_initial_list = True             # [2026-12-20] 첫 빌드의 전체 목록 조회 건너뜀(아래서 한 번만)
@@ -9900,7 +10108,9 @@ class WorldBrowserWindow(QDialog):
         # 펼침 키가 (연도, 종류)라 같은 해 대표팀 두 줄(계약 만료 → 다른 대표팀 부임)이 같은
         # 키를 썼다 — 팀(클럽은 team_id, 대표팀·U-23은 나라)까지 넣어 줄마다 따로 펼친다.
         def _row_key(r_):
-            return (r_["year"], r_["kind"], r_.get("team_id") or r_.get("country") or "")
+            _k = r_.get("team_id") or r_.get("country") or ""
+            # [2026-12-23] 유스는 한 가상 유스팀에 자리가 여럿이라(같은 해 U-18 → U-21) 자리까지
+            return (r_["year"], r_["kind"], f"{_k}:{r_.get('seat')}" if r_["kind"] == "youth" else _k)
         _n_exp = sum(1 for r in rows if _row_key(r) in _exp)
         yt.setRowCount(len(rows) + _n_exp)
         _ti = -1
@@ -9930,7 +10140,8 @@ class WorldBrowserWindow(QDialog):
             # 같은 두 줄 모양으로 그림) — 클릭 후 Ctrl+C·우클릭으로 팀명만 복사된다.
             yt.removeCellWidget(i, 1)
             if r["kind"] == "youth":
-                # [2026-12-18 유스 감독] 유스 감독 시절 줄 — 자리(연두, 외국이면 주황) | - | - | - | 비고. 펼침 없음.
+                # [2026-12-18 유스 감독] 유스 감독 시절 줄 — 자리(연두, 외국이면 주황) | - | - | - | 비고.
+                # [2026-12-23 신민용 요청] 연도를 누르면 그 해 연봉·계약 기간.
                 _tc = "#FF7F00" if r.get("is_foreign") else "#9fd89f"
                 _place = wb.youth_row_place(r)
                 _tit = self._team_name_item("🌱 " + _place, color=_tc, bold=True, clean=_place)
@@ -9943,9 +10154,7 @@ class WorldBrowserWindow(QDialog):
                 yt.setItem(i, 2, _yit)
                 yt.setCellWidget(i, 3, self._two_line_cell("-", "#555"))
                 yt.setCellWidget(i, 4, self._two_line_cell("-", "#555"))
-                yi.setText(str(r["year"]) + (f" ({r['year'] - _by}세)" if _by else ""))
-                yi.setData(Qt.ItemDataRole.UserRole, None)
-                yi.setToolTip("유스 감독 시절")
+                yi.setToolTip("유스 감독 시절 — 클릭하면 그 해 연봉·계약 기간을 펼치거나 접습니다")
             elif r["kind"] == "assistant":
                 # [2026-12 수석코치, 신민용 요청: "감독이 되면 어디 수석코치였는지도 표시"] 수석 시절 줄 —
                 # 자리(청록, 외국이면 주황) | 모신 감독 | - | - | 비고. 펼침(전술) 없음 — 그 해 전술은 감독 몫.
@@ -9978,7 +10187,7 @@ class WorldBrowserWindow(QDialog):
                     yt.setCellWidget(i, 2, self._two_line_cell(_tt, "#ddd" if _tl else "#888"))
                     yt.setCellWidget(i, 3, self._two_line_cell("-", "#555"))
                     yt.setCellWidget(i, 4, self._two_line_cell("-", "#555"))
-                yi.setToolTip("수석코치 시절 — 클릭하면 그 해 모신 감독을 펼치거나 접습니다")
+                yi.setToolTip("수석코치 시절 — 클릭하면 그 해 모신 감독·연봉·계약 기간을 펼치거나 접습니다")
             elif r["kind"] == "club":
                 _tc = "#FF7F00" if r.get("is_foreign") else "#eee"
                 _tit = self._team_name_item(r["team_name"], color=_tc, bold=True,
@@ -10266,13 +10475,25 @@ class WorldBrowserWindow(QDialog):
             self.open_to_player(pid)
 
     def _manager_year_detail_text(self, b, r):
-        """연도 펼침 줄 글자 — 그 해 전술(감독 스타일 4종), 연봉·계약 기간, 주로 쓴 포메이션.
+        """연도 펼침 줄 글자 — 그 해 전술(감독 스타일 4종), 연봉·계약 기간, 주로 쓴 포메이션. 유스 감독 줄은 연봉·계약만.
         [2026-10 감독 연봉] 연봉·계약 줄은 주 포메이션 앞 — 그 해에 적용된 계약(부임 또는 재계약).
         승강 조정 조항으로 금액이 바뀐 해는 "(승격 조정)" 같은 비고를 붙인다(manager_salary 참고)."""
         _k = "<span style='color:#c9b6ff;font-weight:bold;'>"
         _v = "<span style='color:#ffffff;font-weight:bold;'>"
         _dim = "<span style='color:#aaa;'>"
         from html import escape as _html_esc
+
+        def _pay_text(pay, note=""):
+            amt, n_, s_, u_ = pay[:4]
+            return (f"💰 {_k}연봉</span>&nbsp;&nbsp;{_v}{fmt_money(amt)}</span>"
+                    + (f" {_dim}({note})</span>" if note else "")
+                    + f" · 계약 {_v}{n_}년</span> ({s_}~{u_})")
+        if r["kind"] == "youth":
+            # [2026-12-23 신민용 요청: "유스 감독도 연도를 누르면 연봉"] 전술·포메이션은 없고 연봉 줄만.
+            _yp = wb.get_youth_coach_pay(self._mgr_detail_id, r)
+            if not (_yp and _yp[0]):
+                return f"💰 {_k}연봉</span>&nbsp;&nbsp;기록 없음"
+            return _pay_text(_yp, "" if _yp[4] else "1군 감독 연봉 기준")
         # [2026-11-15 신민용 요청: "전술 위에 한 줄 — 구단이 그 당시 목표했던 내용, 국대도 마찬가지"]
         # 클럽 = 그 시즌 구단 목표(world_browser.get_manager_career의 club_objective),
         # 대표팀·U-23 = 그 해 본선 대회별 목표(national_objectives / oly_objectives — 예선·평가전은 목표 없음).
@@ -10328,11 +10549,7 @@ class WorldBrowserWindow(QDialog):
                 form = f"📋 {_k}포메이션</span>&nbsp;&nbsp;기록 없음"
         pay = r.get("contract_pay")
         if pay and pay[0]:
-            amt, n_, s_, u_ = pay[:4]
-            _adj = pay[4] if len(pay) > 4 else ""
-            pay_line = (f"💰 {_k}연봉</span>&nbsp;&nbsp;{_v}{fmt_money(amt)}</span>"
-                        + (f" <span style='color:#aaa;'>({_adj})</span>" if _adj else "")
-                        + f" · 계약 {_v}{n_}년</span> ({s_}~{u_})")
+            pay_line = _pay_text(pay, pay[4] if len(pay) > 4 else "")
         elif pay:
             n_, s_, u_ = pay[1:4]
             pay_line = (f"💰 {_k}연봉</span>&nbsp;&nbsp;기록 없음"
@@ -11118,7 +11335,7 @@ class WorldBrowserWindow(QDialog):
         self._refresh_country_list()
         self._refresh_league_list()
 
-    def _on_team_filter_reset(self):
+    def _on_team_filter_reset(self, *_a, refresh=True):
         for combo in (self.team_cont_combo, self.team_country_combo,
                       self.team_grade_combo, self.team_tier_combo):
             combo.blockSignals(True)
@@ -11132,7 +11349,8 @@ class WorldBrowserWindow(QDialog):
         self.team_youth_btn.blockSignals(False)
         self._team_search_debounce.stop()
         self._refresh_team_country_combo()
-        self._refresh_team_list()
+        if refresh:                              # [2026-12-22] open_search_team은 검색어를 넣은 뒤 한 번만 읽는다
+            self._refresh_team_list()
 
     def _on_country_filter_reset(self):
         # country_result_kind_combo(우측 상세표의 "종류" 필터)는 좌측 목록을
@@ -11160,7 +11378,9 @@ class WorldBrowserWindow(QDialog):
         self.cup_search_box.blockSignals(True)
         self.cup_search_box.clear()
         self.cup_search_box.blockSignals(False)
-        self._refresh_cup_country_list()
+        # [2026-12-22 버그수정] 신호를 막고 "컵대회"로 되돌려서 안쪽 구분(_cup_kind)·안내문·오른쪽 표가 예전 구분 그대로
+        # 남았다(예: "그 외"에서 초기화하면 콤보는 컵대회인데 목록은 그 외) — 구분 전환과 같은 처리를 태운다.
+        self._on_cup_kind_changed(0)
 
     def _on_player_nat_continent_changed(self, *_a):
         self._refresh_player_nat_combo()
@@ -14067,7 +14287,7 @@ class WorldBrowserWindow(QDialog):
         detail_cell_clicked)가 이미 표에서 읽어둔 "연도" 칸 텍스트를
         그대로 넘겨준다 — "요약 복사" 버튼의 target_years로 쓴다."""
         from intl_engine import _INTL_MATCHDAY_STARTER_POS
-        from formation_logic import _greedy_fill_slots
+        from squad.formation_logic import _greedy_fill_slots
         squad = wb.get_country_tournament_squad(tid, country)
         box = QFrame()
         box.setStyleSheet(
@@ -15006,7 +15226,8 @@ class WorldBrowserWindow(QDialog):
         self.cup_kind_combo.addItem("컵대회")
         self.cup_kind_combo.addItem("3부·4부 컵대회")
         self.cup_kind_combo.addItem("국내 슈퍼컵")
-        self.cup_kind_combo.addItem("카라바오컵")     # [2026-12-14 신설, 신민용 확정] 잉글랜드 리그컵(잉글랜드만)
+        # [2026-12-22 신민용 확정] 예전 "카라바오컵" 자리 — 카라바오컵·MLS컵처럼 한 나라에만 있는 대회를 모은다(wb.OTHER_CUPS).
+        self.cup_kind_combo.addItem("그 외")
         self.cup_kind_combo.currentIndexChanged.connect(self._on_cup_kind_changed)
         filt.addWidget(lbl_kind)
         filt.addWidget(self.cup_kind_combo)
@@ -15051,6 +15272,7 @@ class WorldBrowserWindow(QDialog):
             ("나라명", self._NAME_COL_W, False),
             ("등급", 70, True),
         ])
+        self._cup_name_hdr = cup_header.findChildren(QLabel)[0]      # "나라명" ↔ "그 외"에서는 "대회"
         split.addWidget(self._wrap_list_with_header(self.cup_country_list, cup_header))
 
         right = QWidget()
@@ -15095,25 +15317,29 @@ class WorldBrowserWindow(QDialog):
         return w
 
     def _on_cup_kind_changed(self, _idx):
-        """'컵대회'/'3부·4부 컵대회'/'국내 슈퍼컵' 3단 토글 — 오른쪽
+        """'컵대회'/'3부·4부 컵대회'/'국내 슈퍼컵'/'그 외' 전환 — 오른쪽
         패널을 초기화하고 왼쪽 나라 목록의 '기록 있음' 배지 소스를
         바꿔서 다시 그린다."""
         _idx_now = self.cup_kind_combo.currentIndex()
-        self._cup_kind = {1: "lower_cup", 2: "domestic_sc", 3: "carabao"}.get(_idx_now, "cup")
+        self._cup_kind = {1: "lower_cup", 2: "domestic_sc", 3: "other"}.get(_idx_now, "cup")
         # [2026-09 신설] 국내 슈퍼컵은 더블클릭 상세가 없으므로 안내문에서
         # 그 문구만 뺀다(위 _open_cup_detail 참고).
         if self._cup_kind == "domestic_sc":
             self.cup_info_lbl.setText(
                 "💡 나라를 선택하면 역대 국내 슈퍼컵 우승/준우승과 그 경기 결과가 뜹니다.")
-        elif self._cup_kind == "carabao":
+        elif self._cup_kind == "other":
             self.cup_info_lbl.setText(
-                "💡 카라바오컵은 잉글랜드 리그컵입니다. 잉글랜드를 선택하면 역대 우승/준우승/4강 기록이 뜨고, "
+                "💡 카라바오컵·MLS컵처럼 한 나라에만 있는 대회입니다. 대회를 선택하면 역대 우승/준우승/4강 기록이 뜨고, "
                 "대회 행을 더블클릭하면 라운드별 대진 상세를 볼 수 있어요.")
         else:
             self.cup_info_lbl.setText(
                 "💡 나라를 선택하면 역대 컵대회 우승/준우승/3·4위 기록이 뜹니다. "
                 "대회 행을 더블클릭하면 라운드별 대진 상세를 볼 수 있어요.")
-        self.cup_title.setText("← 왼쪽에서 나라를 선택하세요")
+        _other = self._cup_kind == "other"
+        self._cup_name_hdr.setText("대회" if _other else "나라명")
+        self.cup_search_box.setPlaceholderText("🔎 대회·나라명 검색 (예: 카라바오컵)" if _other
+                                               else "🔎 나라명 검색 (예: 대한민국)")
+        self.cup_title.setText("← 왼쪽에서 대회를 선택하세요" if _other else "← 왼쪽에서 나라를 선택하세요")
         self.cup_title.setStyleSheet("color:#c48aff;font-size:14px;font-weight:bold;")
         self.cup_sub.setText("")
         self.cup_tbl.clear()
@@ -15129,6 +15355,9 @@ class WorldBrowserWindow(QDialog):
         grade = None if self.cup_grade_combo.currentText() == _ALL else self.cup_grade_combo.currentText()
         q = self.cup_search_box.text().strip().lower()
         countries = wb.list_countries(cont, grade)
+        if getattr(self, "_cup_kind", "cup") == "other":
+            self._fill_other_cup_list(countries, q)
+            return
         if q:
             countries = [c for c in countries if q in c["name"].lower()]
         self._cup_country_cache = countries
@@ -15141,11 +15370,6 @@ class WorldBrowserWindow(QDialog):
             _cup_data_ids = wb.has_lower_cup_data_bulk()
         elif _kind_now == "domestic_sc":
             _cup_data_ids = wb.has_domestic_sc_data_bulk()
-        elif _kind_now == "carabao":
-            # [2026-12-14] 카라바오컵은 잉글랜드만 — 목록에 잉글랜드만 남긴다(기록이 아직 없어도 보이게).
-            _cup_data_ids = wb.has_carabao_data_bulk()
-            countries = [c for c in countries if c["name"] == "잉글랜드"]
-            self._cup_country_cache = countries
         else:
             _cup_data_ids = wb.has_cup_data_bulk()
         _wc_t2 = _time_wc.perf_counter()
@@ -15167,6 +15391,24 @@ class WorldBrowserWindow(QDialog):
                   f"list_countries({len(countries)}건) {_wc_t1-_wc_t0:.3f}s | "
                   f"has_cup_data_bulk {_wc_t2-_wc_t1:.3f}s | "
                   f"행채우기(delegate) {_wc_t3-_wc_t2:.3f}s | _ensure_list_fits {_wc_t4-_wc_t3:.3f}s")
+
+    def _fill_other_cup_list(self, countries, q):
+        """[2026-12-22 신설] "그 외" 왼쪽 목록 — 나라가 아니라 대회 한 줄씩("카라바오컵 (잉글랜드)"). 대륙·등급 필터는 그
+        대회 나라 기준, 검색은 대회 이름·나라 이름 둘 다. 아직 끝난 대회가 없어도 목록에는 흐리게 보인다."""
+        by_name = {c["name"]: c for c in countries}
+        self.cup_country_list.clear()
+        for oc in wb.OTHER_CUPS:
+            c = by_name.get(oc["country"])
+            if c is None or (q and q not in oc["name"].lower() and q not in oc["country"].lower()):
+                continue
+            item = QListWidgetItem()
+            item.setData(Qt.ItemDataRole.UserRole, c["id"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, c["name"])
+            item.setData(_OTHER_CUP_ROLE, oc["key"])
+            item.setData(_GridRowDelegate._SPEC_ROLE, self._cup_row_spec(
+                dict(c, name=f"{oc['name']} ({c['name']})"), bool(oc["history"](c["id"]))))
+            self.cup_country_list.addItem(item)
+        self._ensure_list_fits(self.cup_country_list, self._cup_split)
 
     def _cup_row_spec(self, c, has_data):
         """[2026-08 신설] _cup_country_row_widget과 동일한 칸 구성(국가명/
@@ -15216,29 +15458,31 @@ class WorldBrowserWindow(QDialog):
         _kind = getattr(self, "_cup_kind", "cup")
         is_lower = _kind == "lower_cup"
         is_dsc = _kind == "domestic_sc"
-        is_kb = _kind == "carabao"      # [2026-12-14] 카라바오컵
+        oc = wb.get_other_cup(item.data(_OTHER_CUP_ROLE)) if _kind == "other" else None   # [2026-12-22] "그 외" 대회
         if is_dsc:
             rows = wb.get_domestic_sc_history(cid)
         elif is_lower:
             rows = wb.get_lower_cup_history(cid)
-        elif is_kb:
-            rows = wb.get_carabao_history(cid)
+        elif oc:
+            rows = oc["history"](cid)
         else:
             rows = wb.get_cup_history(cid)
         cname = item.data(Qt.ItemDataRole.UserRole + 1) or ""
-        icon = "🟤" if is_dsc else ("🎗️" if is_lower else ("🥤" if is_kb else "🎖️"))
-        color = BROWN if is_dsc else ("#00A6A6" if is_lower else (CARABAO_COLOR if is_kb else "#c48aff"))
-        kind_label = "국내슈퍼컵" if is_dsc else ("3부·4부컵" if is_lower else ("카라바오컵" if is_kb else "컵대회"))
+        icon = "🟤" if is_dsc else ("🎗️" if is_lower else (oc["icon"] if oc else "🎖️"))
+        color = BROWN if is_dsc else ("#00A6A6" if is_lower else (oc["color"] if oc else "#c48aff"))
+        kind_label = "국내슈퍼컵" if is_dsc else ("3부·4부컵" if is_lower else (oc["name"] if oc else "컵대회"))
         self.cup_title.setText(f"{icon} {cname} 역대 {kind_label} 기록")
         self.cup_title.setStyleSheet(f"color:{color};font-size:14px;font-weight:bold;")
         self._cup_copy_country_id = cid
         self._cup_copy_country_name = cname
         self._cup_copy_is_lower = is_lower
         self._cup_copy_is_dsc = is_dsc
-        self._cup_copy_is_kb = is_kb
+        self._cup_copy_other = oc
+        self._cup_copy_rows = rows
         self.cup_rank_btn.setEnabled(bool(rows))
         self.cup_sub.setText(
             f"{rows[0]['name']}  ·  완료된 대회 {len(rows)}건" if rows
+            else f"아직 완료된 {kind_label} 기록이 없습니다" if oc
             else f"이 나라에서 완료된 {kind_label} 기록이 없습니다")
 
         # [2026-09 신설] 국내 슈퍼컵은 단판(참여 2팀 고정, 3·4위 없음)이라
@@ -15250,8 +15494,8 @@ class WorldBrowserWindow(QDialog):
         # 더블클릭 열람도 이 종류에서는 끈다(_open_cup_detail 참고).
         if is_dsc:
             cols = ["연도", "대회명", "🏆 우승", "결과", "🥈 준우승"]
-        elif is_kb:
-            # [2026-12-14] 카라바오컵은 3·4위전이 없다 — 4강 패자 둘을 "4강" 두 칸에.
+        elif oc:
+            # [2026-12-14] 카라바오컵·MLS컵은 3·4위전이 없다 — 4강 패자 둘을 "4강" 두 칸에.
             cols = ["연도", "대회명", "참여팀", "🏆 우승", "🥈 준우승", "4강", "4강"]
         else:
             cols = ["연도", "대회명", "참여팀", "🏆 우승", "🥈 준우승", "🥉 3위", "4위"]
@@ -15287,7 +15531,7 @@ class WorldBrowserWindow(QDialog):
             # 한눈에 알아볼 수 있게. tier 정보가 없으면(팀 없음 "-") 그대로 둔다.
             def _with_tier(name, tier):
                 return f"{name} ({tier}부)" if (name not in ("-", "?") and tier) else name
-            if is_kb:
+            if oc:
                 names = [r["winner"], r["runner_up"], r["semi1"], r["semi2"]]
                 tiers = [r.get("winner_tier"), r.get("runner_up_tier"), r.get("semi1_tier"), r.get("semi2_tier")]
             else:
@@ -15325,8 +15569,8 @@ class WorldBrowserWindow(QDialog):
         title = f"{item.text()}년 {name_item.text() if name_item else ''}"
         if getattr(self, "_cup_copy_is_lower", False):
             detail = wb.get_lower_cup_tournament_detail(tid)
-        elif getattr(self, "_cup_copy_is_kb", False):
-            detail = wb.get_carabao_tournament_detail(tid)
+        elif getattr(self, "_cup_copy_other", None):
+            detail = self._cup_copy_other["detail"](tid)
         else:
             detail = wb.get_cup_tournament_detail(tid)
         dlg = TournamentDetailDialog(title, detail, team_based=True, parent=self)
@@ -15348,11 +15592,12 @@ class WorldBrowserWindow(QDialog):
                                      empty_msg=empty, parent=self)
             dlg.show()
             return
-        if getattr(self, "_cup_copy_is_kb", False):     # [2026-12-14] 카라바오컵 — 우승·준우승·4강
-            data = wb.get_carabao_rank_leaders(cid)
-            dlg = RankLeadersDialog(f"{cname} 카라바오컵", data, keys=("winner", "runner_up", "semi"),
+        oc = getattr(self, "_cup_copy_other", None)     # [2026-12-22] "그 외" 대회 — 우승·준우승·4강
+        if oc:
+            data = wb.other_cup_rank_leaders(self._cup_copy_rows)
+            dlg = RankLeadersDialog(f"{cname} {oc['name']}", data, keys=("winner", "runner_up", "semi"),
                                      key_labels=["🏆 우승 팀", "🥈 준우승 팀", "4강 팀"],
-                                     empty_msg="아직 완료된 카라바오컵 기록이 없습니다", parent=self)
+                                     empty_msg=f"아직 완료된 {oc['name']} 기록이 없습니다", parent=self)
             dlg.show()
             return
         data = wb.get_lower_cup_rank_leaders(cid) if is_lower else wb.get_cup_rank_leaders(cid)
@@ -16275,7 +16520,7 @@ class WorldBrowserWindow(QDialog):
         # [2026-11-27 진단, 신민용 리포트: "클럽 기록을 열 때마다 몇 초씩 걸린다"] [PERF-CLUB-REC] 한 줄 — 데이터 함수별 /
         # 그중 장부 작업 대기 / 화면 만들기 / 첫 표시까지를 나눠 찍는다(결과·화면은 그대로).
         import time as _tcr
-        import record_ledger as _RLw
+        from records import record_ledger as _RLw
         _cr_t0 = _tcr.perf_counter()
         _cr_w0 = _RLw.WAIT_STATS["seconds"]
         _cr = {}
@@ -20949,7 +21194,7 @@ class TournamentDetailDialog(QDialog):
         어긋남 방지)."""
         owner = self.parent()
         from intl_engine import _INTL_MATCHDAY_STARTER_POS
-        from formation_logic import _greedy_fill_slots
+        from squad.formation_logic import _greedy_fill_slots
         squad = wb.get_country_tournament_squad(self._wc_lineup_tid(), country)
         box = QFrame()
         box.setStyleSheet(
@@ -21630,7 +21875,8 @@ class TournamentDetailDialog(QDialog):
                         ko_w = max(ko_w, fm12.horizontalAdvance(str(m.get(side) or "")))
         if ko_w:
             # [2026-11-13] 1·2차전 표는 왼쪽 "1차전"·오른쪽 "합계 · 승부차기" 칸이 더 있다
-            need = max(need, 2 * ko_w + 70 + 20 + 24 + _SCROLL + (170 if detail.get("two_leg") else 0))
+            need = max(need, 2 * ko_w + 70 + 20 + 24 + _SCROLL + (170 if detail.get("two_leg") or any(
+                m.get("note") for st in detail["knockout"] for m in st.get("matches") or []) else 0))
         return int(need)
 
     def _build_group_matches_panel(self, matches, team_based, flags):
@@ -21966,6 +22212,11 @@ class TournamentDetailDialog(QDialog):
             _attach_label_copy(al, a)
             grid.addWidget(al, ri, 2)
 
+            if m.get("note"):      # [2026-12-22] MLS컵 — "동부 1차전" 등
+                nt = QLabel(m["note"])
+                nt.setStyleSheet("color:#999;font-size:10px;")
+                nt.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                grid.addWidget(nt, ri, 4)
             if pso:
                 # [2026-08 버그수정, 신민용 리포트: "승부차기 몇 대 몇으로
                 # 이겼는지가 안 보인다 — 경기 일정 화면엔 뜨는데?"] 실제
@@ -22001,7 +22252,7 @@ def youth_parent_target(team_id, team_name=""):
     if not team_id:
         return team_id, team_name
     try:
-        import virtual_youth as _vy
+        from youth import virtual_youth as _vy
         conn = wb.get_conn()
         try:
             r = conn.execute("SELECT t.parent_team_id, p.name FROM teams t JOIN teams p ON p.id = t.parent_team_id "

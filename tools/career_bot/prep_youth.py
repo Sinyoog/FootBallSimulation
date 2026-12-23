@@ -16,7 +16,7 @@ shutil.copy(os.path.join(CODE, "game.db"), "world.db")
 import database; database.DB_PATH = os.path.abspath("world.db"); database.init_db()
 random.seed(SEED)
 import game_engine as ge
-import my_youth as MYV
+from youth import my_youth as MYV
 from constants import GAME_START_YEAR
 database.reset_game_data(start_year=GAME_START_YEAR)
 kor = database.get_conn().execute("SELECT name, flag FROM countries WHERE name='대한민국'").fetchone()

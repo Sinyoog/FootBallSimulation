@@ -1310,7 +1310,7 @@ class _ChainMatch:
         — 포지션 거리 단계(3/8/15/25%) + 부포 경로 + 주발. 예전 v0.25.1 표(호환 순위 −5/−9/−13)는 v0.26.0
         규칙과 달라 같은 선발이 AI보다 최대 0.9 약하게 계산됐다(노팅엄 LW→LM −5 vs AI ≈0).
         쓰이는 곳: 팀 전력(tmean)과 교체 판단. 선수 개인 경합은 예전처럼 OVR 그대로."""
-        import formation_logic as _fl
+        from squad import formation_logic as _fl
         return _fl._slot_value(p, slot)
 
     def try_subs(self, minute, free_window):

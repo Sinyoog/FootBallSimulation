@@ -27,7 +27,7 @@ import constants as C
 C.PLAN_STRENGTH_ENABLED = (MODE == "new")
 random.seed(SEED)
 database.init_db(); database.reset_game_data()
-import game_engine as ge, intl_engine, ai_lifecycle as al, team_plan as tp
+import game_engine as ge; import intl_engine; import ai_lifecycle as al; from squad import team_plan as tp
 from constants import FORMATION_STYLE, get_country_league_grade
 from data.prestige_clubs import prestige_level
 if not ge.get_player():

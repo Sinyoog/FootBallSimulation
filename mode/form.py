@@ -12,7 +12,7 @@
 """
 import random
 
-from form_rule import FORM_MAX_DROP, bench_prob, form_of, match_diffs, mates_ovr as _mates_ovr   # noqa: F401
+from squad.form_rule import FORM_MAX_DROP, bench_prob, form_of, match_diffs, mates_ovr as _mates_ovr   # noqa: F401
 
 
 def _replacement(p, bench):

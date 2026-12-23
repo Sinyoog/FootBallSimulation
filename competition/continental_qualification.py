@@ -562,7 +562,7 @@ def start_all_continental_competitions(year, season):
     # [2026-11 구단 목표 2단계] 참가가 확정된 지금 참가팀별 대륙대회 목표를 정한다(없을 때만 넣기,
     # 그해 리그 plan이 없는 레거시 시즌이면 만들지 않음 — club_goals.plan_cont_goals).
     try:
-        import club_goals as _cg
+        from club import club_goals as _cg
         from database import get_conn as _gc
         _cc = _gc()
         try:

@@ -121,7 +121,7 @@ def play(home, away, seed, *, home_adv=0.0, extra_time=False, agg_home=0, agg_aw
             h = sim["home_score"] + int(agg_home)
             a = sim["away_score"] + int(agg_away)
             if h == a:
-                import shootout
+                from competition import shootout
                 rng = random.Random((int(seed) * 2654435761 + 97) & 0xFFFFFFFF)
                 hs = shootout.side_from_sim(sim, "home") or shootout.side_from_lineup(home.lineup, FORMATION_SLOTS[hf])
                 as_ = shootout.side_from_sim(sim, "away") or shootout.side_from_lineup(away.lineup, FORMATION_SLOTS[af])
@@ -248,7 +248,7 @@ def detail_data(comp, match_no):
         team_stats = None
     pso_d = None
     if pso:
-        import shootout
+        from competition import shootout
         pso_d = {"won": bool(pso["winner_home"]), "score": pso["score"]}
         det = shootout.detail(pso) or {}
         det["kicks"] = [_rm_dict(k) for k in det.get("kicks", [])]

@@ -63,7 +63,7 @@ def main():
 
     from database import get_conn
     import game_engine as ge
-    import promotion_playoff_engine as ppe
+    from competition import promotion_playoff_engine as ppe
     from constants import PLAYOFF_WEEK, week_to_day
 
     p = ge.get_player()

@@ -55,14 +55,15 @@ def relation_text(m):
 
 
 def tree_label(m):
-    """[2026-12-20 신민용 요청] 목록 보기 한 줄 = "이름 (성별)" — 쌍둥이·나는 괄호 안에 이어 붙인다.
-    예: "김민수 (남)", "김지아 (여 · 쌍둥이)", "김철수 (남 · 나)"."""
+    """[2026-12-23 신민용 요청] 목록 보기 한 줄 = "이름 (나이) (성별)" — 나이는 지금 기준, 쌍둥이·나는 성별 괄호 안에 이어 붙인다.
+    예: "김민수 (23) (남)", "김지아 (20) (여 · 쌍둥이)", "김철수 (58) (남 · 나)"."""
     tags = ["남" if m.get("sex") == "M" else "여"]
     if m.get("twin") and not m.get("is_player"):
         tags.append("쌍둥이")
     if m.get("is_player"):
         tags.append("나")
-    return f"{m['name']} ({' · '.join(tags)})"
+    age = f" ({m['age']})" if m.get("age") is not None else ""
+    return f"{m['name']}{age} ({' · '.join(tags)})"
 
 
 COACH_COLOR = "#ffcc66"      # 가계도 칸 '감독' 분류 색(FamilyGraph.KIND_COLORS)과 같은 색
@@ -71,8 +72,9 @@ COACH_COLOR = "#ffcc66"      # 가계도 칸 '감독' 분류 색(FamilyGraph.KIN
 def ability_parts(m):
     """'능력' 칸 = [(글자, 색 또는 None), ...] — 색이 있는 조각만 그 색으로 그린다(grid_rows는 글자만 이어 붙인다).
     [2026-12-21 신민용 요청] 쉬움 모드에서만 숨은 재능을 보여준다:
-      · 선수 진로가 남은 아들 = "한계 OVR 87" / 현역 선수가 된 자녀 = "OVR 64 (한계 87)"
-      · 딸·지도자(일반) 진로 아들 = "감독 재능 72", 은퇴한 선수 = "은퇴 당시 OVR 80 · 감독 재능 72" — 감독 재능 숫자는 감독 색.
+      · 선수 진로가 남은 아들 = "(한계 OVR 87)" / 현역 선수가 된 자녀 = "OVR 64 (한계 87)"
+      · 딸·지도자(일반) 진로 아들 = "감독 재능 72", 은퇴한 선수(아직 지도자가 아닐 때) = "감독 재능 72" — 감독 재능 숫자는 감독 색.
+        [2026-12-22 신민용 요청] 은퇴 선수는 감독 재능만(은퇴 당시 OVR 뺌), 한계 OVR은 혼자 있어도 괄호.
     나(플레이어)·감독·코치 칸과 보통·어려움 모드는 예전 그대로."""
     has_ab = m.get("ability") is not None and bool(m.get("ability_name"))
     parts = [(f"{m['ability_name']} {m['ability']}", None)] if has_ab else []
@@ -80,10 +82,12 @@ def ability_parts(m):
         lim, ct = m.get("limit"), m.get("coach_talent")
         if lim:
             if not has_ab:
-                parts = [(f"한계 OVR {lim}", None)]
+                parts = [(f"(한계 OVR {lim})", None)]
             elif m.get("ability_name") == "OVR":
                 parts = [(f"OVR {m['ability']} (한계 {lim})", None)]
         if ct is not None:
+            if m.get("ability_name") == "은퇴 당시 OVR":
+                parts = []
             parts += [((" · " if parts else "") + "감독 재능 ", None), (str(ct), COACH_COLOR)]
     return parts or [("-", None)]
 

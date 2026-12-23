@@ -24,7 +24,7 @@ TIP_PLAIN = "이 자리에서 뛸 수 있는 부포지션 — 부포에서는 OV
 
 def _tips():
     try:
-        import sub_positions as _sp
+        from squad import sub_positions as _sp
         return getattr(_sp, "TIP_CROSS", TIP_PLAIN), getattr(_sp, "TIP_SAME", TIP_PLAIN)
     except Exception:
         return TIP_PLAIN, TIP_PLAIN
@@ -68,7 +68,7 @@ def subs_of(player_id, main=None, me=False, fallback=None):
     """선수의 부포 [(포지션, 종류)] — 새 sub_positions(display_subs, 부포 2개)면 그걸, 예전 버전이면 부포 1개(get·my_sub)를
     쓴다. 어느 쪽도 없으면 fallback(이미 가진 부포 값) 하나. UI만 먼저 바꿔도 예전·새 게임 코드 둘 다에서 돈다."""
     try:
-        import sub_positions as _sp
+        from squad import sub_positions as _sp
         key = _sp.MY_ID if me else player_id
         if hasattr(_sp, "display_subs"):
             if me or isinstance(key, int):

@@ -46,9 +46,9 @@ SEASONS = int(os.environ.get("SQV3_SEASONS", "1"))
 
 
 def metrics(c, C):
-    import squad_targets as ST
-    import sub_positions as SP
-    import team_plan as TP
+    from squad import squad_targets as ST
+    from squad import sub_positions as SP
+    from squad import team_plan as TP
     rows = c.execute("""SELECT t.id, t.formation FROM teams t JOIN leagues l ON l.id=t.league_id
                         JOIN countries cn ON cn.id=l.country_id WHERE cn.name!='군대'""").fetchall()
     by = collections.defaultdict(list)
@@ -93,7 +93,7 @@ def metrics(c, C):
 def detail(c, C, year):
     """[진단 전용] 26명 초과 팀 내역, GK 이동 경로, 포지션 묶음 지표(후보 지표 — 판정에 쓰지 않음)."""
     import ai_lifecycle as AL
-    import squad_targets as ST
+    from squad import squad_targets as ST
     from constants import get_country_league_grade
     out = {}
     me = c.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
@@ -164,7 +164,7 @@ def team_dump(c):
     """팀별 구성 — [team_id, 국가, 등급, tier, 포메이션, 인원, {등록 포지션(부포 있으면 "주포|부포"): 인원}] (군팀 제외).
     [2026-10-31] 부포를 같이 저장한다 — tools/eval_sqv31.py가 주포·부포 기준(held_assign)으로 판정."""
     from constants import get_country_league_grade
-    import sub_positions as SP
+    from squad import sub_positions as SP
     rows = [{"id": r[0], "team_id": r[1], "position": r[2]} for r in c.execute("SELECT id, team_id, position FROM ai_players")]
     SP.attach(rows)
     pos = collections.defaultdict(collections.Counter)

@@ -2,7 +2,7 @@
 """가문 시스템 — 플레이어 결혼 후보 창(2026-12-19 확정).
 
 결혼하기를 누르면 후보 3~5명(국적·나이)이 뜬다. "새로운 배우자 찾기"는 후보를 새로 뽑는다(횟수 제한 없음).
-[2026-12-20] 후보 국적 자리: 내 고향 · 지금 뛰는 리그 나라(없으면 빠짐) · 내 고향 · 대륙 주변국 · 상황에 따라 먼 나라(유럽·북미·남미). 후보 자료는 family.core.player_spouse_candidates,
+[2026-12-20] 후보 국적 자리: 내 고향 · 지금 뛰는 리그 나라(없으면 빠짐) · 내 고향 · 대륙 주변국 · 상황에 따라 먼 나라(다른 대륙 전부 — 2026-12-23). 후보 자료는 family.core.player_spouse_candidates,
 결혼 처리는 family.core.player_marry(고른 국적·출생 연도를 넘김) — 이 파일에는 판정 규칙이 없다."""
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,

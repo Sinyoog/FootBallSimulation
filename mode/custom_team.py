@@ -385,7 +385,7 @@ def players_of(team):
 
 def fit_ovr(p, slot):
     """그 자리에 섰을 때의 OVR — 경기 전력·AI 선발과 같은 함수(포지션 거리·주발 감점)."""
-    from formation_logic import _slot_value
+    from squad.formation_logic import _slot_value
     return int(round(_slot_value(p, slot)))
 
 

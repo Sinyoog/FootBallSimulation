@@ -44,7 +44,7 @@ _LOW = {"style_attack": "BALANCED", "style_buildup": "MIXED", "style_press": "LO
 # D. 감독 3축 → 포메이션 선호 (DB 불필요)
 # ══════════════════════════════════════════════════════════════
 def test_formation_preference():
-    from formation_logic import manager_style_fit
+    from squad.formation_logic import manager_style_fit
     from constants import FORMATION_STYLE
 
     def top(sa, sb, sp, n=4):

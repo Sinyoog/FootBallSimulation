@@ -739,7 +739,7 @@ def _sim_ai_lower_cup_match(c, m, forced=None):
     _g2 = None
     if forced is None:
         # [G2] 사용자 감독 팀·구단주 구단 경기 → 체인 엔진(controlled_matches). 대상이 아니면 None.
-        import controlled_matches as _cm
+        from match_sim import controlled_matches as _cm
         _g2_t = _cm.target_team_ids()
         if _g2_t and (m["home_team_id"] in _g2_t or m["away_team_id"] in _g2_t):
             _g2 = _cm.sim_target_match(m["home_team_id"], m["away_team_id"], home_adv=cup_home_adv(m.get("round_name")), extra_time=True,
@@ -750,7 +750,7 @@ def _sim_ai_lower_cup_match(c, m, forced=None):
             _g2 = _cm.sim_cover_match(m["home_team_id"], m["away_team_id"], home_adv=cup_home_adv(m.get("round_name")), extra_time=True,
                                       comp="lower_cup", tkey=f"lower_cup:{m['tournament_id']}", targets=_g2_t, prior=_g2,
                                       strength_rule="lower_cup",   # [2026-11] 대회별 전력 가산(D)
-                                      match_ctx=__import__("team_plan").match_ctx(
+                                      match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx(
                                           "lower_cup", m.get("round_name"), "lower_cup_matches", m["id"],
                                           m.get("tournament_id"), m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
@@ -767,7 +767,7 @@ def _sim_ai_lower_cup_match(c, m, forced=None):
         hs = as_ = random.choice([0, 1, 1, 2])
     pso_winner, pso_score = 0, ""
     if hs == as_:
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
         winner_home, score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
                                                         sim=(_g2 or {}).get("sim"), comp="lower_cup")
         pso_winner = m["home_team_id"] if winner_home else m["away_team_id"]
@@ -1077,7 +1077,7 @@ def sim_my_lower_cup_match_as_ai(week, p, reason="injury", day=None):
     if m["home_score"] != -1:
         return  # 이미 처리됨(멱등)
     from game_engine import _chain_team_score
-    from team_plan import match_ctx as _mctx
+    from squad.team_plan import match_ctx as _mctx
     _cs = _chain_team_score(m["home_team_id"], m["away_team_id"], cup_home_adv(m.get("round_name")), extra_time=True,
                             strength_rule="lower_cup",   # [2026-11] 결승·3·4위전만 중립   # [2026-11 전력 기준 통일]
                             match_ctx=_mctx("lower_cup", m.get("round_name"), "lower_cup_matches", m["id"],
@@ -1088,7 +1088,7 @@ def sim_my_lower_cup_match_as_ai(week, p, reason="injury", day=None):
     from game_engine import update_player, _calc_manager_rel
     update_player(manager_relation=_calc_manager_rel(p, 0, "", played=False, not_played_penalty=2))
     # [2026-10 신민용 요청] 내가 결장한 이 경기도 경기 상세를 볼 수 있게 — 체인 엔진 기록(나 없음)을 관전 기록으로 저장.
-    import controlled_matches as _cm_abs
+    from match_sim import controlled_matches as _cm_abs
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
                               t.get("name") or "하부리그 컵", "lower_cup", week=week, day=m.get("day") or day,
                               reason=reason, real_ctx={"comp": "lower_cup", "tkey": f"lower_cup:{m['tournament_id']}"},
@@ -1189,7 +1189,7 @@ def simulate_my_lower_cup_match(week, p, day=None):
             extra_time=True,
             me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
             strength_rule="lower_cup",   # [2026-11 전력 기준 통일] AI 경기와 같은 전력
-            match_ctx=__import__("team_plan").match_ctx("lower_cup", m.get("round_name"), "lower_cup_matches", m["id"],
+            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx("lower_cup", m.get("round_name"), "lower_cup_matches", m["id"],
                                                         m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
@@ -1212,7 +1212,7 @@ def simulate_my_lower_cup_match(week, p, day=None):
     pso_winner, pso_score = 0, ""
     _pso_res = None
     if outcome == "draw":
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
         win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
                                                          sim=_chain, comp="lower_cup")
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -1338,7 +1338,7 @@ def simulate_my_lower_cup_match(week, p, day=None):
     away_disp = ae["team_name"]
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
     if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
-        import shootout as _so
+        from competition import shootout as _so
         pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,

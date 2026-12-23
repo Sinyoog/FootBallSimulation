@@ -309,7 +309,7 @@ def nat_entry(tournament_id, country, conn=None):
 
 def pick_lineup(squad, slots):
     """선수 목록 → 슬롯 순서 선발 11명(빈 자리 None). 게임의 클럽 배치 함수를 그대로 쓴다."""
-    from team_plan import club_fill_slots
+    from squad.team_plan import club_fill_slots
     cands = [{"id": i, "position": p["position"], "ovr": p["ovr"], "foot": p.get("foot") or "", "sub_role": "",
               "_p": p} for i, p in enumerate(squad)]
     placed = club_fill_slots(cands, list(slots))

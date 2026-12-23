@@ -1301,7 +1301,7 @@ def simulate_tactical_match(home_lineup, away_lineup, home_boost=0.0, away_boost
         compat = POSITION_COMPAT.get(p.get("position"), [p.get("position")])
         if (p.get("sub_pos") and p.get("sub_pos") == slot) or (p.get("sub_pos2") and p.get("sub_pos2") == slot):
             # [2026-10 주포·부포] 부포 슬롯 = OVR −1(로스터에 sub_pos가 붙은 클럽 선수만) — [2026-11-25] 두 번째 부포도
-            import sub_positions as _subp_t
+            from squad import sub_positions as _subp_t
             return (p.get("ovr") or 50) - _subp_t.sub_abs_penalty(_SLOT_PEN[1], p.get("position"), slot)
         try:
             idx = compat.index(slot)
@@ -2349,14 +2349,14 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
     match_ctx: [2026-12-11 AI 로테이션(B)] 대회 엔진이 team_plan.match_ctx(...)로 넘기는 경기 정보. 넘어오면 양 팀 AI
       선수(상대 팀 + 우리 팀 AI 동료)에 경기 중요도 로테이션을 건다 — 내 선수 본인은 휴식·보호 대상이 아니다.
       None이면 예전과 비트 단위로 같다. 결과는 sim["rotation"] = {"home": 정보, "away": 정보}(검증·기록용, DB 저장 없음)."""
-    from team_plan import build_team_plan
+    from squad.team_plan import build_team_plan
     from constants import FORMATION_SLOTS
     from match_sim.match_recorder import simulate_chain_match   # [2026-12-18] 엔진 그대로 + 경기 상세용 기록
     # [2026-12-12 B] 내가 선발인 AI 팀은 아래 rotation_my_start_lineup이 선발·벤치를 다시 정한다 — 그 팀의
     #   build_team_plan에서는 로테이션을 계산하지 않는다(버려질 계산 — 경기당 연산 절약, 결과는 같다).
     _skip_rot = None
     if match_ctx is not None and me and me.get("status") == "start" and me.get("player"):
-        from team_plan import team_controller as _tc, CONTROLLER_AI as _CAI0
+        from squad.team_plan import team_controller as _tc, CONTROLLER_AI as _CAI0
         if _tc(home_team_id if me.get("side") == "home" else away_team_id) == _CAI0:
             _skip_rot = me.get("side")
     hp = build_team_plan(home_team_id, home_formation, match_ctx=(None if _skip_rot == "home" else match_ctx),
@@ -2377,13 +2377,13 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
         # 메인 화면과 다른 선수가 빠질 수 있었다). 사용자 감독 팀은 예전 그대로.
         _my_plan = hp if my_side == "home" else ap
         _my_tid = home_team_id if my_side == "home" else away_team_id
-        from team_plan import CONTROLLER_AI as _CAI
+        from squad.team_plan import CONTROLLER_AI as _CAI
         if me["status"] == "start" and _my_plan.get("controller") == _CAI:
-            from team_plan import club_lineup_with_me
+            from squad.team_plan import club_lineup_with_me
             from match_sim.match_flow import _fetch_roster, select_bench
             if match_ctx is not None:
                 # [2026-12-11 B] 우리 팀 AI 동료 로테이션 — 나를 포함한 기본 선발에서 휴식 선수를 고르고 나는 항상 선발.
-                from team_plan import rotation_my_start_lineup
+                from squad.team_plan import rotation_my_start_lineup
                 _lu, _bn, _rot[my_side] = rotation_my_start_lineup(
                     _my_tid, _slots, me["player"], match_ctx,
                     away_team_id if my_side == "home" else home_team_id)
@@ -2445,7 +2445,7 @@ def simulate_my_match(home_team_id, away_team_id, home_formation, away_formation
         sim["rotation"] = _rot
         if me is not None:
             # [2026-12-18 부진 기용] 내 경기 상세에 "부진으로 선발 제외"를 적기 위해 이름을 넘겨 둔다(_save_match_detail).
-            import form_rule as _fr
+            from squad import form_rule as _fr
             _fr.note(home_team_id, away_team_id, {sd: [nm for _i, nm in (r or {}).get("form_out") or []]
                                                   for sd, r in _rot.items()})
     return sim

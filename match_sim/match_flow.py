@@ -123,7 +123,7 @@ def _fetch_roster(team_id):
         rows = conn.execute("SELECT * FROM ai_players WHERE team_id=?", (team_id,)).fetchall()
         conn.close()
         out = [dict(r) for r in rows]
-        import sub_positions as _subp
+        from squad import sub_positions as _subp
         return _subp.attach(out)    # [2026-10 주포·부포] 클럽 로스터만 — 부포가 없으면 무동작
     except Exception:
         return []
@@ -209,7 +209,7 @@ def _select_lineup(team_id, formation, fixed=None):
             compat = POSITION_COMPAT.get(p.get("position"), [p.get("position")])
             if (p.get("sub_pos") and p.get("sub_pos") == slot) or (p.get("sub_pos2") and p.get("sub_pos2") == slot):
                 # [2026-10 주포·부포] 부포 슬롯 = OVR −1(constants.SUB_POS_OVR_COST) — [2026-11-25] 두 번째 부포도
-                import sub_positions as _subp_m
+                from squad import sub_positions as _subp_m
                 _pen_v = _subp_m.sub_abs_penalty(_LINEUP_POSITION_PENALTY[1], p.get("position"), slot)
             else:
                 try:

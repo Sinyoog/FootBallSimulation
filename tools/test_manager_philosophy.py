@@ -12,7 +12,7 @@ import tempfile
 import constants as C
 import manager_philosophy as MP
 import squad_plan as SP
-import squad_targets as ST
+from squad import squad_targets as ST
 
 FAILS = []
 
@@ -127,7 +127,7 @@ def t_role_judgement():
     rc.remove(1, {"id": 500, "position": "CB", "ovr": 75})
     check(rc.classify(1, mv("CB", 70)) == "starter_upgrade", "방출 후 원래대로")
     # 판매 가중 = 기존 함수(목표표 칸 기준)
-    from formation_logic import position_sell_weight
+    from squad.formation_logic import position_sell_weight
     e = players[2]
     exp_w = 1.0 + C.POSITION_SELL_STRENGTH * (position_sell_weight(4, 5) - 1.0)
     check(abs(rc.sell_weight(1, e) - exp_w) < 1e-12, "판매 가중 = position_sell_weight(보유, 칸 목표)")
@@ -163,7 +163,7 @@ class _CountRng(random.Random):
 
 def t_formation_choice():
     print("[6] 시즌 포메이션 선택 — 난수 소비 동일, 선호 반영")
-    from formation_logic import prep_roster, choose_formation_prepped
+    from squad.formation_logic import prep_roster, choose_formation_prepped
     roster = [{"position": p, "ovr": 70} for p in
               ["GK", "GK", "CB", "CB", "CB", "CB", "CB", "LB", "RB", "LB", "RB", "CDM", "CM", "CM", "CM", "CAM",
                "LW", "RW", "LW", "RW", "ST", "ST", "ST"]]
@@ -233,8 +233,8 @@ class _ChoiceRng(random.Random):
 
 def t_r1_formation():
     print("[8] R1 — 4-2-4 대안 제외 · 빈 칸 포메이션 제외(held_assign) · 예외 기록 · 점수^4")
-    import formation_logic as FL
-    from formation_logic import prep_roster, choose_formation_prepped, starter_empty_cells
+    from squad import formation_logic as FL
+    from squad.formation_logic import prep_roster, choose_formation_prepped, starter_empty_cells
     n424_alt = n424_main = 0
     for i in range(20000):
         p = MP.draw_profile(f"mgr:r1:{i}")
@@ -251,7 +251,7 @@ def t_r1_formation():
     em2 = starter_empty_cells(e2, "4-4-2", 11)
     check("CB" not in em2 and "LB" not in em2, f"LB 2명(1명 부포 CB) → CB·LB 둘 다 채움: 빈 칸 {em2}")
     # 판정 배정이 squad_targets.held_assign과 같다
-    import squad_targets as _st
+    from squad import squad_targets as _st
     ent = [("GK", None), ("CB", None), ("CB", "RB"), ("CM", "CDM"), ("CM", None), ("LW", "LM"), ("ST", None)]
     h = _st.held_assign(ent, _st.position_targets("4-3-3", len(ent)))
     exp_empty = tuple(c for c in _st.TARGET_POSITIONS if _st.starter_counts("4-3-3")[c] > 0 and h[c] == 0)

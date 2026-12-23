@@ -283,7 +283,7 @@ def _sim_one(conn, m, forced=None):
     _g2 = None
     if forced is None:
         # [G2] 사용자 감독 팀·구단주 구단 경기 → 체인 엔진(controlled_matches). 대상이 아니면 None.
-        import controlled_matches as _cm
+        from match_sim import controlled_matches as _cm
         _g2_t = _cm.target_team_ids()
         if _g2_t and (m["home_team_id"] in _g2_t or m["away_team_id"] in _g2_t):
             from game_engine import _home_advantage
@@ -297,7 +297,7 @@ def _sim_one(conn, m, forced=None):
                                       home_adv=(0.0 if _neutral else _ha_cov()), extra_time=(m["stage"] != "group"),
                                       comp="cwc", tkey=f"cwc_tournaments:{m['tournament_id']}", targets=_g2_t, prior=_g2,
                                       strength_rule=_cwc_rule(),   # [2026-11] 대회별 전력 가산(D)
-                                      match_ctx=__import__("team_plan").match_ctx(
+                                      match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx(
                                           "cwc", m["stage"], "cwc_matches", m["id"], m.get("tournament_id"),
                                           m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
@@ -307,7 +307,7 @@ def _sim_one(conn, m, forced=None):
         pw, pso = 0, ""
         if hs == as_ and m["stage"] != "group":
             _hs_, _as_, _ = _match_strengths(conn, m, h_ovr, a_ovr)   # [2026-11] 승부차기도 경기 전력
-            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
             winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], _hs_, _as_,
                                                           sim=(_g2 or {}).get("sim"), comp="cwc",
                                                           neutral=_neutral, conn=conn)
@@ -327,7 +327,7 @@ def _sim_one(conn, m, forced=None):
     else:
         outcome = _match_outcome(h_str, a_str, neutral=_neutral)
     if outcome == "draw" and m["stage"] != "group":
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
         winner_home, pso, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
                                                       comp="cwc", neutral=_neutral, conn=conn)
         hs, as_ = (1, 1)   # 스코어는 동점으로 표기, 승자는 pso_winner로 별도 기록
@@ -793,7 +793,7 @@ def _award_cwc_awards(conn, tid, year, my_tid, mode="finish"):
     # 우리 팀 AI 선수(예전엔 후보에서 빠져 있었다)는 실측 기록으로 후보에 넣는다(real_stats.apply_to_award_pool).
     # 추정치 난수 소비 순서는 위 루프 그대로다.
     try:
-        import real_stats as _rs
+        from match_sim import real_stats as _rs
         pool = _rs.apply_to_award_pool(conn, pool, "cwc", f"cwc_tournaments:{tid}", "cwc_matches", tid, my_tid,
                                        GK_POS, ALL_POS)
     except Exception as _rse:
@@ -1235,7 +1235,7 @@ def sim_my_cwc_match_as_ai(week, p, reason="injury", day=None):
     _cs = _chain_team_score(m["home_team_id"], m["away_team_id"],
                             0.0 if m["stage"] in ("F", "TP") else _home_advantage(),
                             extra_time=(m["stage"] != "group"),
-                            match_ctx=__import__("team_plan").match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
+                            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
                                                                         m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
     _sim_one(conn, dict(m), forced=((_cs["home_score"], _cs["away_score"]) if _cs is not None else None))
     conn.commit()
@@ -1243,7 +1243,7 @@ def sim_my_cwc_match_as_ai(week, p, reason="injury", day=None):
     from game_engine import update_player, _calc_manager_rel
     update_player(manager_relation=_calc_manager_rel(p, 0, "", played=False, not_played_penalty=2))
     # [2026-10 신민용 요청] 내가 결장한 이 경기도 경기 상세를 볼 수 있게 — 체인 엔진 기록(나 없음)을 관전 기록으로 저장.
-    import controlled_matches as _cm_abs
+    from match_sim import controlled_matches as _cm_abs
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
                               "클럽 월드컵", "cwc", week=week, day=(dict(m).get("day") or day), reason=reason,
                               real_ctx={"comp": "cwc", "tkey": f"cwc_tournaments:{m['tournament_id']}"},
@@ -1333,7 +1333,7 @@ def simulate_my_cwc_match(week, p, day=None):
             home_adv=(0.0 if _neutral_stage else _home_advantage()),
             extra_time=(m["stage"] != "group"),
             me=_chain_me_spec(p, is_home, "out" if _suspended else ("bench" if _benched else "start")),
-            match_ctx=__import__("team_plan").match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
+            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx("cwc", m["stage"], "cwc_matches", m["id"],
                                                         m["tournament_id"], m["day"] or day))   # [2026-12-11 B]
         hs, as_ = sim["home_score"], sim["away_score"]
         hs90, as90 = sim.get("home_score_90", hs), sim.get("away_score_90", as_)
@@ -1357,7 +1357,7 @@ def simulate_my_cwc_match(week, p, day=None):
     _pso_res = None
     is_ko = (m["stage"] != "group")
     if outcome == "draw" and is_ko:
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
         win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
                                                          sim=_chain, comp="cwc", neutral=_neutral_stage)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -1488,7 +1488,7 @@ def simulate_my_cwc_match(week, p, day=None):
     away_disp = team_display(ae["team_name"], ae["country"])
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
     if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
-        import shootout as _so
+        from competition import shootout as _so
         pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,

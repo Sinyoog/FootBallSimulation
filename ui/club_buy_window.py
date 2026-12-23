@@ -8,7 +8,8 @@
   · 오른쪽: 필터 — 등급 → 대륙 → 국가 → 부수 순서(신민용 요청). 위 필터를 고르면 아래 필터 목록이 그 안의 것만으로
     좁혀진다(예: 등급 A → 대륙은 A등급 나라가 있는 대륙만, 국가는 그 등급·대륙 나라만, 부수는 그 나라들에 있는 부수만).
     아래 필터에서 고른 값이 새 목록에 없으면 '전체'로 돌아간다. 검색어와 필터는 함께(AND) 걸린다.
-  · 아래: 고른 구단의 가격 구성(선수단 몫 + 브랜드)과 구매/매각 버튼. 이미 소유한 구단을 고르면 매각 버튼이 된다.
+  · 아래: 고른 구단 이름·리그와 [세계 축구 기록실에서 보기]([2026-12-22] 가격은 표에 이미 있어 구성 설명은 뺐다 — 구성은 운영
+    창 재정 탭), 구매/매각 버튼. B군은 모구단과 함께 넘어온다(가격에 들어 있음). 이미 소유한 구단을 고르면 매각 버튼이 된다.
   · 사고팔기는 club_owner.buy_club / sell_club 그대로(1주차·45~52주 제한·자산 검사도 거기서) — 이 파일에는 규칙이 없다.
 
 [2026-12-19 신민용 리포트: "검색할 때 렉 걸린다"] 예전엔 검색할 때마다 결과 구단 전부의 가격(선수 한 명 한 명 몸값
@@ -24,7 +25,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget,
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox, QComboBox, QFrame)
 
-import club_owner as CO
+from club import club_owner as CO
 
 SEARCH_LIMIT = 300            # 필터만으로 고르면 결과가 많을 수 있어 예전(50)보다 넉넉히 — 가격은 뒤에서 채우므로 가볍다
 PRICE_SLICE_SEC = 0.025       # 가격 채우기 한 조각의 시간 — 이만큼 계산하고 화면에 양보한다
@@ -126,6 +127,7 @@ def search_clubs(text, conn=None, limit=SEARCH_LIMIT, country_ids=None, tier=Non
 
 class ClubBuyWindow(QDialog):
     changed = pyqtSignal()          # 사거나 판 뒤(메인 화면 재산·내 구단 상자 갱신용)
+    open_record = pyqtSignal(str, int)      # [2026-12-22] 기록실 버튼("team", id) — 메인 화면이 기록실 창 하나로 연다
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -182,7 +184,20 @@ class ClubBuyWindow(QDialog):
         self.info = QLabel("구단을 검색하거나 오른쪽 필터로 고르세요.")
         self.info.setWordWrap(True)
         self.info.setStyleSheet("color:#aaaaaa;font-size:12px;")
-        v.addWidget(self.info)
+        irow = QHBoxLayout()
+        irow.addWidget(self.info, 1)
+        self.wb_btn = QPushButton("🏟 세계 축구 기록실에서 보기")
+        self.wb_btn.setStyleSheet("QPushButton{background:transparent;color:#88aadd;border:1px solid #445566;border-radius:4px;"
+                                  "padding:4px 12px;} QPushButton:hover{background:#2a3a4a;}")
+        self.wb_btn.setAutoDefault(False)
+        self.wb_btn.setDefault(False)
+        self.wb_btn.clicked.connect(lambda: self._sel and self.open_record.emit("team", int(self._sel["id"])))
+        keep = self.wb_btn.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)          # 버튼이 나타날 때 아래 줄이 밀리지 않게
+        self.wb_btn.setSizePolicy(keep)
+        self.wb_btn.setVisible(False)
+        irow.addWidget(self.wb_btn)
+        v.addLayout(irow)
         brow = QHBoxLayout()
         brow.addStretch(1)
         self.buy_btn = QPushButton("구매하기")
@@ -418,22 +433,21 @@ class ClubBuyWindow(QDialog):
         if self._sel:
             from database import get_conn
             conn = get_conn()
-            self._check_price_stamp(conn)
-            p = CO.club_price_parts(self._sel["id"], None, conn) or {}
-            if p.get("price") is not None:            # 고른 줄은 바로 가격을 확정(뒤에서 채우기를 기다리지 않게)
+            year = self._check_price_stamp(conn)[0]
+            p = self._price_cache.get(self._sel["id"])
+            if p is None:                             # 고른 줄은 바로 가격을 확정(뒤에서 채우기를 기다리지 않게)
+                p = CO.club_price(self._sel["id"], year, conn)
+            if p is not None:
                 i = rows[0].row()
-                self._set_price(i, p["price"])
+                self._set_price(i, p)
                 if i in self._pending:
                     self._pending.remove(i)
-            tiers = " → ".join(f"{t}부" for t in (p.get("tiers") or []))
-            self.info.setText(
-                f"{self._sel['name']} ({self._sel['country']} · {self._sel['league']})\n"
-                f"가격 {_fmt(p.get('price'))} = 선수단 {_fmt(p.get('squad_part'))} + 브랜드 {_fmt(p.get('brand'))}"
-                + (f"   · 부수 평균: {tiers}" if len(p.get('tiers') or []) > 1 else ""))
+            self.info.setText(f"{self._sel['name']} ({self._sel['country']} · {self._sel['league']})")
         self._update_buttons()
 
     def _update_buttons(self):
         s = self._sel
+        self.wb_btn.setVisible(bool(s))
         from database import get_conn
         assets = CO._assets(get_conn())
         priced = bool(s) and s.get("price") is not None
@@ -470,10 +484,22 @@ class ClubBuyWindow(QDialog):
         if not s or s.get("price") is None:
             return
         if not self._confirm("구단 구매", f"{s['name']}을(를) {_fmt(s['price'])}에 구매합니다.\n"
-                                         "구매 대금은 내 재산에서 빠집니다.\n\n구매하시겠습니까?"):
+                                         "구매 대금은 내 재산에서 빠집니다.\n" + self._staff_cost_text(s["id"])
+                                         + "\n구매하시겠습니까?"):
             return
         r = CO.buy_club(s["id"])
         self._after(r.get("ok"), r.get("reason") or "")
+
+    @staticmethod
+    def _staff_cost_text(tid):
+        """[2026-12-22] 사면 해마다 내 재산에서 나갈 감독·코치 연봉(B군 포함) — owner_staff."""
+        try:
+            from club import owner_staff
+            from database import get_conn
+            return f"감독·코치 연봉으로 매년 약 {_fmt(owner_staff.estimate(tid, get_conn()))}이 따로 나갑니다.\n"
+        except Exception as e:
+            print(f"[구단주] 지도자 연봉 예상 오류({tid}): {e}")
+            return ""
 
     def _on_sell(self):
         s = self._sel

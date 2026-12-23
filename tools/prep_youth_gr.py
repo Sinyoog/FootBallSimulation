@@ -13,7 +13,7 @@ shutil.copy(os.path.join(CODE, "DB", "game.db"), "world.db")
 import database; database.DB_PATH = os.path.abspath("world.db"); database.init_db()
 random.seed(SEED)
 import game_engine as ge
-import my_youth as MYV
+from youth import my_youth as MYV
 import ai_lifecycle as AL
 from constants import GAME_START_YEAR, ALL_STATS, get_country_league_grade
 database.reset_game_data(start_year=GAME_START_YEAR)

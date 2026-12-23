@@ -28,7 +28,7 @@ import subprocess
 import sys
 import tempfile
 
-import ballon_award as B
+from awards import ballon_award as B
 
 FAILS = []
 
@@ -115,7 +115,7 @@ def part_a():
 def part_b(db):
     import database
     import game_engine as GE
-    import power_ranking as PR
+    from records import power_ranking as PR
     import award_baseline as AB
     from constants import get_country_league_grade
     with contextlib.redirect_stdout(io.StringIO()):
@@ -278,7 +278,7 @@ def part_b(db):
             if me:
                 ok(me[0]["position"] == pick["position"], f"포지션 판정 같음 ({me[0]['position']})")
             if me:
-                import ballon_award as BA
+                from awards import ballon_award as BA
                 rows = GE._ballon_inputs(c, year, [pick, me[0]], initial_first_season=True)
                 for r in rows:
                     r["team_id"] = (r["team_id"], r["player_id"])    # 팀 안 배분이 서로 영향 주지 않게 따로

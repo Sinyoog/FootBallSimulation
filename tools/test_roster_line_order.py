@@ -11,7 +11,7 @@ import _path  # noqa: F401
 import random
 import sys
 
-from formation_logic import roster_line_sort_key
+from squad.formation_logic import roster_line_sort_key
 
 FAILS = []
 

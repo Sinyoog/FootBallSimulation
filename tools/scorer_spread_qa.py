@@ -47,7 +47,7 @@ def main():
     database.DB_PATH = db
     os.chdir(work)
     database.init_db()
-    import power_ranking
+    from records import power_ranking
     conn = database.get_conn()
     power_ranking.ensure_power_ranking_tables(conn)
 

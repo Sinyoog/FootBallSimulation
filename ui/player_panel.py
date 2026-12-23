@@ -629,7 +629,7 @@ class PlayerPanel(QWidget):
         elif p.get("vy_team_id"):
             # [2026-12-04 ③] 가상 유스 소속(리그 밖) — "모구단 U-18" 표시, 리그는 "유스(리그 없음)".
             try:
-                from my_youth import display_name as _vy_name
+                from youth.my_youth import display_name as _vy_name
                 team_name = _vy_name(p) or team_name
                 league_name = "유스 (리그 없음) · 유스 이적 창: 매년 프리시즌 1주차"
             except Exception:
@@ -693,7 +693,7 @@ class PlayerPanel(QWidget):
         # [2026-11-26 신민용 요청: "플레이어 패널도 부포 창 절반으로 나눠서 부포2까지"] 다시 한 줄 "부포" — 값 칸을
         # 반으로 나눠 왼쪽 = 부포 1, 오른쪽 = 부포 2(없으면 "—", 같은 칸 부포는 "LM*", 칸에 마우스를 올리면 설명).
         try:
-            import sub_positions as _subp
+            from squad import sub_positions as _subp
             _my_subs = _subp.display_subs(_subp.MY_ID, p.get("position") or "")
         except Exception:
             _my_subs = []
@@ -1022,7 +1022,7 @@ def _my_cont_goal_text(p):
     [2026-11-28 신민용 요청] 목표와 대회 이름을 두 줄로 — "16강 진출\nCAF 아프리카 클럽 챌린지컵"
     (호출부가 앞에 "클럽 대항전 : "을 붙여 첫 줄이 "클럽 대항전 : 16강 진출", 둘째 줄이 대회 이름)."""
     try:
-        import club_goals as _cg
+        from club import club_goals as _cg
         from database import get_conn as _gc
         from game_engine import get_state as _gs
         tid = (p or {}).get("current_team_id") or 0

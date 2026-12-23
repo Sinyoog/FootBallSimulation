@@ -128,7 +128,7 @@ def main():
     exp3 = {
         "player": ("OVR", p, None),
         "ai": ("OVR", a[0], a[1], True, "ai"),
-        "ret": ("은퇴 당시 OVR", 77, "테스트FC"),
+        "ret": ("은퇴 당시 OVR", 77, "없음"),
         "club": ("감독 능력", mab[club_mid][0], "감독", True),
         "youth": ("코치 능력", mab[youth_mid][1], f"유스 감독({title})"),
         "asst": ("코치 능력", mab[asst_mid][1], "수석코치"),

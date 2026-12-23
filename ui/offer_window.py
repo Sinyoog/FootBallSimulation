@@ -97,7 +97,7 @@ class OfferWindow(QDialog):
         self.offers     = offers
         # [2026-12-04 신민용 확정 — 플레이어 오퍼 전용 난수] 카드마다 전용 난수 시드 키를 박는다(이미 있으면 그대로).
         # 아래 협상 횟수·제시 기간은 이 키로 굴려 게임 공용 random을 쓰지 않는다 — 카드 수·창 재개방이 AI 세계를 바꾸지 않게.
-        from offer_rng import stamp as _rng_stamp
+        from player.offer_rng import stamp as _rng_stamp
         _rng_stamp(self.offers)
         # [2026-07 신설] 직접 지원 슬롯 — 무소속(팀 입단) 창에서만 켜짐.
         # 패시브 오퍼 카드들 뒤에 빈 슬롯을 두고, 그 안의 "지원하기" 버튼으로
@@ -131,7 +131,7 @@ class OfferWindow(QDialog):
         else:
             self.offer_salaries: list[int] = [o["salary"] for o in offers]
             # [2026-12-04] 카드 전용 난수(offer_rng) — 성인·유스 카드 모두 공용 random을 쓰지 않는다.
-            from offer_rng import roll_attempts as _rng_attempts
+            from player.offer_rng import roll_attempts as _rng_attempts
             self.neg_used: dict[int, int] = _rng_attempts(self.offers, self._offer_join_prob, "neg")
             self.neg_failed: set[int] = set()
             self._applied_count = 0
@@ -178,7 +178,7 @@ class OfferWindow(QDialog):
         """오퍼별 구단 측 초기 제시 계약 기간(연봉의 offer_salaries와 같은
         역할) — 오퍼 생성 시점에 1회만 굴리고 이후 협상으로만 바뀐다."""
         from game_engine import get_player
-        from offer_rng import roll_years   # [2026-12-04] 카드 전용 난수 — 공용 random 미사용
+        from player.offer_rng import roll_years   # [2026-12-04] 카드 전용 난수 — 공용 random 미사용
         p_now = get_player()
         age_now = p_now.get("age", 17) if p_now else 17
         return roll_years(self.offers, age_now)
@@ -223,7 +223,7 @@ class OfferWindow(QDialog):
     # [2026-12-04] 예전 _roll_attempts(공용 random으로 협상 횟수 굴림)는 제거 — offer_rng.roll_attempts가 대신한다.
 
     def _default_years_used(self) -> dict:
-        from offer_rng import roll_attempts as _rng_attempts   # [2026-12-04] 카드 전용 난수
+        from player.offer_rng import roll_attempts as _rng_attempts   # [2026-12-04] 카드 전용 난수
         return _rng_attempts(self.offers, self._offer_join_prob, "yrs")
 
     def _persist(self):
@@ -622,7 +622,7 @@ class OfferWindow(QDialog):
             # [2026-12-04] 직접 지원 카드도 카드 전용 난수 — 이 창에서 몇 번째로 성공한 지원인지(_apply_seq)로 따로 구분.
             offer["_apply_seq"] = self._applied_count + 1
             self.offers.append(offer)
-            from offer_rng import stamp as _rng_stamp, roll_attempts as _rng_attempts, roll_years as _rng_years
+            from player.offer_rng import stamp as _rng_stamp, roll_attempts as _rng_attempts, roll_years as _rng_years
             _rng_stamp(self.offers)
             self.offer_salaries.append(offer["salary"])
             self.neg_used[idx] = _rng_attempts([offer], lambda _i: self._offer_join_prob(idx), "neg")[0]
@@ -741,13 +741,16 @@ class OfferWindow(QDialog):
                         _t = c.execute("SELECT league_id FROM teams WHERE id=?", (team_id,)).fetchone()
                         lid = _t["league_id"] if _t else None
                     lg = c.execute("SELECT name, tier FROM leagues WHERE id=?", (lid,)).fetchone() if lid else None
+                    from competition import league_regions      # [2026-12-22] 권역 리그(미국 1부)는 동부·서부 순위로
+                    rp = league_regions.region_place(lid, team_id, rows or [], season, conn)
                 finally:
                     conn.close()
                 for i, r in enumerate(rows or []):
                     if r["id"] == team_id:
                         if (r["wins"] or 0) + (r["draws"] or 0) + (r["losses"] or 0) > 0:
-                            out = {"year": year, "league_name": lg["name"] if lg else "", "league_tier": lg["tier"] if lg else "?",
-                                   "rank": i + 1, "teams": len(rows),
+                            out = {"year": year, "league_name": (lg["name"] if lg else "") + (f" {rp[0]}" if rp else ""),
+                                   "league_tier": lg["tier"] if lg else "?",
+                                   "rank": rp[1] if rp else i + 1, "teams": rp[2] if rp else len(rows),
                                    "record": f"{r['wins']}승 {r['draws']}무 {r['losses']}패", "pts": r["pts"],
                                    "first_half": week < SECOND_HALF_START}
                         break

@@ -1075,7 +1075,7 @@ class _MatchFormationPitch(QWidget):
         이 경기 포메이션을 알면 포메이션 화면·세계 기록실과 같은 formation_row_bands
         (포메이션 이름의 숫자대로 줄을 나눔)로 줄을 만든다. 모르면 예전 방식 그대로."""
         if formation:
-            from formation_logic import formation_row_bands
+            from squad.formation_logic import formation_row_bands
             labels = [e.get("position") for e in entries]
             bands = formation_row_bands(formation, labels)
             if bands and sum(len(b) for b in bands) == len(entries):

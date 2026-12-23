@@ -6,7 +6,7 @@ import random
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import mvp_award as MA        # noqa: E402
+from awards import mvp_award as MA        # noqa: E402
 import game_engine as GE      # noqa: E402
 
 FAILS = []

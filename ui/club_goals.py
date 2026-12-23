@@ -204,7 +204,7 @@ def _promo_ok_map(conn, team_rows):
     upper_of = {}
     aff = None
     if aff_on:
-        import affiliate_tiers as aff
+        from youth import affiliate_tiers as aff
         parent_of = {r["id"]: r["parent_team_id"] for r in team_rows
                      if r["parent_team_id"] and cls_of[r["id"]] == "AFFILIATE"}
         upper_of = aff.build_upper_map(parent_of, tier_of, aff.load_prev_levels(conn))

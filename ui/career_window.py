@@ -72,7 +72,7 @@ def _loan_in_duration_str(entry_list, idx):
         # [2026-10 신민용 요청: "임대 간 기간엔 계약에 '진행중'이 아니라 몇 년 임대인지(1년이면 1년)"]
         # 진행 중인 임대는 예정 기간을 보여준다. 끝난 임대는 아래처럼 실제로 뛴 기간(예: 11개월).
         try:
-            import my_loan as _ml
+            from player import my_loan as _ml
             _plan = _ml.planned_loan_text(team_id=first.get("team_id"))
         except Exception:
             _plan = ""
@@ -333,7 +333,7 @@ class CareerWindow(QDialog):
         from competition import club_world_cup_engine
         self._cwc_ms = club_world_cup_engine.get_my_cwc_matches()
 
-        import promotion_playoff_engine
+        from competition import promotion_playoff_engine
         self._po_ms = promotion_playoff_engine.get_my_po_matches()
         self._p = p
 
@@ -430,7 +430,7 @@ class CareerWindow(QDialog):
                 years.add(int(sd[:4]))
         # [2026-12-04 ③] 가상 유스 재적 연도도 필터 범위에 넣는다(my_youth_history 조회만).
         try:
-            import my_youth as _MYV
+            from youth import my_youth as _MYV
             for _y in _MYV.career_youth_rows():
                 _ey = _y["end_year"] or cur_year or _y["start_year"]
                 if _y["start_year"] and _y["start_year"] <= _ey:
@@ -533,7 +533,7 @@ class CareerWindow(QDialog):
         # 가능성이라 컵대회/챔피언스와 같은 급으로, 0건이어도 항상 탭을
         # 보여줘야 "이번엔 왜 안 걸렸지"가 아니라 "0건 = 안 걸렸구나"로
         # 명확히 보인다.
-        self._tabs.addTab(self._po_tab(po_ms, p), f"⚖ 승강 플레이오프 ({len(po_ms)})")
+        self._tabs.addTab(self._po_tab(po_ms, p), f"⚖ 플레이오프 ({len(po_ms)})")
 
         # [2026-08 성능수정] 위 탭들이 만든 모든 표에 이제서야 한 번만
         # ResizeToContents를 건다 — _make_table 주석 참고.
@@ -597,7 +597,7 @@ class CareerWindow(QDialog):
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0,0,0,0)
         # [2026-12-04 ③] 가상 유스 경력(my_youth_history, 조회만)을 프로 경력 사이에 시작 시점 순으로 끼워 보여준다.
         # career_entries는 건드리지 않는다 — 유스 줄은 출전·기록 칸이 모두 "—".
-        import my_youth as _MYV
+        from youth import my_youth as _MYV
         try:
             _y_all = _MYV.career_youth_rows()
         except Exception:
@@ -683,10 +683,8 @@ class CareerWindow(QDialog):
             if e.get("matches", 0) > 0:
                 wdl       = f"{e.get('wins',0)}승{e.get('draws',0)}무{e.get('losses',0)}패"
                 # [2026-07 신설, 신민용 요청] "12위" 대신 "12위/18팀"으로.
-                from game_engine import league_total_teams_by_name
-                _total_teams = league_total_teams_by_name(e.get("league_name", ""))
-                rank_disp = (f"{e.get('team_rank',0)}위/{_total_teams}팀" if _total_teams
-                             else f"{e.get('team_rank',0)}위")
+                from game_engine import league_total_teams_by_name, career_rank_text
+                rank_disp = career_rank_text(e, league_total_teams_by_name(e.get("league_name", "")))
             else:
                 wdl       = "—"
                 rank_disp = "—"
@@ -1664,7 +1662,7 @@ class CareerWindow(QDialog):
         _intl_tab과 완전히 같은 포지션별 extra_cols 패턴을 쓴다."""
         w = QWidget(); lay = QVBoxLayout(w); lay.setContentsMargins(0, 0, 0, 0)
         if not matches:
-            lay.addWidget(QLabel("승강 플레이오프 출전 기록 없음"))
+            lay.addWidget(QLabel("플레이오프 출전 기록 없음"))
             return w
 
         from constants import position_group
@@ -1680,6 +1678,7 @@ class CareerWindow(QDialog):
             extra_cols = ["슈팅", "유효", "기회창출", "드리블"]
         cols = (["연도", "포지션", "우리 팀", "상대", "골", "어시"]
                 + extra_cols + ["평점", "스코어", "결과"])
+        cols.insert(3, "대회")   # [2026-12-22 권역 리그] "MLS컵 1라운드 1차전" 등(그 밖은 승강 PO)
         tbl = self._make_table(len(matches), cols)
         for i, m in enumerate(matches):
             res = m["result"]
@@ -1712,6 +1711,7 @@ class CareerWindow(QDialog):
                     vals[_k] = "—"
                 vals[6 + len(extra_cols)] = _reason_label
                 color = "#888888"
+            vals = [*vals[:3], m.get("competition") or "승강 PO", *vals[3:]]
             for j, v in enumerate(vals):
                 self._set(tbl, i, j, v, color if j == len(vals) - 1 else None)
         lay.addWidget(tbl)

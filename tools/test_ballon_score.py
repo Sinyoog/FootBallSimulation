@@ -23,7 +23,7 @@ import copy
 import random
 import sys
 
-import ballon_award as B
+from awards import ballon_award as B
 from constants import EST_POS_GOAL, EST_POS_ASSIST
 
 FAILS = []

@@ -1005,7 +1005,7 @@ class _FormationCanvas(QWidget):
                              + p.get("season_injury_matches_missed", 0)
                              + p.get("season_suspension_matches_missed", 0))
                 _actual_starter = _total_sn >= 5 and (_played / _total_sn) >= 0.5
-                from team_plan import my_team_lineup as _my_team_lineup
+                from squad.team_plan import my_team_lineup as _my_team_lineup
                 _placed, _me_slot, _forced, _ = _my_team_lineup(team_id, self.formation, p, "start")
                 if _forced and not _actual_starter:
                     _placed, _me_slot, _forced, _ = _my_team_lineup(team_id, self.formation, p, "bench")
@@ -1154,7 +1154,7 @@ class _FormationCanvas(QWidget):
         if full_squad:
             # [⑦-c] 실제 클럽팀 — 통일 스위치가 켜지면 경기 전력과 같은 최적 배치(꺼져 있으면
             # club_fill_slots가 예전 _greedy_fill_slots를 그대로 부른다).
-            from team_plan import club_fill_slots as _club_fill_o
+            from squad.team_plan import club_fill_slots as _club_fill_o
             slot_filled = _club_fill_o(_fill_candidates, slots_only)
         elif _slot_ids and len(_slot_ids) == len(slots_only):
             # [2026-11-13] 국가대표 상대국 — 실제 경기 선발(대회 포메이션 자리 순서, _make_intl_persistent_team).
@@ -1496,8 +1496,8 @@ def _effective_ovr(pl: dict, slot=None):
     if base <= 0:
         return None
     try:
-        import sub_positions as _subp
-        import formation_logic as _fl
+        from squad import sub_positions as _subp
+        from squad import formation_logic as _fl
         _pid = pl.get("id")
         if pl.get("is_me"):
             _sub = _subp.my_sub()
@@ -3634,7 +3634,7 @@ def _row_key(pos):
 # 통째로 딸려 들어와 PyQt6 없는 헤드리스 환경(headless_runner.py 등)을
 # 깨뜨린다 — 그래서 Qt 의존성 없는 formation_logic.py로 옮기고 여기서는
 # 그걸 import해서 쓴다(로직/동작 완전히 동일, 위치만 이동).
-from formation_logic import (_pos_category, _best_slot_for_player, _greedy_fill_slots, formation_row_bands,
+from squad.formation_logic import (_pos_category, _best_slot_for_player, _greedy_fill_slots, formation_row_bands,
                              roster_line_sort_key)
 
 # [2026-08 신설, 신민용 요청: "W/S로 우측 포메이션 기준 위/아래 선수로
@@ -3848,7 +3848,7 @@ class PlayerStatPopup(QDialog):
         # "포지션(부포)"의 값 칸 반반(왼쪽 부포 1·오른쪽 부포 2)으로 — 아래 표 그릴 때 ui.sub_split이 그린다.
         # 부포 2개(SUB_POS_V2) 게임 코드가 없으면 예전처럼 부포 1개(왼쪽만 참).
         try:
-            import sub_positions as _subp
+            from squad import sub_positions as _subp
             from ui import sub_split as _ssplit
             _pid = pl.get("id")
             _is_me = bool(pl.get("is_me") or _pid == _subp.MY_ID)

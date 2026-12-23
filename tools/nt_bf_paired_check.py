@@ -41,8 +41,8 @@ def _open(src_dir):
 
 def _run_pass(database, overrides):
     import constants as C
-    import national_manager as nm
-    import manager_ability
+    from manager import national_manager as nm
+    from manager import manager_ability
     saved = {k: getattr(C, k) for k in overrides}
     for k, v in overrides.items():
         setattr(C, k, v)

@@ -35,8 +35,8 @@ def main():
     database, tmp = _open(src)
     try:
         import constants as C
-        import national_manager as nm
-        import manager_ability
+        from manager import national_manager as nm
+        from manager import manager_ability
         import game_engine as ge
         conn = database.get_conn()
         year = int(ge.get_state().get("current_year"))

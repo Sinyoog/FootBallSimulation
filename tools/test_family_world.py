@@ -52,7 +52,7 @@ def add_son(c, F, root, by, nat, z, u15=None):
 def main():
     c = setup()
     from family import core as F
-    import virtual_youth as VY
+    from youth import virtual_youth as VY
     random.seed(11)
     st0 = random.getstate()
     root = F.ensure_player_root(c, 2000)
@@ -197,7 +197,7 @@ def main():
           f"상위1% 지도자 {p_top:.3f} / 전체 지도자 {p_all:.3f} / 관계자 {p_staff:.3f}")
 
     # W10 유스 감독 진입 — 비선출 신규 자리만 1:1 대체(감독 수·자리·다른 사람 그대로), 연결·지은 이름 이전
-    import youth_coach as YC
+    from youth import youth_coach as YC
     def _snap():
         mg = {r[0]: tuple(r) for r in c.execute("SELECT * FROM managers ORDER BY id")}
         ln = [tuple(r) for r in c.execute("SELECT manager_id, team_id, seat, title, start_year, end_year, origin "
@@ -252,7 +252,7 @@ def main():
           f"26세 → {t1_['id'] if t1_ else None}(={f26}) · 25세만 남으면 {t2_}")
 
     # W14 가문 출신 1군 감독 승격 하한 30세 — 수석 내부 승격·유스 내부 승격·다른 구단 신인 자리 후보에서 제외
-    import assistant_coach as AC
+    from manager import assistant_coach as AC
     my = 2010
     asst = c.execute("""SELECT a.manager_id, a.team_id, a.start_year, m.nationality, COALESCE(m.manager_ability,0)
                         FROM team_assistants a JOIN managers m ON m.id=a.manager_id
@@ -299,7 +299,7 @@ def main():
           or [None])[0]
     c.execute("DELETE FROM family_members")
     F.refresh_explayer_mult(c)
-    import youth_coach as _yc
+    from youth import youth_coach as _yc
     ws0 = [1.0, 2.0]
     check("W11 선출 감독 연결·이름(선수 이름 표)·지휘 재능 가중(가족 없으면 그대로)",
           mult3 == 2.5 and m3b["manager_id"] == mid3 and m3b["career_status"] == "coach" and nm == "셋째감독"

@@ -31,7 +31,7 @@ database.init_db()
 database.reset_game_data()
 import game_engine as ge
 import intl_engine
-import team_plan as tp
+from squad import team_plan as tp
 from match_sim import tactical_engine as te
 if not ge.get_player():
     ge.create_player(name="Headless Dummy", position="CM", sub_role="")

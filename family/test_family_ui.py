@@ -459,7 +459,7 @@ def t18():
 # ── T19 가문 지도자 재능 꼬리(5단계) ─────────────────────────────────────────────────────────────────────
 def t19():
     import random as _r
-    import manager_ability as mab
+    from manager import manager_ability as mab
     from constants import MANAGER_ROOKIE_TALENT_TIERS as TT
     same_state = same_val = n_cmp = 0
     hits = {"genius": 0, "none": 0}
@@ -498,7 +498,7 @@ def t19():
 # ── T20 유스 감독 친정 우선 분기 지휘 재능 배율(2026-12-19 확정) ─────────────────────────────────────────
 def t20():
     import random as _r
-    import youth_coach as YC
+    from youth import youth_coach as YC
     import constants as C
     pool = {"대한민국": [(i, 1980, 60) for i in range(1, 11)]}
     home = {500: {1, 2, 3, 4}}

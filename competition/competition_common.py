@@ -2249,7 +2249,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
     _g2 = None
     if forced is None:
         # [G2] 사용자 감독 팀·구단주 구단 경기 → 체인 엔진(controlled_matches). 대상이 아니면 None.
-        import controlled_matches as _cm
+        from match_sim import controlled_matches as _cm
         _g2_neutral = m["stage"] in cfg.neutral_stages
         _g2_t = _cm.target_team_ids()
         if _g2_t and (m["home_team_id"] in _g2_t or m["away_team_id"] in _g2_t):
@@ -2273,7 +2273,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                 comp={"sc_tournaments": "sc", "domestic_sc_tournaments": "dsc"}.get(cfg.tournament_table, "cl"),
                 tkey=f"{cfg.tournament_table}:{t['id']}", targets=_g2_t, prior=_g2,
                 strength_rule=cont_strength_rule(cfg, t),   # [2026-11] 대회별 전력 가산(D) + 득점 배율
-                match_ctx=__import__("team_plan").match_ctx(
+                match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx(
                     ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
                     m["id"], m.get("tournament_id"), m.get("day")))   # [2026-12-12 B 확장] AI끼리 엔진 경기 로테이션
         if _g2 is not None:
@@ -2290,7 +2290,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                             cont_ai_strength(m["away_team_id"], _pw_f, conn))
             else:
                 _ph, _pa = he["ovr"], ae["ovr"]
-            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
             win_home, pso_score, _pso_res = _so.resolve_club(
                 m["home_team_id"], m["away_team_id"], _ph, _pa, sim=(_g2 or {}).get("sim"),
                 comp=cfg.match_table, neutral=(m["stage"] in cfg.neutral_stages), conn=conn)
@@ -2309,7 +2309,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
             h_str, a_str = he["ovr"], ae["ovr"]
             outcome = match_outcome(h_str, a_str, neutral=_neutral, h_mgr=_hm, a_mgr=_am)
         if outcome == "draw" and is_ko and _leg == 0:
-            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
+            from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — AI 경기는 고정 주전 11명
             win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
                                                              comp=cfg.match_table, neutral=_neutral, conn=conn)
             pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -2318,7 +2318,7 @@ def sim_ai_match(cfg, t, m, my_played=False, conn=None, reason="injury", batch=N
                    else _gen_score(outcome, h_str - a_str, top=(h_str, a_str)))
         if _leg == 2 and needs_decider(2, hs, as_, _agg):
             # [2026-11-13] 2차전 합산 동점 → 승부차기(AI 확률표 경로는 예전 단판처럼 연장 구간 없이 바로)
-            import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
+            from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별)
             win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_str, a_str,
                                                              comp=cfg.match_table, neutral=_neutral, conn=conn)
             pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -3006,7 +3006,7 @@ def sim_my_match_as_ai(cfg, week, p, get_my_match_fn, reason="injury", day=None)
                             extra_time=(m["stage"] != "league" and _leg != 1),
                             agg_home=_agg[0], agg_away=_agg[1],
                             strength_rule=cont_strength_rule(cfg, t),   # + 득점 배율(정의부 주석)
-                            match_ctx=__import__("team_plan").match_ctx(
+                            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx(
                                 ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
                                 m["id"], m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B] 로테이션
     _forced = (_cs["home_score"], _cs["away_score"]) if _cs is not None else None
@@ -3014,7 +3014,7 @@ def sim_my_match_as_ai(cfg, week, p, get_my_match_fn, reason="injury", day=None)
     from game_engine import update_player, _calc_manager_rel
     update_player(manager_relation=_calc_manager_rel(p, 0, "", played=False, not_played_penalty=2))
     # [2026-10 신민용 요청] 내가 결장한 이 경기도 경기 상세를 볼 수 있게 — 체인 엔진 기록(나 없음)을 관전 기록으로 저장.
-    import controlled_matches as _cm_abs
+    from match_sim import controlled_matches as _cm_abs
     _kind = {"유로파리그": "europa", "컨퍼런스리그": "conference", "슈퍼컵": "supercup"}.get(cfg.award_prefix, "cup")
     finalize_ties(cfg, t)   # [2026-11-13] 2차전이면 합산·진출팀 기록
     _cm_abs.save_absent_match(_cs, m["home_team_id"], m["away_team_id"], info.get("is_home"),
@@ -3067,7 +3067,7 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
     if _susp_field == "cl_suspension":
         # [2026-10 대회별 카드 규칙] 유로파·컨퍼런스도 UEFA 클럽 대회 공통 규정(63조와 같은 구조).
         try:
-            import card_rules as _cr
+            from competition import card_rules as _cr
             _cr.prepare_club_europe_match(p, f"{cfg.tournament_table}:{t['id']}", m.get("stage"))
         except Exception as _cre:
             print("card_rules 클럽 대항전 경기 준비 오류(예전 규칙으로):", _cre)
@@ -3143,7 +3143,7 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
             agg_home=_agg[0], agg_away=_agg[1],
             me=_chain_me_spec(p, is_home, _my_status),
             strength_rule=cont_strength_rule(cfg, t),   # [2026-11 전력 기준 통일] + 득점 배율
-            match_ctx=__import__("team_plan").match_ctx(
+            match_ctx=__import__("squad.team_plan", fromlist=["team_plan"]).match_ctx(
                 ("super_cup" if cfg.match_table == "sc_matches" else "cont"), m["stage"], cfg.match_table,
                 m["id"], m.get("tournament_id"), m.get("day") or day))   # [2026-12-11 B] 로테이션
         _chain = sim
@@ -3168,7 +3168,7 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
     _pso_res = None
     is_ko = (m["stage"] != "league")
     if is_ko and needs_decider(_leg, hs, as_, _agg):   # [2026-11-13] 2차전은 합산 동점일 때
-        import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
+        from competition import shootout as _so   # [2026-12-01] 승부차기 공통 시스템(킥별) — 종료 시점 그라운드 선수(나 포함)
         win_home, pso_score, _pso_res = _so.resolve_club(m["home_team_id"], m["away_team_id"], h_ovr, a_ovr,
                                                          sim=_chain, comp=cfg.match_table, neutral=_neutral_stage)
         pso_winner = m["home_team_id"] if win_home else m["away_team_id"]
@@ -3308,7 +3308,7 @@ def simulate_my_match(cfg, week, p, get_my_match_fn, day=None):
     away_disp = f"{ae['flag']}{ae['team_name']}({ae.get('country','?')})"
     pso = {"won": pso_winner == my_tid, "score": pso_score} if pso_winner else None
     if pso and _pso_res:   # [2026-12-01] 킥별 기록(경기 상세)
-        import shootout as _so
+        from competition import shootout as _so
         pso.update(_so.detail(_pso_res))
     detail_id = _save_match_detail(
         p, week, comp_name, is_home, home_disp, away_disp,

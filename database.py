@@ -350,7 +350,7 @@ def _ddl(cols):
 def _club_goal_migrations():
     """[2026-11 구단 목표 2단계] 시즌 시작 목표 산정 근거 칸·대륙대회 목표 표·기존 평가 입력 칸(club_goals.py)."""
     try:
-        import club_goals
+        from club import club_goals
         return club_goals.club_goal_migrations()
     except Exception:
         return []
@@ -359,7 +359,7 @@ def _club_goal_migrations():
 def _nat_eval_migrations():
     """[2026-11 국가대표 평가 v2] 예선 목표 표(national_eval.py)."""
     try:
-        import national_eval
+        from manager import national_eval
         return national_eval.migrations()
     except Exception:
         return []
@@ -368,7 +368,7 @@ def _nat_eval_migrations():
 def _real_stats_migrations():
     """[2026-10 신설] 내 경기 AI 선수 실측 기록 표(real_stats)."""
     try:
-        import real_stats
+        from match_sim import real_stats
         return real_stats.migrations()
     except Exception:
         return []
@@ -377,7 +377,7 @@ def _real_stats_migrations():
 def _card_rule_migrations():
     """[2026-10 대회별 카드 규칙] 국가대표 대회 묶음별 카드 카운터 컬럼(card_rules.NEW_FAMILIES)."""
     try:
-        import card_rules
+        from competition import card_rules
         return card_rules.migrations()
     except Exception:
         return []
@@ -692,6 +692,8 @@ def _apss_bump():
 # 상위 11명 평균 OVR" 집계(manager_ability.team_ovr_map)를 4번 다시 계산하던 것을 재사용할 때, 그 사이
 # 선수 표가 바뀌었는지 알아내는 용도다. 표 이름 부분일치(ai_players_retired 등 포함)로 넉넉히 올린다 —
 # 더 자주 다시 계산할 뿐 결과는 같다. 감시는 재사용 값이 있는 동안에만 켜진다.
+# [2026-12-22 성능] 국가대표 은퇴 표(ai_nt_career) 쓰기에도 올린다 — 국가 전력(get_country_best_xi_ovr)이 은퇴자를 빼고
+# 세기 때문이다. 래퍼를 안 거치는 생 연결(cursor.connection)로 ai_players를 고치는 곳은 _aip_bump()를 직접 부른다.
 _AIP_GEN = 0
 _AIP_WATCH = False
 
@@ -710,8 +712,38 @@ def _aip_bump():
     _AIP_WATCH = False
 
 
+# [2026-12-22 성능] 시즌 역할 표(hist.ai_player_position_history) "쓰기 세대" — ai_lifecycle._load_role_index 재사용용.
+# 이 표는 기록 쓰기 스레드가 뒤에서 채우므로 진행 스레드의 SQL만 봐서는 바뀐 것을 알 수 없다. 그래서 세 가지를 함께 본다:
+#   ① 큐에 넣은 기록 작업 번호(_history_seq_counter)  ② 그 작업이 전부 저장까지 끝났는지  ③ 진행 스레드가 직접 쓴 횟수.
+# 저장이 하나라도 안 끝났으면 None — 호출부는 재사용도 저장도 하지 않고 예전처럼 매번 읽는다.
+_ROLE_TBL_GEN = 0
+_ROLE_TBL_WATCH = False
+
+
+def role_table_state():
+    global _ROLE_TBL_WATCH
+    _ROLE_TBL_WATCH = True
+    with _history_seq_lock:
+        seq = _history_seq_counter
+    with _history_metrics_lock:
+        done = _history_last_completed_seq
+    if _history_worker_dead or done < seq:
+        return None
+    return seq, _ROLE_TBL_GEN
+
+
+def role_table_unwatch():
+    global _ROLE_TBL_WATCH
+    _ROLE_TBL_WATCH = False
+
+
 def _maybe_invalidate_sql_caches(sql):
-    if _AIP_WATCH and isinstance(sql, str) and "ai_players" in sql:
+    global _ROLE_TBL_GEN
+    if _ROLE_TBL_WATCH and isinstance(sql, str) and "ai_player_position_history" in sql:
+        _hr = sql.lstrip()[:1]
+        if _hr in _SQL_WRITE_HEADS or _hr in ("C", "c", "A", "a"):
+            _ROLE_TBL_GEN += 1
+    if _AIP_WATCH and isinstance(sql, str) and ("ai_players" in sql or "ai_nt_career" in sql):
         _hp = sql.lstrip()[:1]
         if _hp in _SQL_WRITE_HEADS or _hp in ("C", "c", "A", "a"):     # 쓰기·표 구조 변경
             _aip_bump()
@@ -778,6 +810,22 @@ def _retry_sqlite_op(fn, *args, **kwargs):
     raise last_err
 
 
+_STEP_STATE_SQL = "UPDATE season_state SET step_mode=?"
+
+
+def _step_state_same(cur, sql, args=()):
+    """하루씩 진행 상태(season_state의 step_mode …)를 지금 값 그대로 다시 쓰려는 문장인가."""
+    try:
+        cols = [p.split("=")[0].strip() for p in sql[len("UPDATE season_state SET "):].split(" WHERE ")[0].split(",")]
+        if not sql.endswith(" WHERE id=1") or len(cols) != len(args):
+            return False
+        r = _retry_sqlite_op(object.__getattribute__(cur, "_real").execute,
+                             f"SELECT {','.join(cols)} FROM season_state WHERE id=1").fetchone()
+        return r is not None and all(type(x) is type(y) and x == y for x, y in zip(tuple(r), args))
+    except (sqlite3.Error, ValueError):
+        return False
+
+
 class _PooledCursor:
     """sqlite3.Cursor 래퍼 — execute류에 재시도 방어를 건다.
     conn.cursor()가 이 래퍼를 반환해야 위 방어가 실제로 적용된다
@@ -788,6 +836,8 @@ class _PooledCursor:
     def execute(self, *a, **kw):
         if a:
             _maybe_invalidate_sql_caches(a[0])
+            if a[0].startswith(_STEP_STATE_SQL) and _step_state_same(self, *a):
+                return self         # [2026-12-22] 화면을 열 때마다 같은 값을 다시 쓰던 것 — 쓰지 않아야 "안 바뀐 세이브"를 안다
         _retry_sqlite_op(object.__getattribute__(self, "_real").execute, *a, **kw)
         return self
     def executemany(self, *a, **kw):
@@ -1482,7 +1532,7 @@ def _migrate_national_managers():
     init_db 순서에 끼워 넣기만 한다(클럽 쪽 _migrate_managers와 같은 위치).
     감독 표가 없는 구세이브에서도 조용히 넘어간다."""
     try:
-        import national_manager
+        from manager import national_manager
         return national_manager.seed_national_managers()
     except Exception as e:
         print(f"[MIGRATE] 대표팀 감독 시드 건너뜀: {e}")
@@ -1508,7 +1558,7 @@ def _migrate_national_manager_ability_v2():
         c = conn.cursor()
         if c.execute("SELECT value FROM meta WHERE key='mgr_nat_ability_v2'").fetchone():
             return 0
-        import manager_ability as _mab
+        from manager import manager_ability as _mab
         from constants import (national_job_level, get_country_grade,
                                MANAGER_ABILITY_MIN, MANAGER_ABILITY_MAX)
         rows = c.execute(
@@ -1683,7 +1733,7 @@ def _migrate_assistants():
     변환)에 끼지 않는다."""
     conn = get_conn()
     try:
-        import assistant_coach
+        from manager import assistant_coach
         if not assistant_coach.enabled():
             return 0
         r = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
@@ -1703,7 +1753,7 @@ def _migrate_youth_coaches():
     유스 감독. 이미 유스 재임 기록이 있으면 아무것도 안 한다. _migrate_assistants 바로 뒤."""
     conn = get_conn()
     try:
-        import youth_coach
+        from youth import youth_coach
         if not youth_coach.enabled():
             return 0
         r = conn.execute("SELECT current_year FROM season_state WHERE id=1").fetchone()
@@ -1749,7 +1799,7 @@ def _migrate_manager_abilities():
     다시 뽑지 않는다. 두 번째 실행부터는 대상이 0명이라 공짜다."""
     conn = get_conn()
     try:
-        import manager_ability
+        from manager import manager_ability
         n = manager_ability.assign_missing_manager_abilities(conn, verbose=True)
         conn.commit()
         return n
@@ -2209,9 +2259,10 @@ def record_my_player_ovr_snapshot(year, ovr):
 
 
 def get_conn():
-    global _pool_conn
+    global _pool_conn, _pool_gen
     if _pool_conn is None:
         _pool_conn = _PooledConn(_new_raw_conn())
+        _pool_gen += 1
     return _pool_conn
 
 def reset_conn_pool():
@@ -2233,21 +2284,197 @@ def _clear_load_caches():
     invalidate_intl_apps_cache()   # [2026-09] intl_squad 합계 캐시(새 DB/초기화 시 반드시 버린다)
     invalidate_military_cache()    # [2026-10] 군팀 id 캐시(team_id가 새 판에서 재사용되므로 반드시 버린다)
     try:
-        import league_live as _ll_cc
+        from competition import league_live as _ll_cc
         _ll_cc.clear_cache()       # [2026-12-01] 주별 득점자 비중 캐시(팀 id가 세이브마다 다르다)
         _ll_cc.AI_BATCH_DONE[0] = None   # [2026-12] 이 주 AI 리그 처리 완료 표시도 세이브마다 새로
     except Exception:
         pass
     try:
-        import manager_salary as _msal_ld
+        from manager import manager_salary as _msal_ld
         _msal_ld.clear_cache()     # [2026-10 감독 연봉] 리그 기준값 캐시(league_id가 판마다 재사용된다)
     except Exception:
         pass
     try:
-        import sub_positions as _subp_ld
+        from squad import sub_positions as _subp_ld
         _subp_ld.clear()           # [2026-10 주포·부포] 부포 캐시(다른 세이브를 읽으면 다시 읽는다)
     except Exception:
         pass
+
+
+# ─── 안 바뀐 세이브 알아보기 · 기록 DB와의 짝 표시 ──────────────────
+# [2026-12-22 신설, 신민용 승인: "50년쯤 되면 껐다 켜는데 너무 오래 걸린다"] 두 가지를 필요할 때만 한다.
+#   ① 저장 — 마지막으로 디스크에 쓴 뒤 본 DB가 바뀐 적이 없으면 다시 쓰지 않는다. 판단은 SQLite가 세는 값으로 한다(_main_mark):
+#      total_changes(이 연결이 고친 행 수 — 값이 같은 UPDATE·기록 DB 쓰기까지 센다) · schema_version(표 구조) · data_version(다른
+#      연결의 쓰기) · 연결 세대. 하나라도 다르거나 트랜잭션이 열려 있으면 "바뀜"이다 — 틀리는 방향은 늘 "한 번 더 저장"뿐이다.
+#   ② 켤 때 미래 기록 검사(_repair_future_hist_data) — 연도로 찾을 수 없는 표를 통째로 읽어 해가 쌓일수록 느리다. 정상 종료할 때
+#      본 DB(meta 'hist_link')와 기록 DB(hist.save_link)에 같은 무작위 짝 표시를 남기고, 켤 때 둘이 같으면 그 표들만 건너뛴다.
+#      켜자마자 기록 DB 쪽 표시를 지우므로, 게임 도중 꺼지면(정전·강제 종료) 표시가 없어 예전처럼 전부 검사한다. 세이브 파일
+#      하나만 옛것으로 바꿔 놓아도 짝이 달라 전부 검사한다.
+_pool_gen = 0
+_clean_mark = None           # 디스크 파일과 내용이 같을 때의 _main_mark()
+_disk_link = None            # (디스크 본 DB에 적힌 짝 표시, 그 파일의 저장 순번)
+
+
+def _main_mark():
+    """본 DB가 바뀌었는지 비교할 표시. 커밋 안 된 변경이 있으면 None(= 바뀐 것으로 본다)."""
+    if not USE_MEMORY_DB:
+        return None
+    conn = get_conn()
+    real = object.__getattribute__(conn, "_real")
+    with _pool_lock:
+        n = real.total_changes
+        if real.in_transaction:
+            return None
+        return (_pool_gen, n, real.execute("PRAGMA main.schema_version").fetchone()[0],
+                real.execute("PRAGMA main.data_version").fetchone()[0])
+
+
+def main_changed():
+    """마지막으로 디스크에서 읽거나 디스크에 쓴 뒤 본 DB가 바뀌었나. 모르면 True."""
+    return _clean_mark is None or _main_mark() != _clean_mark
+
+
+def _read_link(conn, sql):
+    try:
+        r = conn.execute(sql).fetchone()
+        return r[0] if r and r[0] else None
+    except sqlite3.Error:
+        return None
+
+
+def _hist_pages(conn):
+    """기록 DB가 지금 쓰는 페이지 수(즉시 읽힌다). 짝 표시를 남기지 않는 예전 코드로 시즌을 넘긴 뒤 꺼진 경우를 알아본다."""
+    return (conn.execute("PRAGMA hist.page_count").fetchone()[0]
+            - conn.execute("PRAGMA hist.freelist_count").fetchone()[0])
+
+
+def save_session():
+    """창을 닫을 때의 마지막 저장 — 진행 중인 자동저장과 기록 큐를 마저 비운 뒤, 바뀐 것이 있을 때만 본 DB를 쓴다.
+    반환: 썼으면 True, 바뀐 것이 없어 건너뛰었으면 False. 기록 저장이 실패한 상태면 예외(본 DB가 기록보다 앞서지 않게)."""
+    global _disk_link
+    if not USE_MEMORY_DB:
+        return False
+    # 커밋을 빠뜨린 변경이 남아 있으면 먼저 커밋한다 — 열어 둔 채로는 메모리 DB 백업이 잠금이 풀리기를 끝없이 기다려
+    # 창이 닫히지 않는다(예전 코드도 같았다). 게임 중이라면 다음 커밋 때 함께 확정됐을 변경이다.
+    conn = get_conn()
+    if object.__getattribute__(conn, "_real").in_transaction:
+        conn.commit()
+    wait_for_pending_flush()
+    history_drain()
+    # 짝 표시는 그것을 적은 파일에서만 유효하다 — 그 뒤 자동저장이 있었으면 새 표시로 다시 쓴다
+    linked = _disk_link is not None and _disk_link[1] == _save_written_seq
+    if linked and not main_changed():
+        return False
+    link = None
+    if _main_mark() is not None:             # 열린 트랜잭션이 있으면 예전처럼 저장만
+        link = os.urandom(8).hex()
+        conn = get_conn()
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('hist_link', ?)", (link,))
+        conn.commit()
+    flush_to_disk(final=True)
+    _disk_link = (link, _save_written_seq) if link else None
+    return True
+
+
+def end_session():
+    """프로그램이 정말 끝날 때 한 번(main.py) — 아직이면 저장하고, 기록 DB에 짝 표시를 남긴다(위 주석 ②)."""
+    if not USE_MEMORY_DB:
+        return
+    save_session()
+    if _disk_link is None or _disk_link[1] != _save_written_seq or main_changed():
+        return
+    conn = get_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS hist.save_link(id INTEGER PRIMARY KEY, link TEXT)")
+    conn.execute("INSERT OR REPLACE INTO hist.save_link(id, link) VALUES(1, ?)", (_disk_link[0] + ":0000000000",))
+    conn.commit()
+    conn.execute("UPDATE hist.save_link SET link=? WHERE id=1", (f"{_disk_link[0]}:{_hist_pages(conn):010d}",))
+    conn.commit()
+
+
+# ─── 켜기 전 세이브 확인 ───────────────────────────────────────────
+# [2026-12-23 신설, 신민용 승인] 망가진 세이브를 조용히 새로 만들지 않는다. 예전엔 game.db가 0바이트면 새 세계를 만들어 덮어썼고, 기록
+# 파일이 없으면 빈 기록으로 시작했다. main.py가 DB를 열기 전에 부르며, 읽기 전용이라 어떤 파일도 고치지 않는다.
+# game.db가 아예 없는 것은 정상이다(첫 실행·일부러 지우고 새로 시작). 파일 중간만 깨진 것은 여기서 못 찾는다(전체를 읽어야 안다).
+def _open_ro(path):
+    from pathlib import Path
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
+
+
+def _file_problem(path):
+    """SQLite 파일 머리와 길이만 보고 문제를 찾는다(파일 크기와 상관없이 즉시). 괜찮으면 None."""
+    size = os.path.getsize(path)
+    if size == 0:
+        return "파일이 비어 있습니다(0바이트)."
+    with open(path, "rb") as f:
+        h = f.read(100)
+    if len(h) < 100 or h[:16] != b"SQLite format 3\x00":
+        return "파일 앞부분이 손상됐습니다."
+    page = int.from_bytes(h[16:18], "big")
+    page = 65536 if page == 1 else page
+    wal = path + "-wal"
+    if (h[24:28] == h[92:96] and size < int.from_bytes(h[28:32], "big") * page
+            and not (os.path.exists(wal) and os.path.getsize(wal))):
+        return "파일이 중간에서 잘렸습니다."
+    return None
+
+
+def check_save():
+    """켜도 되는 세이브인가 — 문제가 있으면 (파일 경로, 이유), 없으면 None. 잠긴 기록 파일은 history_locked()가 따로 본다."""
+    if not os.path.exists(DB_PATH):
+        return None
+    hist = _history_db_path()
+    path = DB_PATH
+    try:
+        why = _file_problem(path)
+        if why:
+            return path, why
+        conn = _open_ro(path)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            meta = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('seeded', 'history_db_split_v1')")
+                        .fetchall()) if "meta" in tables else {}
+        finally:
+            conn.close()
+        if "seeded" not in meta:
+            return path, "세이브 내용이 없습니다(게임 세계 정보를 찾을 수 없음)."
+        path = hist
+        if not os.path.exists(hist):        # 기록을 따로 떼기 전의 아주 옛 세이브는 없는 게 정상 — 켤 때 옮겨 만든다
+            return (hist, "기록 파일이 없습니다.") if meta.get("history_db_split_v1") == "1" else None
+        why = _file_problem(hist)
+        if why:
+            return hist, why
+        conn = _open_ro(hist)
+        try:
+            conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.OperationalError as e:
+        if "locked" in str(e) or "busy" in str(e):
+            return None                     # 기다려 볼 문제 — history_locked()
+        return path, f"파일을 열 수 없습니다({e})."
+    except sqlite3.DatabaseError as e:
+        return path, f"파일이 손상됐습니다({e})."
+    except OSError as e:
+        return path, f"파일을 읽을 수 없습니다({e})."
+    return None
+
+
+def history_locked():
+    """다른 프로그램(덜 꺼진 게임 등)이 기록 파일을 쓰는 중인가. 쓰기 권한만 잡아 보고 바로 놓는다 — 내용은 안 바뀐다."""
+    path = _history_db_path()
+    if not os.path.exists(DB_PATH) or not os.path.exists(path):
+        return False
+    conn = None
+    try:
+        conn = sqlite3.connect(path, timeout=0.2, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("ROLLBACK")
+        return False
+    except sqlite3.OperationalError as e:
+        return "locked" in str(e) or "busy" in str(e)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def load_from_disk() -> bool:
@@ -2259,6 +2486,8 @@ def load_from_disk() -> bool:
     _clear_load_caches()
     _apss_bump()        # [2026-11 성능] 다른 세이브를 읽으면 기록 DB 내용이 통째로 바뀐다 — 재사용 값 폐기
     _aip_bump()
+    global _clean_mark, _disk_link
+    _clean_mark = _disk_link = None
     if not USE_MEMORY_DB or not os.path.exists(DB_PATH):
         return False
     _ensure_mem_anchor()
@@ -2266,7 +2495,16 @@ def load_from_disk() -> bool:
     try:
         dst_pooled = get_conn()
         dst_real = object.__getattribute__(dst_pooled, "_real")
+        # [2026-12-22] 정상 종료한 짝인지 보고(위 '짝 표시' 주석), 이제부터 기록 DB가 바뀔 수 있으니 표시를 지운다
+        link = _read_link(src, "SELECT value FROM meta WHERE key='hist_link'")
+        hlink = _read_link(dst_real, "SELECT link FROM hist.save_link WHERE id=1")
+        paired = link is not None and hlink is not None and hlink == f"{link}:{_hist_pages(dst_real):010d}"
+        if hlink:
+            dst_pooled.execute("DELETE FROM hist.save_link")
+            dst_pooled.commit()
         src.backup(dst_real)   # game.db → 인메모리로 전체 복사
+        _clean_mark = _main_mark()
+        _disk_link = (link, _save_written_seq) if link else None
         # [2026-09 신설, 신민용 리포트: "발롱도르가 아직 안 끝난 시즌의
         # 트로피(챔스 우승 등)를 이미 알고 있다 — season_state는 51주차인데
         # season_individual_awards엔 그 해 30명이 이미 계산돼 있다"] main
@@ -2288,7 +2526,7 @@ def load_from_disk() -> bool:
         # — 근본 수정(hist를 스냅샷 대상에 포함시키는 것)은 저장 구조
         # 자체를 바꿔야 해서 더 큰 작업이므로, 이번엔 로드 시점 자가 복구로
         # 대응한다.
-        _repair_future_hist_data(dst_pooled)
+        _repair_future_hist_data(dst_pooled, paired)
         return True
     finally:
         src.close()
@@ -2360,16 +2598,24 @@ _RECORD_LEDGER_SOURCES = ("ai_player_season_stats", "ai_player_season_stats_by_c
 
 
 def _record_ledger_mark_dirty():
-    import record_ledger
+    from records import record_ledger
     record_ledger.mark_dirty()
 
 
-def _repair_future_hist_data(conn):
+# 기본키가 (선수, 연도) 순서라 연도로 찾으려면 표를 통째로 읽는 표 — 본 DB와 짝이 맞는 정상 종료 세이브면 검사를 건너뛴다.
+_HIST_FULL_SCAN_TABLES = frozenset({
+    "ai_player_season_stats", "ai_player_season_stats_by_comp", "ai_player_ovr_history",
+    "ai_player_position_history", "ai_player_position_history_half",
+})
+
+
+def _repair_future_hist_data(conn, paired=False):
     """load_from_disk() 직후(=main이 막 복원된 시점) 매번 호출된다. main의
     season_state.current_year보다 같거나 큰 연도의 hist 기록은 main 기준
     "아직 시작도 안 했거나 진행 중이라 완결 처리가 안 됐어야 할" 연도이므로
     존재 자체가 모순이다 — 이 함수가 그런 행을 전부 지워 main/hist를 같은
     시점으로 되맞춘다(위 load_from_disk() 주석의 시나리오 참고).
+    paired: 정상 종료로 두 파일의 시점이 같다고 확인됨 — 통째로 읽어야 하는 표(_HIST_FULL_SCAN_TABLES)는 건너뛴다.
     season_state가 아직 없는 완전 신규 세이브(첫 실행)에서는 조용히 스킵."""
     try:
         row = conn.execute("SELECT current_year, current_day, current_week FROM season_state WHERE id=1").fetchone()
@@ -2406,6 +2652,8 @@ def _repair_future_hist_data(conn):
     except sqlite3.OperationalError:
         _oly_done = []   # 올림픽 이전 세이브 — 예전 규칙 그대로
     for tbl in _HIST_YEAR_TABLES_FOR_REPAIR:
+        if paired and tbl in _HIST_FULL_SCAN_TABLES:
+            continue
         if tbl == "season_individual_awards" and _oly_done:
             try:
                 _ph = ",".join("?" * len(_oly_done))
@@ -2563,8 +2811,9 @@ def flush_to_disk(final=False):
     # _flush_to_disk_via_memory_copy 주석). 이 경로는 "지금 상태"를 읽어 바로 쓰므로 순번을 여기서 받는다.
     with _disk_write_lock:
         _seq = _next_save_seq()
+        _mark = _main_mark()                 # 읽기 시작 전의 표시 — 그 뒤 바뀐 것은 다음에 "바뀜"으로 잡힌다
         _flush_to_disk_locked(final)
-        _mark_save_written(_seq)
+        _mark_save_written(_seq, _mark)
 
 
 def _flush_to_disk_locked(final):
@@ -2635,11 +2884,12 @@ def _next_save_seq():
         return _save_seq
 
 
-def _mark_save_written(seq):
-    global _save_written_seq
+def _mark_save_written(seq, mark=None):
+    global _save_written_seq, _clean_mark
     with _save_seq_lock:
         if seq > _save_written_seq:
             _save_written_seq = seq
+            _clean_mark = mark
 
 
 def _flush_to_disk_via_memory_copy():
@@ -2650,6 +2900,7 @@ def _flush_to_disk_via_memory_copy():
     snap = sqlite3.connect(":memory:", timeout=30, check_same_thread=False)
     try:
         seq = _next_save_seq()
+        mark = _main_mark()
         src = sqlite3.connect(_MEM_URI, uri=True, timeout=30)
         try:
             src.backup(snap, sleep=0.005)      # ① 한 번에 통째로(메모리 → 메모리)
@@ -2667,7 +2918,7 @@ def _flush_to_disk_via_memory_copy():
             finally:
                 dst.close()
             _retry_on_windows_lock(os.replace, tmp_path, DB_PATH)
-            _mark_save_written(seq)
+            _mark_save_written(seq, mark)
     finally:
         snap.close()
 
@@ -2868,7 +3119,7 @@ HISTORY_BG_WAIT_STATS = {"waits": 0, "seconds": 0.0, "callers": [], "main_join_d
 
 def _history_bg_factory(kind):
     if kind == "record_ledger":
-        import record_ledger
+        from records import record_ledger
         return record_ledger.bg_job
     raise ValueError(f"알 수 없는 뒤쪽 기록 작업: {kind!r}")
 
@@ -3449,7 +3700,7 @@ def init_db(load=True):
         matches INTEGER, goals INTEGER, assists INTEGER, rating REAL,
         PRIMARY KEY(player_id, year, competition)) WITHOUT ROWID""")
     # [2026-11-22 신설, 신민용 승인] 기록 화면 전용 통산 장부(record_ledger.py 머리 주석) — 게임 로직은 읽지 않는다.
-    import record_ledger as _rl_schema
+    from records import record_ledger as _rl_schema
     _rl_schema.create_schema(c)
 
     # [2026-09 신설, 신민용 요청: "발롱도르 등 개인상도 AI 선수들끼리(그리고
@@ -3873,10 +4124,10 @@ def init_db(load=True):
         ovr REAL, grp TEXT, pot INTEGER, alive INTEGER DEFAULT 1,
         is_my INTEGER DEFAULT 0, continent TEXT DEFAULT '')""")
     # [2026-12-01] 승부차기 선수별 통산(shootout.py — 커리어·세계 기록실)
-    import shootout as _so_schema
+    from competition import shootout as _so_schema
     _so_schema.create_schema(c)
     # [2026-12-01] 내 리그 실시간 득점·도움(league_live.py — 리그 순위표 옆 순위, 시즌 기록 일치)
-    import league_live as _ll_schema
+    from competition import league_live as _ll_schema
     _ll_schema.create_schema(c)
     c.execute(f"""CREATE TABLE IF NOT EXISTS intl_matches(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4167,6 +4418,8 @@ def init_db(load=True):
     # [2026-12-13 신설 — 카라바오컵 최종 설계 5번] 리그 경기 날짜 조정 기록(원래 날짜 보존 — ±3일은 원래 날짜 기준)
     from competition.competition_common import init_league_shift_table
     init_league_shift_table(c)
+    from competition.league_regions import ensure_tables as _lg_region_tables   # [2026-12-22 권역 리그] 권역·MLS컵 플레이오프 표
+    _lg_region_tables(c)
     # [2026-09 신설] 국내 슈퍼컵(domestic_super_cup_engine) — 대륙 슈퍼컵
     # (sc_*)과 별개로, 그 나라 1부 리그 우승팀 vs 국내컵 우승팀(단판,
     # 4주차)이 붙는 대회. 토너먼트가 아니라 매년 1경기뿐이라 sc_*보다
@@ -4341,7 +4594,7 @@ def init_db(load=True):
     c.execute("""CREATE INDEX IF NOT EXISTS idx_team_asst_manager
                  ON team_assistants(manager_id, start_year)""")
     # [2026-12-18 유스 감독 1단계] 유스 감독 재임·자리 구조(youth_coach.ensure_tables — 정의는 그 파일 한 곳).
-    import youth_coach as _yc_schema
+    from youth import youth_coach as _yc_schema
     _yc_schema.ensure_tables(c)
     # [2026-09 신설 — ③-d] 대표팀 감독 재임 이력 + 목표 스냅샷.
     # 정의는 파일 상단 _NAT_MGR_COLS / _NAT_OBJ_COLS 한 곳에만 있다.
@@ -4377,11 +4630,11 @@ def init_db(load=True):
         bench_json TEXT DEFAULT '[]')""")
     # [2026-10 신설 — 구단 구매 기본 세팅] 구단 소유·구단 예산·예산 기록(club_owner.py 머리 주석).
     # team_id 재사용 함정 때문에 reset_game_data 삭제 목록에도 같이 넣었다.
-    import club_owner as _club_owner
+    from club import club_owner as _club_owner
     _club_owner.create_tables(c)
     # [G2 — 2026-10] 사용자 감독 팀·구단주 구단 경기의 관전 기록(controlled_matches.py 머리 주석).
     # match_details(내 경기 전용)와 분리 — 새 게임 삭제 목록에도 넣었다.
-    import controlled_matches as _cm
+    from match_sim import controlled_matches as _cm
     _cm.create_tables(c)
     # 마이그레이션: 컬럼 추가
     for migration in [
@@ -5089,6 +5342,7 @@ def init_db(load=True):
         # PO도 집계할 수 있게 한다.
         "ALTER TABLE po_matches ADD COLUMN my_absence_reason TEXT DEFAULT NULL",
         "ALTER TABLE po_matches ADD COLUMN my_yellow_cards INTEGER DEFAULT 0",
+        "ALTER TABLE po_history ADD COLUMN competition TEXT DEFAULT ''",   # [2026-12-22 권역 리그] "MLS컵 1라운드" 등(빈칸 = 승강 PO)
         # [2026-08 신설, 신민용 설계 확정: "컵대회 본선은 실제 참가 가능
         # 팀 수 기준으로 통일한다"] 예전엔 "합류할 티어가 다 떨어진 시점에
         # 마침 몇 팀이 남아있는가"로 표준 강수(8/16/32/64강)가 정해졌다 —
@@ -5578,6 +5832,9 @@ def init_db(load=True):
         "ALTER TABLE my_player ADD COLUMN loan_wish_denial_streak INTEGER DEFAULT 0",
         "ALTER TABLE my_player ADD COLUMN loan_frustration_year INTEGER DEFAULT 0",
         "ALTER TABLE my_player ADD COLUMN club_loan_push_last INTEGER DEFAULT 0",
+        # [2026-12-22 버그수정] 22주에 정한 겨울 임대 후보의 연도(my_loan._club_push_check, MY_LOAN_TWO_STEP) — 이 칸이 없어
+        # 22주 기록이 오류로 끝나고, 25주 재평가는 후보가 없다고 보고 늘 그냥 지나가 상반기 임대 추진이 한 번도 안 됐다.
+        "ALTER TABLE my_player ADD COLUMN club_loan_candidate INTEGER DEFAULT 0",
         # [2026-10 신설, 신민용 확정] 임대추진 ON/OFF 토글(판매추진 토글과 같은 "알림만 숨김"
         # 방식) — OFF면 구단 임대 제안은 그대로 만들어지되 창 없이 자동 거부된다.
         "ALTER TABLE my_player ADD COLUMN allow_club_loan_push INTEGER DEFAULT 1",
@@ -5589,6 +5846,8 @@ def init_db(load=True):
         # {대회}_matches.my_started = 그 경기에 선발로 나갔으면 1, 교체 출전·결장이면 0.
         # DEFAULT 없음(NULL) — 이 컬럼이 생기기 전 기록은 "선발 수를 모름"이라 화면에서 선발 표기를 뺀다.
         "ALTER TABLE career_entries ADD COLUMN league_starts INTEGER",
+        # [2026-12-22 권역 리그] 미국 1부 등에서 뛴 줄의 팀 순위 글자("동부 7위/15팀"). team_rank(전체 순위)는 판정용으로 그대로.
+        "ALTER TABLE career_entries ADD COLUMN rank_label TEXT DEFAULT ''",
         "ALTER TABLE cup_matches ADD COLUMN my_started INTEGER",
         "ALTER TABLE cl_matches ADD COLUMN my_started INTEGER",
         "ALTER TABLE el_matches ADD COLUMN my_started INTEGER",
@@ -5700,7 +5959,7 @@ def init_db(load=True):
         except sqlite3.OperationalError: pass
     # [2026-10 이적생 기록 분리] 실측 표에 팀 칸 추가(예전 모양이면 행 보존한 채 옮김, 멱등)
     try:
-        import real_stats as _rs_up
+        from match_sim import real_stats as _rs_up
         _rs_up.upgrade(conn)
     except Exception as _e_up:
         print(f"[real_stats] upgrade 실패(건너뜀): {_e_up}")
@@ -5890,7 +6149,7 @@ def init_db(load=True):
     for _tbl in ("my_player", "season_state"):
         try:
             c.execute(f"""UPDATE {_tbl} SET current_day = (current_week - 1) * 7 + 1
-                          WHERE current_day IS NULL OR current_day <= 1""")
+                          WHERE (current_day IS NULL OR current_day <= 1) AND current_day IS NOT (current_week - 1) * 7 + 1""")
         except Exception:
             pass
     # season_state.current_day가 방금 바뀌었을 수 있으므로 get_state() 캐시를
@@ -5914,7 +6173,7 @@ def init_db(load=True):
     # [2026-10 신설 — 주포·부포, sub_positions.py] 부포 표(main). 현재 상태 데이터라 ai_players와
     # 같이 오토세이브·롤백돼야 해서 hist가 아니라 main에 둔다. 새 게임 때 reset_game_data가 비운다.
     try:
-        import sub_positions as _subp
+        from squad import sub_positions as _subp
         _subp.ensure_table(c)
         _subp.clear()
         # [2026-11-25 SUB_POS_V2] 켜져 있을 때만 새 표를 만들고, 처음이면 예전 부포를 옮긴 뒤(부포 1) 생성 판정이
@@ -6000,8 +6259,8 @@ def init_db(load=True):
         # [2026-10] 은퇴 선수 목록은 최고 OVR(peak_ovr) 순 — 위와 같은 이유로 id까지.
         "CREATE INDEX IF NOT EXISTS idx_ai_players_retired_peak_id ON ai_players_retired(peak_ovr DESC, id)",
         # [2026-10 성능] 선수 검색의 "LEFT JOIN countries nc ON nc.name = p.nationality"가
-        # 은퇴/국가대표 조합에서 행마다 국가 표를 훑었다(자동 인덱스를 못 만드는 계획일 때).
-        "CREATE INDEX IF NOT EXISTS idx_countries_name ON countries(name)",
+        # 은퇴/국가대표 조합에서 행마다 국가 표를 훑었다(자동 인덱스를 못 만드는 계획일 때). → 그때 넣은 idx_countries_name은
+        # 아래에서 지운다. [2026-12-22] 켤 때마다 만들었다 지우던 것을 만들지 않게 함(안 바뀐 세이브인데 바뀐 것으로 보였다).
         # [2026-09 신설, 성능 감사 5위] career_years 필터용. 이 필터를 단독
         # 으로 걸었을 때 전수 스캔 대신 범위 스캔으로 끝나게 한다.
         "CREATE INDEX IF NOT EXISTS idx_ai_players_career_years ON ai_players(career_years)",
@@ -6307,7 +6566,7 @@ def init_db(load=True):
     _backfill_affiliate_callup_logs_v1()  # [2026-10] 산하팀→모팀 1군 콜업 누락 이적기록 1회 보정
     # [2026-11-22] 기록 화면 통산 장부 — 무효(장부 없는 세이브·불러오기 복구로 시즌 기록이 지워짐)면 다시 만든다.
     try:
-        import record_ledger as _rl_init
+        from records import record_ledger as _rl_init
         _rl_init.ensure_valid(get_conn())
     except Exception as _rl_e:
         print("[RECORD-LEDGER] 장부 점검 실패(기록 화면만 영향):", _rl_e)
@@ -8397,7 +8656,7 @@ def seed_initial_data(progress_cb=None, skip_ai_regen=False):
     # leagues.py 원본 tier와 100% 일치하는 상태이기 때문.
     _stage("산하팀 분류 적용", 1)
     try:
-        from affiliate_classify import apply_classification
+        from youth.affiliate_classify import apply_classification
         apply_classification(c)
     except Exception as _e:
         print(f"[산하팀 분류 적용 오류] {_e}")
@@ -8451,7 +8710,7 @@ def _fix_affiliate_start_tiers(c):
     if not getattr(_C_aff, "AFFILIATE_LADDER_RULES", False):
         return
     try:
-        import affiliate_tiers
+        from youth import affiliate_tiers
         _n = affiliate_tiers.fix_start_tiers(c)
         if _n:
             print(f"[산하팀 부수 순서] 시작 월드 위반 {_n}건 맞교환으로 정리")
@@ -8798,7 +9057,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     # 목록에 걸려 그대로 크래시났다. 지우기 전에 먼저 만들어서(없으면
     # CREATE, 있으면 그대로) DELETE가 항상 안전하게 돌도록 한다.
     try:
-        from power_ranking import ensure_power_ranking_tables
+        from records.power_ranking import ensure_power_ranking_tables
         ensure_power_ranking_tables(conn)
     except Exception:
         pass
@@ -8832,6 +9091,9 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "my_youth_history",   # [2026-12-04 ③] 내 선수 가상 유스 기록
               # [2026-12-19 가문 시스템] 가문 구성원·임신·사건·키(family/core.py) — 새 게임 create_player가 뿌리를 다시 만든다.
               "family_members", "family_pregnancies", "family_events", "family_meta",
+              # [2026-12-22 버그수정, 신민용 승인] 나라별 가문 지도자 자리 기록(연도 키) — 이전 판보다 늦은 연도로 새 게임을
+              # 시작하면 3년 묶음 계산에 이전 판 기록이 섞일 수 있어 같이 비운다.
+              "family_coach_quota",
               "nat_retirement_log",
               "game_log","match_results","match_results_archive","match_details",
               "season_state","qual_results","offer_refused",
@@ -8885,6 +9147,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "lower_cup_tournaments","lower_cup_entries","lower_cup_matches","lower_cup_history",
               # [2026-12-12 신설] 카라바오컵 — 위 주석의 "새 대회 표 추가 깜빡함" 재발 방지로 만들 때 같이 넣는다.
               "carabao_tournaments","carabao_entries","carabao_matches","carabao_history",
+              "league_team_regions", "league_playoffs",   # [2026-12-22 권역 리그] league_id·team_id 재사용 함정 동일
               "league_day_shifts",   # [2026-12-13] 리그 경기 날짜 조정 기록(5번) — 같은 이유로 만들 때 같이 넣는다
               # [2026-09 신설] 국내 슈퍼컵(domestic_super_cup_engine) — 위
               # lower_cup_*에서 이미 한 번 재발했던 "새 대회 표를 이 목록에
@@ -8914,6 +9177,9 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "club_ownership", "club_budget", "club_budget_log",
               # [2026-12-19] 구단 이름 바꾸기·대표 구단 — team_id 재사용 함정 동일(새 판에 바꾼 이름이 남지 않게).
               "team_custom_names", "club_owner_featured",
+              "club_manager_orders",       # [2026-12-22] 구단주 감독 교체 기록·예약 — 같은 함정
+              "club_staff_contracts", "club_staff_pay", "club_staff_payroll",   # [2026-12-22] 소유 구단 코치 계약·연봉 장부
+              "club_staff_talks", "club_staff_codes",   # [2026-12-22] 후보 협상 상태·맡아 둔 MG 번호
               "spectator_match_details",   # [G2] 관전 기록
               # [2026-09 — ③-d] 대표팀 감독 재임 이력과 목표 스냅샷도 같은
               # 이유로 지운다. country_id/tournament_id 역시 새 게임에서
@@ -9075,12 +9341,12 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         c.execute(f"DELETE FROM {t}")
     # [2026-11-25 SUB_POS_V2] 새 부포 표·생성 판정 완료 표·변환 표시도 비운다(표가 없으면 무동작 — V2를 켠 적 없는 세이브).
     try:
-        import sub_positions as _subp_v2r
+        from squad import sub_positions as _subp_v2r
         _subp_v2r.reset_v2(c)
     except Exception:
         pass
     # [2026-11-22] 기록 화면 통산 장부 — player_id·team_id가 새 판에서 재사용되므로 비우고, 빈 장부를 유효로 표시한다.
-    import record_ledger as _rl_reset
+    from records import record_ledger as _rl_reset
     _rl_reset.reset_empty(c)
     # [2026-10 신설] U-23 올림픽 전용 표 — tournament_id·player_id가 새 게임에서 재사용되므로
     # 반드시 비운다(이 목록의 "새 표 추가를 깜빡함" 재발 방지). 꺼져 있으면 표 자체가 없다.
@@ -9157,12 +9423,12 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         except sqlite3.OperationalError:
             pass
     try:
-        import controlled_matches as _cm_rst
+        from match_sim import controlled_matches as _cm_rst
         _cm_rst._COVER_CACHE.clear()   # [2026-10 A안] 참가 대회 캐시 — 대회 id가 새 판에서 재사용된다
     except Exception:
         pass
     try:
-        import sub_positions as _subp_rst
+        from squad import sub_positions as _subp_rst
         _subp_rst.clear()          # [2026-10 주포·부포] 메모리 캐시도 같이 비운다
     except Exception:
         pass
@@ -9181,7 +9447,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     # 판에서 계산된 목표("우승 도전" 등)가 새 게임 첫 시즌의 감독 경질
     # 판정 기준으로 그대로 쓰인다.
     c.execute("UPDATE teams SET club_ambition=''")
-    import virtual_youth as _vy_rst
+    from youth import virtual_youth as _vy_rst
     _vy_rst.drop_world(c)   # [2026-11-22 1단계] 이전 판 가상 팀·선수 정리(새 월드 생성이 다시 만든다)
     _reset_teams_to_league_data(c)
     _fix_affiliate_start_tiers(c)   # [2026-10-31 유스팀 작업 A] 원본 배치의 부수 순서 위반 정리(선수 생성 전)
@@ -9211,7 +9477,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
         c.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('military_log_year_v2', '1')")   # 새 게임은 고친 규약으로 기록됨
     if not skip_ai_regen:
         try:
-            import squad_depth as _sd_rst     # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 새 월드의 빈 후보 자리
+            from squad import squad_depth as _sd_rst     # [2026-12-18 신민용 확정] 자리마다 후보 최소 1명 — 새 월드의 빈 후보 자리
             print(f"[DEPTH] 새 월드 {_sd_rst.repair(c, get_game_start_year(), new_only=True)}")
         except Exception as _sde:
             print(f"[선수단 깊이] 새 월드 보정 실패(계속 진행): {_sde}")
@@ -9264,7 +9530,7 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     # [2026-10 감독 연봉] 새 월드 시작 계약(클럽·대표팀)의 연봉 기록 — 리그 기준값 캐시는 이전 판
     # league_id를 들고 있을 수 있으므로 먼저 비운다. 기록 전용이라 실패해도 진행한다.
     try:
-        import manager_salary as _msal
+        from manager import manager_salary as _msal
         _msal.clear_cache()
         _msal.reconcile()
     except Exception as _e:
@@ -10256,7 +10522,7 @@ def rescale_ai_player_to_target_ovr(player_id, target_ovr, conn=None, user_initi
         _potential_params = (new_potential_ovr,) if new_potential_ovr is not None else ()
         # [2026-12 신설] 바뀌기 직전 선수 행을 남긴다(league_live 소급 기록의 경기 당시 능력치 복원용 — 기록만, 난수 없음)
         try:
-            import league_live as _ll_log
+            from competition import league_live as _ll_log
             _ll_log.stat_change_log(conn, player_id)
         except Exception:
             pass
@@ -10305,6 +10571,7 @@ def _refresh_stat_snapshot_now(conn, player_id):
 
 def rescale_teams_to_target_ovr_batch(jobs, conn=None):
     """rescale_team_to_target_ovr을 여러 팀에 대해 한 번에 처리하는 배치 버전.
+    [2026-12-22] 승강 PO 경로는 conn에 생 연결을 넘긴다(래퍼의 쓰기 감시를 안 거친다) — 아래에서 _aip_bump()를 직접 부른다.
 
     [최적화 배경] 승강제 시즌 전환 시 이동한 팀 수만큼(리그 수가 많은 세이브에선
     실측 1,000팀 이상) rescale_team_to_target_ovr이 팀마다 개별
@@ -10329,6 +10596,7 @@ def rescale_teams_to_target_ovr_batch(jobs, conn=None):
     [2026-10] rescale_team_to_target_ovr과 동일 — 승격(+델타)으로 오른 선수는
     potential_ovr = max(기존, 새 OVR). peak_ovr은 건드리지 않는다(그 함수 docstring 참고).
     """
+    _aip_bump()
     if not jobs:
         return {}
     from ai_lifecycle import _AI_PEAK_END
@@ -10466,6 +10734,8 @@ def update_club_strength_after_season(season: int, year: int, conn=None):
                 return (-pts, -gd)
 
             ranked = sorted(teams_in_league, key=_key)
+            from competition.league_regions import champion_first as _lg_champ_first   # [2026-12-22 권역 리그]
+            ranked = _lg_champ_first(league_id, ranked, lambda r: r["team_id"], season=season, conn=conn)
             for idx, r in enumerate(ranked, start=1):
                 delta = club_strength_delta_for_rank(idx, n)
                 old = cur_strength.get(r["team_id"], 0.0)
@@ -10654,13 +10924,16 @@ def sync_countries():
     # [최적화] 국가마다 SELECT 1회씩(존재 확인) 날리던 것을 없애고,
     # 기존 국가명→id를 1회 SELECT로 미리 읽어 메모리에서 분기.
     # UPDATE/INSERT 묶음은 각각 executemany()로 일괄 처리 — 결과는 기존과 동일.
-    existing = {r["name"]: r["id"] for r in c.execute("SELECT id, name FROM countries").fetchall()}
+    rows = c.execute("SELECT id, name, flag, continent, language, fifa_rank, grade FROM countries").fetchall()
+    existing = {r["name"]: r["id"] for r in rows}
+    same = {tuple(r)[2:] + (r["id"],) for r in rows}      # [2026-12-22] 값이 그대로인 나라는 다시 쓰지 않는다(안 바뀐 세이브 판단)
     to_update = []
     to_insert = []
     for (name, flag, cont, lang, rank) in COUNTRY_DATA:
         grade = _country_grade_for(name, rank)
         if name in existing:
-            to_update.append((flag, cont, lang, rank, grade, existing[name]))
+            if (flag, cont, lang, rank, grade, existing[name]) not in same:
+                to_update.append((flag, cont, lang, rank, grade, existing[name]))
         else:
             to_insert.append((name, flag, cont, lang, rank, grade))
     if to_update:
@@ -11039,13 +11312,13 @@ _ALL_COUNTRIES_BY_RANK = []  # [2026-07 신설] 대륙 무관 전세계 (나라�
 
 
 def _VY_and_not_vt(conn, alias="t."):
-    import virtual_youth as _vy
+    from youth import virtual_youth as _vy
     return _vy.and_not_vt(conn, alias)
 
 
 def _VY_nt_join():
     """[2026-11-22 1단계] 국대 후보 조회의 팀→리그→나라 조인(virtual_youth.nt_join — 가상 유스 포함 여부는 그쪽이 판정)."""
-    import virtual_youth as _vy
+    from youth import virtual_youth as _vy
     return _vy.nt_join()
 
 
@@ -11874,7 +12147,7 @@ def intl_breakout_slot_count(country, floor, conn=None):
     try:
         _vy_sql = ""
         try:
-            import virtual_youth as _VY_bo
+            from youth import virtual_youth as _VY_bo
             _vy_sql = _VY_bo.and_not_vp(conn, "team_id")
         except Exception:
             _vy_sql = ""
@@ -12030,7 +12303,7 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
             # 2명 이상이면 그 칸 최저, 아니면 비측면 최저(채택된 측면 분류, intl_engine.intl_my_join_drops).
             from intl_engine import intl_my_join_drops, intl_side_recheck_after_join
             try:
-                import sub_positions as _sp_me
+                from squad import sub_positions as _sp_me
                 _my_sub = _sp_me.my_sub()
             except Exception:
                 _my_sub = None
@@ -12918,7 +13191,7 @@ def _sub_v2_grant(c):
     """[2026-11-25 SUB_POS_V2] 주발 백필과 같은 자리(새 선수가 생기는 모든 경로가 거치는 곳)에서 생성 부포도 판정한다
     — 주발이 정해진 뒤라야 발 규칙을 지킬 수 있다. V2가 꺼져 있으면 아무것도 안 한다(sub_positions.grant_innate_now)."""
     try:
-        import sub_positions as _sp_g
+        from squad import sub_positions as _sp_g
         if _sp_g.v2():
             _sp_g.grant_innate_now(c, "feet")
     except Exception as _e:
@@ -13095,9 +13368,9 @@ def _build_squad_positions_ruled(grade=None, tier=None, formation=None, youth=Fa
     총원 난수(22~25명 팀의 randint)는 _build_squad_positions와 같은 자리에서 한 번만 쓴다.
     [2026-11-21 클럽 선수단 운영 개편] CLUB_LEDGER_MODE가 "world"·"full"이면 후보 = 공통 수요 장부 목표표
     (포메이션, C안 인원 T) − 선발(club_ledger.bench_positions, T − 11명, 난수 없음). 선발 11명은 그대로."""
-    import squad_targets as _sqt
+    from squad import squad_targets as _sqt
     f = _sqt._formation(formation)
-    import club_ledger as _cl
+    from squad import club_ledger as _cl
     if _cl.world_on():
         starters, _bench_old = _ruled_squad_plan(f, TEAM_STARTER_COUNT + 11)
         T = _cl.target_size(grade, tier, youth)
@@ -13130,8 +13403,8 @@ def _gen_alt_formations(formation, n, tendency):
     hit = _GEN_ALTS_CACHE.get(key)
     if hit is not None:
         return hit
-    import squad_targets as _sqt
-    import formation_logic as _fl
+    from squad import squad_targets as _sqt
+    from squad import formation_logic as _fl
     tgt = _sqt.position_targets(formation, n)
     roster = []
     for p in _sqt.TARGET_POSITIONS:
@@ -13155,7 +13428,7 @@ def _build_squad_positions_by_formation(grade=None, tier=None, formation=None, t
     · [2026-10-30 2차] 목표표에 대체 포메이션 대비 인원을 넣는다(squad_targets.team_targets —
       필수 대비 포지션 1명은 GK 다음에 확정(난수 미소비), 나머지는 같은 85/15 추첨)."""
     import constants as _Cw
-    import squad_targets as _sqt
+    from squad import squad_targets as _sqt
     f = _sqt._formation(formation)
     starters = [_FORMATION_SLOT_TO_REGISTERED.get(s, s) for s in _FORMATION_SLOTS_FOR_SEED[f]]
     if (tier == 1 and grade in ("A", "S", "SS")) or (tier == 2 and grade in ("S", "SS")):
@@ -13871,7 +14144,7 @@ def _star_formation_calibration():
     if _STAR_FORMATION_CALIB is not None:
         return _STAR_FORMATION_CALIB
     from constants import FORMATION_SLOTS as _FS, star_position_weight
-    import squad_targets as _sqt
+    from squad import squad_targets as _sqt
     tw = float(sum(TACTIC_TENDENCY_WEIGHTS))
     fnames = list(_WORLDGEN_FORMATIONS)   # [2026-11-24] 월드 생성 추첨과 같은 목록(재추첨 전용 포메이션 제외)
     pf = {}
@@ -14991,7 +15264,9 @@ def _generate_team_players(c, team, team_strength, league_used: set = None, name
                 # 으로 무너진다. 적어도 자기 설계 목표까지는 클 수 있게
                 # 바닥을 걸어준다 — 성인(26세 이상)은 _adult_target_ovr이
                 # 곧 지금 target이라 기존과 사실상 동일하다.
-                potential_ovr = max(ovr, int(round(_adult_target_ovr)),
+                # [2026-12-22 버그수정, 신민용 승인] 목표가 100을 넘는 최상위 스타 슬롯에서 잠재력 101~102가 나오던 것을
+                # 100까지로 막는다(정상적인 100은 허용). 현재 OVR·난수 순서는 그대로 — 아래 두 번째 생성 분기도 같다.
+                potential_ovr = max(ovr, min(100, int(round(_adult_target_ovr))),
                                     roll_potential_ovr(_team_growth_cap, "elite" if idx in _wc_capped_slots else star_kind_by_slot[idx]))
                 # [2026-09 재배치] nationality는 이제 루프 맨 위에서 이미
                 # 정해져 있다(_is_foreign_slot 정의부 주석 참고) — 여기서
@@ -15080,7 +15355,7 @@ def _generate_team_players(c, team, team_strength, league_used: set = None, name
         # 모순을 막는다(어린 선수는 나이 스케일링으로 ovr이 이미 낮아서
         # 이 클램프가 거의 안 걸린다 — 주로 성인 선수에서만 의미 있음).
         # [2026-09] 위 스타 슬롯 분기와 동일 — _adult_target_ovr 바닥.
-        potential_ovr = max(ovr, int(round(_adult_target_ovr)),
+        potential_ovr = max(ovr, min(100, int(round(_adult_target_ovr))),
                             roll_potential_ovr(_team_growth_cap, "elite" if idx in _wc_capped_slots else star_kind_by_slot.get(idx)))
         # [2026-09 재배치] nationality는 루프 맨 위에서 이미 정해져 있다
         # (_is_foreign_slot 정의부 주석 참고) — 그대로 재사용.
