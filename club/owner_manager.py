@@ -16,6 +16,12 @@
     이후 시즌분만.
   · [2026-12-22] 후보는 구단 전력 ±10인 사람만(5명이 안 되면 ±15, 그래도 모자라면 있는 만큼 — fit_only). 가족도 같은 기준이고, 유스
     감독부터 경력을 쌓아야 한다(B군 3시즌 · 1군 5시즌과 30세 — owner_talks.FAMILY_MIN_SEASONS).
+    [2026-12-24] 가족은 구단보다 능력이 높아도 나오고(낮은 쪽 제한은 그대로), 전력 60 이하 구단은 경력을 안 본다(FAMILY_FREE_POWER).
+  · [2026-12-23 신민용 확정] 창설 준비 중 구단(founding)은 후보가 다르다(_founding_pool) — 참가할 리그의 실제 평균 전력 ±10 안에서
+    하부 경험 7(무직, 최근 자리가 이 자리와 비슷하거나 낮음) · 상위 경험 5(무직, 더 높음) · 다른 구단 현직 수석코치 5(같은 나라, 감독을
+    원함) · 신인 3. 무직은 자국인 먼저, 모자라면 있는 만큼만. 가족·우리 수석 승격은 이와 별도로 예전 규칙대로. 현직 감독·대표팀 감독·은퇴를
+    앞둔 선수는 나오지 않는다. 현직 수석코치는 보상금이 없고, 즉시 부임이면 원래 구단 재임을 바로 닫고 연말 부임이면 그때까지 남는다 — 빈
+    수석 자리는 연말 수석 시장(assistant_coach.offseason_pass)이 채운다.
   · [2026-12-22 3-1단계] 수석코치는 감독 사단이다 — 감독과 함께 떠나며 수석의 남은 계약 위약금도 합산한다. 잔류를 원하는 수석은
     구단이 허용하면 남고(수석 위약금 없음), 승격 후보는 감독을 원하는 수석만. 새 수석은 감독과 같이 정해진다. 수석의 뜻·
     후임 고르기·연봉·유스 감독 교체는 owner_staff.py.
@@ -66,13 +72,16 @@ CONTRACT_YEARS = (1, 5)
 ROOKIE_CANDIDATES = 3
 FREE_LIMIT = 30
 PLAYER_LIMIT = 40                    # 은퇴를 앞둔 선수는 OVR 높은 순으로 이만큼만 보여준다
-SOURCE_KO = {"family": "가족", "club": "현직", "nation": "대표팀", "free": "무직", "rookie": "신인", "assistant": "수석 승격", "player": "은퇴 예정"}      # 보여줄 순서
+SOURCE_KO = {"family": "가족", "club": "현직", "nation": "대표팀", "low": "하부 경험", "high": "상위 경험", "coach": "현직 수석",
+             "free": "무직", "rookie": "신인", "assistant": "수석 승격", "player": "은퇴 예정"}      # 보여줄 순서
 # [2026-12-23 신민용 확정] 다른 구단 현직 감독 — 44~52주에 연락해 다음 해 1주차 부임. 지금 자리보다 이만큼 높은 자리만(감독 시장의
 # 이직 기준 constants.MANAGER_MOVE_MIN_GAIN과 같은 +8), 자국인·자국 리그 3명 + 해외 2명까지.
 CLUB_WEEKS, CLUB_HOME, CLUB_LIMIT = (44, 52), 3, 5
 # [2026-12-23 신민용 확정] 국가대표 감독 — 같은 시기·계약·+8 기준에 최대 2명. 클럽으로 옮길 마음이 있을 확률은 감독 시장이 클럽↔대표팀
 # 전환에 곱하는 배율(constants.MANAGER_KIND_SWITCH_MULT 0.45) 그대로이고, 협상에 응할 확률에도 같은 배율을 곱한다.
 NATION_LIMIT = 2
+FOUNDING_PICKS = {"low": 7, "high": 5, "coach": 5}      # + 신인 ROOKIE_CANDIDATES명 = 20명
+SAME_LEVEL = 4.0                        # 최근 자리가 이 자리보다 이만큼 넘게 높으면 "상위 경험"(옆 부수와의 차이는 5 이상)
 AWAY = ("club", "nation")               # 지금 다른 자리에 있는 후보 — 보상금을 내고 연말까지 그 자리에 둔다
 
 
@@ -206,7 +215,7 @@ def severance(team_id, conn=None, at_end=False):
 def _team_info(conn, team_id):
     from constants import get_country_league_grade, manager_job_level
     from data.prestige_clubs import prestige_level
-    r = conn.execute("""SELECT t.name, cn.name, l.tier FROM teams t JOIN leagues l ON l.id=t.league_id
+    r = conn.execute("""SELECT t.name, cn.name, l.tier FROM teams t JOIN leagues l ON l.id=COALESCE(t.league_id, t.join_league_id)
                         JOIN countries cn ON cn.id=l.country_id WHERE t.id=?""", (team_id,)).fetchone()
     if not r:
         return None
@@ -224,14 +233,21 @@ PERF = []                    # 후보를 읽는 데 걸린 시간 [(부분, 초)
 FIT_GAPS, FIT_ENOUGH = (10, 15), 5
 
 
-def fit_only(cands, center):
-    """수준에 맞는 후보만 — 가족도 같은 기준."""
+def fit_only(cands, center, fam=()):
+    """수준에 맞는 후보만. 가족(구분이 "family"이거나 managers.id가 fam에 있는 사람)은 능력이 center보다 높아도 남긴다
+    [2026-12-24 신민용 확정] — 몇 명이 맞는지 세는 것은 예전 그대로라 다른 후보는 바뀌지 않는다."""
     got = []
     for gap in FIT_GAPS:
         got = [x for x in cands if abs(float(x["ability"] or 0) - center) <= gap]
         if len(got) >= FIT_ENOUGH:
             break
-    return got
+    keep = {id(x) for x in got}
+    return [x for x in cands if id(x) in keep or over_family(x, center, fam)]
+
+
+def over_family(x, center, fam=()):
+    """능력이 자리보다 높은 가족 후보인가 — 높은 쪽 제한은 가족에게만 없다."""
+    return float(x["ability"] or 0) > center and (x["source"] == "family" or (x["key"] in fam and x["cand"].startswith("mgr:")))
 
 
 class _Lap:
@@ -268,10 +284,14 @@ def briefs(conn, ids, year):
 
 
 def _team_ovr(conn, team_id):
-    """상위 11명 평균 OVR — manager_ability.team_ovr_map의 이 팀 값과 같다. 선수가 없으면 None."""
+    """상위 11명 평균 OVR — manager_ability.team_ovr_map의 이 팀 값과 같다. 창설 준비 중(선수 없음)이면 참가할 리그의 평균, 그 밖에 선수가
+    없으면 None."""
     r = conn.execute("SELECT AVG(ovr) FROM (SELECT ovr FROM ai_players WHERE team_id=? ORDER BY ovr DESC LIMIT 11)",
                      (team_id,)).fetchone()
-    return float(r[0]) if r and r[0] is not None else None
+    if r and r[0] is not None:
+        return float(r[0])
+    from founding.club_founding import league_ovr
+    return league_ovr(team_id, conn)
 
 
 def _rookie_req(conn, team_id, level, year):
@@ -461,10 +481,19 @@ def _rookies(conn, team_id, info, year):
     return out
 
 
-def _too_early(conn, mid, team_id):
+def _ids(ids):
+    """SQL IN (...)에 넣을 번호 목록 — 비어 있으면 아무도 안 걸리는 값."""
+    return ",".join(str(int(i)) for i in sorted(ids)) or "-1"
+
+
+def _too_early(conn, mid, team_id, waive=True):
     """가족 지도자가 이 팀 감독이 되기엔 이른가(나이·지도자 경력 — owner_talks.family_barred). 가족이 아니면 False."""
+    from club import owner_staff as OS
     from club import owner_talks as OT
-    return OT.family_barred(conn, mid, _family_role(conn, team_id), _now(conn))
+    if mid not in OT.family_ids(conn)[1]:
+        return False
+    clk = _now(conn)
+    return OT.family_barred(conn, mid, _family_role(conn, team_id), clk, OS._team_req(conn, team_id, clk[0]) if waive else None)
 
 
 def _family_role(conn, team_id):
@@ -542,12 +571,13 @@ def _club_managers(conn, team_id, clk, info, power):
     gone, fam = set(hired_away(conn)), OT.family_ids(conn)[1]
     gsy = int(get_game_start_year() or 0)
     rng = random.Random(zlib.crc32(f"owner_club:{get_world_salt()}:{team_id}:{year}".encode("utf-8")))
-    luck, pool = rng.getrandbits(32), []
+    luck, pool, over, late = rng.getrandbits(32), [], set(), set()
     for r in conn.execute(
-            """SELECT m.id, tm.team_id, m.nationality, COALESCE(m.manager_ability,0), m.contract_until, tm.start_year, m.birth_year, tm.id
+            f"""SELECT m.id, tm.team_id, m.nationality, COALESCE(m.manager_ability,0), m.contract_until, tm.start_year, m.birth_year, tm.id
                FROM managers m JOIN team_managers tm ON tm.manager_id=m.id AND tm.end_year IS NULL AND COALESCE(tm.job_kind,'club')='club'
                WHERE m.retired=0 AND m.status='club' AND COALESCE(m.is_user,0)=0 AND m.contract_until BETWEEN ? AND ?
-                 AND ABS(COALESCE(m.manager_ability,0)-?)<=? ORDER BY m.id""", (year, year + 1, power, FIT_GAPS[-1])).fetchall():
+                 AND (ABS(COALESCE(m.manager_ability,0)-?)<=? OR (m.manager_ability>? AND m.id IN ({_ids(fam)}))) ORDER BY m.id""",
+            (year, year + 1, power, FIT_GAPS[-1], power)).fetchall():
         mid, tid = int(r[0]), int(r[1])
         if tid in skip or mid in gone or (r[6] and year + 1 - int(r[6]) >= manager_retire_hard_age()):
             continue
@@ -564,7 +594,14 @@ def _club_managers(conn, team_id, clk, info, power):
         w = math.exp(-0.5 * ((r[3] - power) / 8.0) ** 2) * (1.0 if home else max(1e-6, manager_foreign_nat_weight(
             info["country"], r[2] or "", info["level"])))
         u = random.Random(luck ^ (mid * 2654435761 & 0xffffffff)).random()          # 명단이 조금 바뀌어도 남은 사람의 순서는 그대로
+        if mid in fam:
+            if r[3] > power or _too_early(conn, mid, team_id, waive=False):
+                over.add(mid)
+            if _too_early(conn, mid, team_id, waive=False):
+                late.add(mid)
         pool.append((0.0 if mid in fam else -math.log(1.0 - u) / w, mid, tid, cur, int(r[4]), home, abs(r[3] - power)))
+    kin = sorted((x for x in pool if x[1] in over), key=lambda x: x[:2])          # 2026-12-24부터 될 수 있는 가족(능력이 높거나 경력 면제) — 일반 후보를 다 고른 뒤 덧붙인다
+    pool = [x for x in pool if x[6] <= FIT_GAPS[-1] and x[1] not in late]
     near = [x for x in pool if x[6] <= FIT_GAPS[0]]
     pool = sorted(near if len(near) >= FIT_ENOUGH else pool, key=lambda x: x[:2])
     season = conn.execute("SELECT MAX(season) FROM match_results WHERE year=?", (year,)).fetchone()[0]
@@ -584,6 +621,7 @@ def _club_managers(conn, team_id, clk, info, power):
     take([x for x in pool if x[5]], CLUB_HOME)
     take([x for x in pool if not x[5]], CLUB_LIMIT - CLUB_HOME)
     take(pool, CLUB_LIMIT - len(got))
+    take(kin, len(kin))
     tier = {t: conn.execute("SELECT l.tier FROM teams t JOIN leagues l ON l.id=t.league_id WHERE t.id=?", (t,)).fetchone()[0]
             for t in {x[2] for x in got}}
     return [{"id": x[1], "team_id": x[2], "team": x[3]["name"], "country": x[3]["country"], "tier": tier[x[2]], "until": x[4],
@@ -606,13 +644,14 @@ def _nation_managers(conn, team_id, clk, info, power):
         return []
     year, nat = clk[0], manager_nationality_for(info["country"]) or info["country"]
     gone, fam, playing = set(hired_away(conn)), OT.family_ids(conn)[1], NM.tournament_countries(conn, year)
-    luck, pool = zlib.crc32(f"owner_nation:{get_world_salt()}:{team_id}:{year}".encode("utf-8")), []
+    luck, pool, kin = zlib.crc32(f"owner_nation:{get_world_salt()}:{team_id}:{year}".encode("utf-8")), [], []
     for r in conn.execute(
-            """SELECT m.id, n.id, m.nationality, COALESCE(m.manager_ability,0), n.contract_until, m.birth_year, co.name
+            f"""SELECT m.id, n.id, m.nationality, COALESCE(m.manager_ability,0), n.contract_until, m.birth_year, co.name
                FROM national_team_managers n JOIN managers m ON m.id=n.manager_id JOIN countries co ON co.id=n.country_id
                WHERE n.end_year IS NULL AND COALESCE(n.role,'full')='full' AND m.retired=0 AND m.status='nation'
-                 AND COALESCE(m.is_user,0)=0 AND n.contract_until BETWEEN ? AND ? AND ABS(COALESCE(m.manager_ability,0)-?)<=?
-               ORDER BY m.id""", (year, year + 1, power, FIT_GAPS[-1])).fetchall():
+                 AND COALESCE(m.is_user,0)=0 AND n.contract_until BETWEEN ? AND ?
+                 AND (ABS(COALESCE(m.manager_ability,0)-?)<=? OR (m.manager_ability>? AND m.id IN ({_ids(fam)})))
+               ORDER BY m.id""", (year, year + 1, power, FIT_GAPS[-1], power)).fetchall():
         mid = int(r[0])
         level = national_job_level(get_country_grade(r[6]))
         if (mid in gone or r[6] in playing or info["level"] - level < MANAGER_MOVE_MIN_GAIN
@@ -626,13 +665,60 @@ def _nation_managers(conn, team_id, clk, info, power):
         w = math.exp(-0.5 * ((r[3] - power) / 8.0) ** 2) * (1.0 if r[2] == nat else max(1e-6, manager_foreign_nat_weight(
             info["country"], r[2] or "", info["level"])))
         pool.append((0.0 if mid in fam else -math.log(1.0 - g.random()) / w, mid, int(r[1]), r[6], int(r[4]), level, abs(r[3] - power)))
+        if mid in fam:
+            late = _too_early(conn, mid, team_id, waive=False)       # 경력 면제로만 되는 가족 — 다른 후보 자리를 쓰지 않는다
+            if late or r[3] > power:
+                kin.append(pool[-1])
+            if late:
+                pool.pop()
+    pool = [x for x in pool if x[6] <= FIT_GAPS[-1]]
     near = [x for x in pool if x[6] <= FIT_GAPS[0]]
     out = []
-    for _k, mid, link, cn, until, level, _gap in sorted(near if len(near) >= NATION_LIMIT else pool)[:NATION_LIMIT]:
+    got = sorted(near if len(near) >= NATION_LIMIT else pool)[:NATION_LIMIT]
+    for _k, mid, link, cn, until, level, _gap in got + [x for x in sorted(kin) if x not in got]:
         pay, left = NM.current_salary(conn, link), max(0, until - year)
         out.append({"id": mid, "team_id": None, "team": f"{cn} 대표팀", "country": cn, "until": until, "level": level, "salary": pay,
                     "comp": {"manager_id": mid, "until": until, "salary": pay, "weeks": 0, "seasons": left,
                              "fee": fee_amount(pay, 0, left), "in_season": False}})
+    return out
+
+
+def _founding_pool(conn, team_id, year, info, power, free, skip):
+    """창설 준비 중 구단의 무직·현직 수석 후보 — [(구분, managers.id, 비고)]. free: 이 자리를 받아들일 무직 감독, skip: 뺄 사람.
+    구분마다 자국인이 먼저, 그 안에서는 능력이 리그 평균에 가까울수록(외국인은 나라 가중치까지) 잘 뽑힌다. 그해에는 같은 순서."""
+    import math
+    from club import club_owner as CO
+    from club import owner_staff as OS
+    from constants import manager_foreign_nat_weight
+    from database import get_world_salt
+    from military_service import get_military_team_ids, manager_nationality_for
+    nat = manager_nationality_for(info["country"]) or info["country"]
+    luck = zlib.crc32(f"founding_pool:{get_world_salt()}:{team_id}:{year}".encode("utf-8"))
+    rows = [("low" if m["recent_level"] <= info["level"] + SAME_LEVEL else "high", m["id"], m["nationality"] or "", m["ability"], m["note"])
+            for m in free]
+    ban = {int(t) for t in CO.owned_team_ids(conn)} | {int(t) for t in get_military_team_ids(conn) or ()}
+    clk = _now(conn)
+    for mid, tid, ab, tname, cname, tier in conn.execute(
+            """SELECT m.id, a.team_id, COALESCE(m.manager_ability,0), t.name, cn.name, l.tier FROM managers m
+               JOIN team_assistants a ON a.manager_id=m.id AND a.end_year IS NULL AND COALESCE(a.job_kind,'club')='club'
+               JOIN teams t ON t.id=a.team_id JOIN leagues l ON l.id=t.league_id JOIN countries cn ON cn.id=l.country_id
+               WHERE m.retired=0 AND m.status='assistant' AND COALESCE(m.is_user,0)=0 AND m.nationality=? AND ABS(COALESCE(m.manager_ability,0)-?)<=?
+               ORDER BY m.id""", (nat, power, FIT_GAPS[0])).fetchall():
+        if int(tid) not in ban and int(mid) not in skip and (OS.assistant_wish(conn, int(tid), clk) or {}).get("head"):
+            rows.append(("coach", int(mid), nat, ab, f"{tname}({cname} {tier}부) 수석코치 · 감독을 원함"))
+    wt, order = {}, []
+    for kind, mid, n, ab, note in rows:
+        if mid in skip or abs(ab - power) > FIT_GAPS[0]:
+            continue
+        if n not in wt:
+            wt[n] = 1.0 if n == nat else max(1e-6, manager_foreign_nat_weight(info["country"], n, info["level"]))
+        w = math.exp(-0.5 * ((ab - power) / 8.0) ** 2) * wt[n]
+        order.append((n != nat, -math.log(1.0 - random.Random(luck ^ (mid * 2654435761 & 0xffffffff)).random()) / w, kind, mid, note))
+    left, out = dict(FOUNDING_PICKS), []
+    for _f, _k, kind, mid, note in sorted(order):
+        if left[kind]:
+            left[kind] -= 1
+            out.append((kind, mid, note))
     return out
 
 
@@ -641,12 +727,14 @@ def candidates(team_id, conn=None):
     [{source, key, cand, name, nationality, age, ability, style, note, record, new_id, terms, …}]
       · key: 무직·수석·경력 있는 가족은 managers.id, 신인은 후보 번호, 선수는 선수 id, 경력 없는 가족은 −가족 번호.
       · record: 기록실에서 열 곳(("manager"/"player", id) 또는 None) · terms: 희망 조건과 협상 상태(owner_talks.terms).
-    구단 전력에 맞는 사람만 나온다(fit_only — 어느 구분이든 같은 기준).
+    구단 전력에 맞는 사람만 나온다(fit_only — 어느 구분이든 같은 기준). 창설 준비 중 구단은 하부 경험 · 상위 경험 · 현직 수석 · 신인
+    (_founding_pool — 머리 주석).
     세계는 바꾸지 않는다 — 신인 MG 코드 번호만 표에 맡아 둔다(커밋은 부른 쪽)."""
     from club import owner_records as OR
     from club import owner_staff as OS
     from club import owner_talks as OT
     from constants import MANAGER_KIND_SWITCH_MULT
+    from founding.club_founding import waiting
     conn, own = _with_conn(conn)
     lap = _Lap()
     try:
@@ -657,6 +745,7 @@ def candidates(team_id, conn=None):
             return []
         out = []
         power = OS._team_req(conn, team_id, year)
+        new = int(team_id) in waiting(conn)          # 창설 준비 중
         s = _seat(conn, team_id)
         cur = int(s[1]) if s else None
         career = {}                         # managers.id → (최근 자리 수준, 무직 햇수) — 받아들일 의향 계산용
@@ -665,11 +754,17 @@ def candidates(team_id, conn=None):
             out.append({"source": source, "key": key, "cand": f"mgr:{key}", "new_id": key, "name": b["display_name"],
                         "nationality": b["nationality"], "age": b["age"], "ability": b["ability"], "style": b["style_line"], **kw})
         fam_pl, fam_ids = OT.family_ids(conn)
-        fam = [f for f in OT.family_candidates(conn, _family_role(conn, team_id), clk) if f["manager_id"] != cur]
-        bf = briefs(conn, [f["manager_id"] for f in fam], year)
-        for f in fam:                       # 1군·B군은 지도자 경력이 있는 사람뿐이라 모두 감독 행이 있다
-            add("family", f["manager_id"], dict(bf[f["manager_id"]], ability=f["ability"], display_name=f["name"]), note=f["note"],
-                family=f)
+        fam = [f for f in OT.family_candidates(conn, _family_role(conn, team_id), clk, power) if f["manager_id"] is None or f["manager_id"] != cur]
+        bf = briefs(conn, [f["manager_id"] for f in fam if f["manager_id"]], year)
+        for f in fam:
+            if f["manager_id"]:
+                add("family", f["manager_id"], dict(bf[f["manager_id"]], ability=f["ability"], display_name=f["name"]), note=f["note"],
+                    family=f)
+                continue
+            tag = f"family:{f['fid']}"      # [2026-12-24] 경력 없는 가족(전력 60 이하 구단) — 아직 감독 행이 없다. 번호는 신인 번호를 다 맡은 뒤에
+            out.append({"source": "family", "key": -f["fid"], "cand": tag, "new_id": None, "name": f["name"], "nationality": f["nat"], "age": f["age"], "ability": f["ability"],
+                        "style": _style(OT.family_row(conn, f, team_id, year)), "note": f["note"], "family": f,
+                        "record": ("player", f["player_id"]) if f["player_id"] else None})
         lap("가족")
         rows = [dict(zip(("id", "recent_level", "reputation", "jobless_since", "clubs", "ability"), r)) for r in conn.execute(
             """SELECT id, COALESCE(recent_level,0), COALESCE(reputation,0), jobless_since, COALESCE(clubs_managed,0),
@@ -682,16 +777,24 @@ def candidates(team_id, conn=None):
                 and _accepts(m, info["level"], year)]
         bf = briefs(conn, [m["id"] for m in rows], year)
         for m in rows:
-            add("free", m["id"], bf[m["id"]], note=f"맡은 구단 {m['clubs']}곳"
-                + (f" · 무직 {m['jobless_since']}년~" if m["jobless_since"] else ""))
+            m["note"] = f"맡은 구단 {m['clubs']}곳" + (f" · 무직 {m['jobless_since']}년~" if m["jobless_since"] else "")
+            m["nationality"] = bf[m["id"]]["nationality"]
+        if new:
+            pool = _founding_pool(conn, team_id, year, info, power, rows, set(fam_ids) | {cur})
+            bf.update(briefs(conn, [mid for kind, mid, _n in pool if kind == "coach"], year))
+            pool.sort(key=lambda x: (-bf[x[1]]["ability"], x[1]))          # 구분 안에서는 능력 순
+        else:
+            pool = [("free", m["id"], m["note"]) for m in rows]
+        for kind, mid, note in pool:
+            add(kind, mid, bf[mid], note=note)
         lap("무직")
-        clubs = _club_managers(conn, team_id, clk, info, power)
+        clubs = [] if new else _club_managers(conn, team_id, clk, info, power)
         bf = briefs(conn, [m["id"] for m in clubs], year)
         for m in clubs:
             career[m["id"]] = (m["level"], 0)
             add("club", m["id"], bf[m["id"]], comp=m["comp"], club=m,
                 note=f"{m['team']}({m['country']} {m['tier']}부) 감독 · 계약 ~{m['until']}년")
-        nations = _nation_managers(conn, team_id, clk, info, power)
+        nations = [] if new else _nation_managers(conn, team_id, clk, info, power)
         bf = briefs(conn, [m["id"] for m in nations], year)
         for m in nations:
             career[m["id"]] = (m["level"], 0)
@@ -699,7 +802,7 @@ def candidates(team_id, conn=None):
         lap("현직 감독")
         from military_service import manager_nationality_for
         nat = manager_nationality_for(info["country"]) or info["country"]
-        pls = [p for p in OT.retiring_players(conn, nat, clk) if p["id"] not in fam_pl]
+        pls = [] if new else [p for p in OT.retiring_players(conn, nat, clk) if p["id"] not in fam_pl]
         lap("은퇴 예정 선수")
         rks = _rookies(conn, team_id, info, year)
         req = _rookie_req(conn, team_id, info["level"], year) if pls else None
@@ -719,7 +822,8 @@ def candidates(team_id, conn=None):
             add("assistant", a[0], briefs(conn, [a[0]], year)[a[0]], note="지금 수석코치 · 감독을 원함")
         left = {"free": FREE_LIMIT, "player": PLAYER_LIMIT}          # 능력 순·OVR 순 그대로 앞에서부터
         kept = []
-        for x in [x for x in out if x["source"] in AWAY] + fit_only([x for x in out if x["source"] not in AWAY], power):
+        for x in ([x for x in out if abs(float(x["ability"] or 0) - power) <= FIT_GAPS[0] or over_family(x, power, fam_ids)] if new else
+                  [x for x in out if x["source"] in AWAY] + fit_only([x for x in out if x["source"] not in AWAY], power, fam_ids)):
             if left.get(x["source"], 1) > 0:
                 kept.append(x)
                 left[x["source"]] = left.get(x["source"], 10 ** 9) - 1
@@ -732,6 +836,9 @@ def candidates(team_id, conn=None):
             if x["cand"] in pid_of:
                 x["new_id"] = OT.reserve_id(conn, team_id, "manager", year, x["cand"])
                 x["name"] = names.get(pid_of[x["cand"]]) or OT.code(x["new_id"])
+        for x in out:
+            if x["new_id"] is None:         # 경력 없는 가족 — 신인 번호(희망 연봉이 번호에 묶여 있다)를 밀지 않게 맨 나중에
+                x["new_id"] = OT.reserve_id(conn, team_id, "manager", year, x["cand"])
         lap("이름·추리기")
         recs = OT.manager_records(conn, [x["key"] for x in out if x["cand"].startswith("mgr:")])
         expected = power + ROOKIE_OFFSET
@@ -752,6 +859,15 @@ def candidates(team_id, conn=None):
     finally:
         if own:
             conn.close()
+
+
+def family_notes(team_id, conn, clk, cands, hard=False):
+    """1군·B군 교체 창 — 후보에 없는 가족과 이유(owner_talks.family_notes). 지금 이 팀 감독인 가족은 뺀다."""
+    from club import owner_staff as OS
+    from club import owner_talks as OT
+    s = _seat(conn, team_id)
+    here = [{"source": "family", "key": int(s[1]), "cand": f"mgr:{int(s[1])}"}] if s else []
+    return OT.family_notes(conn, _family_role(conn, team_id), clk, OS._team_req(conn, team_id, clk[0]), list(cands) + here, hard)
 
 
 def _ask_fn(conn, team_id, clk, info, expected):
@@ -875,6 +991,9 @@ def change_manager(team_id, source, key, keep_assistant=False, conn=None):
                 new_id = None if player else int(key)
             new_asst = None
             if now:
+                if source == "coach":           # 다른 구단 현직 수석 — 원래 자리를 바로 비운다(연말 부임이면 수석 시장이 그때 닫는다)
+                    for lk in c.execute("SELECT id FROM team_assistants WHERE manager_id=? AND end_year IS NULL", (new_id,)).fetchall():
+                        OS.close_assistant(c, lk[0], new_id, year - 1, year, "hired_manager")
                 if seat:
                     c.execute("UPDATE team_managers SET end_year=?, end_reason=? WHERE id=?", (year - 1, reason, seat[0]))
                     # recent_level = 방금 떠난 자리 — 연말 평가를 거치지 않고 떠나므로 여기서 적어야 다음 자리의 하한이 맞다
@@ -939,7 +1058,7 @@ def _seat_manager(c, team_id, mid, year, until, level, salary=None):
     from club import owner_staff as OS
     log = ""
     if salary:
-        lid = c.execute("SELECT league_id FROM teams WHERE id=?", (team_id,)).fetchone()[0]
+        lid = c.execute("SELECT COALESCE(league_id, join_league_id) FROM teams WHERE id=?", (team_id,)).fetchone()[0]
         log = f"{year}:{int(salary)}:{lid}" + OS.b_flag(c, team_id)
     c.execute("""INSERT INTO team_managers(team_id, manager_id, start_year, end_year, job_kind, country_id, job_level,
                                            contract_log, salary_log) VALUES(?,?,?,NULL,'club',NULL,?,?,?)""",

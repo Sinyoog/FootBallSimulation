@@ -860,6 +860,25 @@ def career_place_9b(cur, year):
             v_ = dom_cache[(nat_, ovr_)] = [x for x in by_cn.get(nat_, []) if T[x]["lo"] <= ovr_ <= T[x]["hi"]]
         return v_
 
+    alive = {}       # [2026-12-24 성능] (목록, 칸) → 아직 그 칸을 받을 수 있는 팀(순서 그대로)
+
+    def _first(k_, lst, cell_, pred):
+        """lst에서 순서대로 처음 받아 주는 팀(없으면 None). 팀 상태(인원·받은 수·칸)는 늘기만 하므로 이 칸을 못 받게 된 팀은
+        다시 받지 못한다 — 지나가며 목록에서 뺀다(순서 그대로)."""
+        a_ = alive.get((k_, cell_), lst)
+        keep = []
+        for i, x in enumerate(a_):
+            t = T[x]
+            if t["got"] >= 2 or t["n"] >= t["smax"] - room or t["cell"][cell_] >= t["tgt"].get(cell_, 0):
+                continue
+            if pred(x):
+                if len(keep) != i:
+                    alive[(k_, cell_)] = keep + a_[i:]
+                return x
+            keep.append(x)
+        alive[(k_, cell_)] = keep
+        return None
+
     fail_memo = {}   # (ovr, 칸, 국적) → 아직 받을 수 있을지도 모르는 팀(앞선 실패 선수들의 모구단 1군) 집합
     for pid, vt, ovr, pos, sub, nat, pot, age in ys:
         cell = CL.cells_of(pos, sub)[0]
@@ -889,16 +908,13 @@ def career_place_9b(cur, year):
             hc = cont_of.get(nat, "")
             cand = fail_memo.get(key)
             if cand is None:
-                dst = next((tid for tid in _dom(nat, ovr) if ok(tid)), None)
+                dst = _first(("domestic", nat, ovr), _dom(nat, ovr), cell, lambda x: x != ptid)
                 stage = "domestic" if dst is not None else None
                 if dst is None:
                     for name_, st in _stages(hc, ovr):
-                        for tid in st:
-                            if T[tid]["cn"] == nat or not ok(tid) or not qok(tid):
-                                continue
-                            dst, stage = tid, name_
-                            break
+                        dst = _first((name_, hc, ovr), st, cell, lambda x: x != ptid and T[x]["cn"] != nat and qok(x))
                         if dst is not None:
+                            stage = name_
                             break
                 if dst is None:
                     fail_memo[key] = {ptid} if ptid is not None else set()
@@ -1040,10 +1056,11 @@ def _sa_fill(cur, ctx, vt, pname, f, vtier, cname, cont, year, roster, lty=None,
                        ages=tuple(getattr(_C, "VY_SA_AGE", (15, 21))))
 
 
-def sa_reeval(c, year):
+def sa_reeval(c, year, only=None):
     """오프시즌 시작 — 보유 자격 재평가. 새 자격 → 바로 생성(또는 폐쇄 팀 재개) 후 VY_SA_POOL명, 자격 상실 → 유예 시작,
     유예 VY_SA_GRACE시즌 경과 → 이번 오프시즌 끝에 폐쇄 예약, 자격 회복 → 유예 취소. 열린 유스팀의 가상 부수(current_tier)는
-    모구단 현재 부수 + 1로 맞춘다. 반환 집계 dict."""
+    모구단 현재 부수 + 1로 맞춘다. 반환 집계 dict.
+    only: [2026-12-23 구단 창설] 이 모구단들의 새 유스팀만 만든다(오프시즌 끝에 막 참가한 구단 — 다른 팀은 건드리지 않는다)."""
     res = collections.Counter()
     if not standalone():
         return dict(res)
@@ -1056,8 +1073,11 @@ def sa_reeval(c, year):
     for vt, par in pm.items():
         (closed_by_parent if st.get(vt, (0, 0))[1] else open_by_parent)[par] = vt
     vt_max = _vtier_map(cur)
-    _SA_CLOSING.clear()
-    for par, vt in sorted(open_by_parent.items()):
+    if only is not None:
+        elig = {k: v for k, v in elig.items() if k in only}
+    else:
+        _SA_CLOSING.clear()
+    for par, vt in sorted(open_by_parent.items()) if only is None else ():
         if par in elig:
             if vt in st:
                 cur.execute("DELETE FROM vy_grace WHERE vt_id=?", (vt,))

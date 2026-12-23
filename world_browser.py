@@ -14741,12 +14741,63 @@ def finance_availability(conn, year):
             "both": cy > year}
 
 
+_FIN_ROWS = None          # finance_rows_cache가 열려 있는 동안의 {"teams", "wins", "rows": {(팀, 창구): [(보관표인가, id, 행)]}}
+
+
+class finance_rows_cache:
+    """[2026-12-23 성능, 신민용 승인] with 안에서는 이 팀들의 그 해(직전 연말 + 겨울) 이적 행을 한 번만 읽어 나눠 쓴다 — 재정 화면 하나를
+    그리는 동안 같은 해 이적 기록(수만 줄)을 팀·반기마다 다시 훑던 것을 줄인다. 읽는 내용은 같다. 다른 팀·다른 해는 예전처럼 직접 읽는다."""
+
+    def __init__(self, conn, year, teams):
+        self._conn, self._year, self._teams = conn, int(year), sorted({int(t) for t in teams})
+
+    def __enter__(self):
+        global _FIN_ROWS
+        self._prev, y = _FIN_ROWS, self._year
+        ph, rows = ",".join("?" * len(self._teams)), {}
+        for old, table, extra in ((0, "ai_transfer_log", "player_ovr, player_age"),
+                                  (1, "ai_transfer_log_archive", "NULL AS player_ovr, NULL AS player_age")):
+            try:
+                got = self._conn.execute(
+                    "SELECT id, is_mid_season, player_id, fee, salary, transfer_type, is_loan, from_team_id, to_team_id, year, player_position,"
+                    f" {extra} FROM {table} WHERE ((year=? AND is_mid_season=0) OR (year=? AND is_mid_season=1))"
+                    f" AND (to_team_id IN ({ph}) OR from_team_id IN ({ph}))", (y - 1, y, *self._teams, *self._teams)).fetchall()
+            except Exception:
+                if not old:
+                    return self           # 본표를 못 읽으면 나눠 쓰지 않는다
+                continue                  # 아직 아카이브가 없는 세이브
+            for r in got:
+                d = dict(r)
+                key = (d["year"], d.pop("is_mid_season"))
+                item = (old, d.pop("id"), d)
+                for t in {d["from_team_id"], d["to_team_id"]}:
+                    rows.setdefault((t, key), []).append(item)
+        _FIN_ROWS = {"teams": set(self._teams), "wins": {(y - 1, 0), (y, 1)}, "rows": rows}
+        return self
+
+    def __exit__(self, *_a):
+        global _FIN_ROWS
+        _FIN_ROWS = self._prev
+
+
+def cached_finance_rows(teams, wins):
+    """finance_rows_cache가 이 팀·창구를 다 갖고 있으면 그 행들(한 거래는 한 번, 기록 순서대로), 아니면 None."""
+    m, wins = _FIN_ROWS, [tuple(w) for w in wins]
+    if m is None or not set(teams) <= m["teams"] or not set(wins) <= m["wins"]:
+        return None
+    got = {i[:2]: i[2] for t in teams for w in wins for i in m["rows"].get((t, w), ())}
+    return [dict(got[k]) for k in sorted(got)]
+
+
 def _finance_ai_rows(conn, team_id, wins):
     """그 창구의 이 팀 관련 AI 이적 행(본표 + 5시즌 초과 아카이브).
     아카이브는 슬림 컬럼이라 player_ovr/player_age가 없다 — 동점 2·3순위가
     비는 것뿐이고 최종 player_id 정렬이 결정성을 보장한다."""
     if not wins:
         return []
+    got = cached_finance_rows((team_id,), wins)
+    if got is not None:
+        return got
     cond = " OR ".join("(year=? AND is_mid_season=?)" for _ in wins)
     params = []
     for y, m in wins:

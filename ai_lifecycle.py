@@ -1335,6 +1335,9 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
         _sa_in = _VY.sa_intake(c, year)
         _perf_log(f"[VY-SA] {year} 폐쇄 {_sa_cl} 입단 {_sa_in} 신인 대신 유스 {dict(_YS.STATS)} "
                   f"{_time_perf.perf_counter() - _t_sa:.1f}s")
+    # [2026-12-23 구단 창설] 준비 중이던 내 구단의 리그 참가·선수단 — 첫 이적시장은 쉬도록 모든 이동이 끝난 여기서. 없으면 조회 한 번.
+    from founding import club_founding as _cfound
+    _cfound.join_all(c, year, _fa_pre_cend, _tlog_start_id)
     # [2026-11-06 신민용 확정] 모든 이동·보충이 끝난 이 시점에 GK 3명 미만 팀을 남긴다 — 다음 오프시즌 연속 판정용
     _GK_SHORT_LAST.clear()
     _GK_SHORT_LAST.update(_gk_short_record(c, year))
@@ -1361,6 +1364,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
     # 경질·부임을 처리한다. 순서가 중요하다 — 여기서 바뀐 감독이 바로
     # 아래 _shuffle_formations에서 자기 성향대로 포메이션을 다시 고르고,
     # 그 결과가 다시 선수 기용(_select_lineup)까지 이어진다.
+    _mkt_changed = set()
     try:
         # [2026-12-23] 구간별 시간 — 시작할 때도 한 줄 남긴다(오래 걸리면 로그의 마지막 줄이 지금 하는 일이다)
         _mt = [_time_perf.perf_counter()]
@@ -1372,6 +1376,7 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
             _mt[0] = _now
         _mgr_lap("", "감독 시장")
         _mgr_changed = _manager_turnover(c, year)
+        _mkt_changed = set(_mgr_changed or ())
         _mgr_lap("감독 시장", "구단주 선임")
         # [2026-10 구단 구매] 구단주가 예약한 감독 선임 — 기존 감독의 이번 시즌 평가가 끝난 직후 적용
         # (club_owner 머리 주석). 예약이 없으면 빈 집합.
@@ -1418,8 +1423,17 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
         # 감독 교체가 실패해도 시즌 전환 자체는 계속 돌아야 한다.
         print(f"[MANAGER] 감독 교체 처리 실패(계속 진행): {_e}")
         _mgr_changed = set()
-    formations = _shuffle_formations(c, forced_teams=_mgr_changed)
+    # [2026-12-23 구단 창설] 막 참가한 구단은 선수를 만들기 전에 감독 성향으로 이미 정했다 — 방금 시장에서 감독이 바뀐 경우만 다시
+    formations = _shuffle_formations(c, forced_teams=_mgr_changed, keep_teams=set(_cfound.new_teams(c, year)) - _mkt_changed)
+    _cfound.refit(c, year)   # [2026-12-23 구단 창설] 막 참가한 구단 — 새 포메이션에 맞게(없으면 조회 한 번)
     _depth_repair(c, year)   # [2026-12-18 신민용 확정] 새 포메이션까지 정해진 뒤 — 자리마다 후보 1명 보장(squad_depth 주석)
+    # [2026-12-23 구단주 이적 투자] 내 구단의 추가 영입 — AI 이적·감독·포메이션이 모두 끝난 여기서. 투자한 적이 없으면 조회 한 번, 난수 없음.
+    _inv_news = []
+    try:
+        from club import club_invest as _cinvest
+        _inv_news = _cinvest.run_all(c, year)
+    except Exception as _e:
+        print(f"[이적 투자] 추가 영입 실패(계속 진행): {_e!r}")
     _t_shuffle = _time_perf.perf_counter()
     # [2026-08 신설, 신민용 요청: "이 시즌에 얘가 어디 포지션을 갔는지가
     # 중요한거야"] 방금 이번 시즌 포메이션이 확정됐으니(바로 위), 그
@@ -1553,6 +1567,8 @@ def _run_ai_offseason_body(year, verbose_log=None, progress_cb=None, my_team_id=
 
     if verbose_log is not None:
         for _nl in _news_lines:
+            verbose_log(_nl, "news", year, 52)
+        for _nl in _inv_news:
             verbose_log(_nl, "news", year, 52)
     if verbose_log:
         _rebalance_txt = f" · 스쿼드 보정(영입 {topped_up}명/조기은퇴 {forced_out}명)" if (topped_up or forced_out) else ""
@@ -6143,15 +6159,26 @@ class _VetFitDB:
         return blocked
 
     def roster(self, tid):
+        # [2026-12-24 성능] 예전엔 처음 필요할 때 전 세계 27만 명을 읽었는데 실제로 묻는 팀은 많아야 800여 곳이다 — 묻는 팀만 읽는다.
+        # 이 객체를 쓰는 함수들은 이동을 모아 두었다가 끝에 저장하므로 그동안 선수 표가 그대로다. 표가 바뀌는 순간(쓰기 직전 세대 증가)
+        # 이후에 새 팀을 물으면 예전 스냅샷과 달라질 수 있어 로그로 알린다.
+        from database import aip_generation
         if self._ros is None:
             self._ros = {}
             self._fc = _FormCands(self._c)   # [2026-11 재시도] 최종 포메이션 후보
-            _rg = _load_role_index(self._c, self._year).get
-            for pid, t, pos, ovr, age in self._c.execute(
-                    "SELECT id, team_id, position, ovr, age FROM ai_players"
-                    + _VY.where_not_vp(self._c, "team_id")).fetchall():   # [2026-11-22 1단계] 가상 유스 제외(virtual_youth)
-                self._ros.setdefault(t, []).append((pid, pos, ovr, age, _rg(pid)))
-        return self._ros.get(tid, ())
+            self._rg = _load_role_index(self._c, self._year).get
+            self._skip = _VY.where_not_vp(self._c, "team_id")   # [2026-11-22 1단계] 가상 유스 제외(virtual_youth)
+            self._gen = aip_generation(watch=True)
+        out = self._ros.get(tid)
+        if out is None:
+            if self._gen != aip_generation():
+                self._gen = aip_generation(watch=True)
+                print("[노장 판정] 판정 도중 선수 표가 바뀌었습니다 — 바뀐 뒤 명단으로 판정합니다", flush=True)
+            _rg = self._rg
+            out = self._ros[tid] = [(pid, pos, ovr, age, _rg(pid)) for pid, pos, ovr, age in self._c.execute(
+                "SELECT id, position, ovr, age FROM ai_players" + (self._skip + " AND" if self._skip else " WHERE")
+                + " team_id=? ORDER BY id", (tid,)).fetchall()]
+        return out
 
     def ok(self, age, ovr, pos, tid, exclude_ids=(), pid=None):
         # pid: 판정 대상 선수 id — 재계약 거절 노장이면 받는 팀과 관계없이 33세부터(_vf_age, 2026-11-29 재시도 2회차)
@@ -8231,7 +8258,7 @@ FREE_AGENT_TYPE = "자유계약 이적"
 _FA_GENERIC_TYPES = frozenset(("리그내", "국내 타부수", "국제 이동", "계약 만료 이적"))
 _FA_KEEP_TYPES = frozenset((
     "완전 이적", "연장", "입대", "제대", "진급", "강등", "1군 콜업",
-    "GK 교환 이적", "GK 정원 정리 이적", "포지션 보강 교환",
+    "GK 교환 이적", "GK 정원 정리 이적", "포지션 보강 교환", "투자 영입",
     "유스 승격(1군)", "유스 승격(B팀)", "유스 승격(C팀)", "유스 승격(공급원)", "유스 승격(육성)",
     "유스 사다리 승격(1군)", "유스 사다리 승격(B팀)", "유스 사다리 승격(C팀)", "유스 조기 콜업"))
 FREE_AGENT_LOG = []   # 검증용: (year, log_id, 원래 종류, 원래 이적료)
@@ -17304,6 +17331,14 @@ def _manager_turnover_run(c, year, season=None):
             stats["contract_end"] += 1
             m["_left"] = True
 
+    # [2026-12-23 구단 창설] 막 참가한 구단은 지난 시즌 순위가 없어 위 평가를 안 거친다 — 계약이 끝났으면 자동 재계약(감독이 있어야 참가한다)
+    from founding import club_founding as _cfound
+    _cf_new = set(_cfound.new_teams(c, year))       # 창설 구단이 없으면 빈 집합 = 예전과 같다
+    for _ntid in sorted(_cf_new):
+        _nlk = cur_mgr.get(_ntid)
+        if _nlk and _ntid not in _own_orders and int((mgrs.get(_nlk["manager_id"]) or {}).get("contract_until") or 0) <= year:
+            renews.append((year + _cowner.OWNER_AUTO_RENEW_YEARS, _nlk["manager_id"]))
+
     if _own_hired:          # 순위 집계에 없던 팀(표본 부족 등)의 합의 감독도 빠짐없이 떠난다
         for _htid, _hlk in cur_mgr.items():
             _hm = mgrs.get(_hlk["manager_id"])
@@ -17356,7 +17391,8 @@ def _manager_turnover_run(c, year, season=None):
                 for _tid, _lk in cur_mgr.items():
                     if _lk["manager_id"] == mid:
                         ends.append((year, "retired", _lk["link_id"]))
-                        vacancies.append(_tid)
+                        if _tid not in _cf_new:     # [2026-12-23 신민용 확정] 막 참가한 창설 구단은 공석으로 두고 구단주가 뽑는다
+                            vacancies.append(_tid)
                         break
             retire_ids.append(mid)
             m["_retired"] = True
@@ -17558,7 +17594,8 @@ def _manager_turnover_run(c, year, season=None):
     from military_service import manager_nationality_for as _mil_mgr_nat
     from constants import MILITARY_TARGET_NATIONALITY as _MIL_NAT
     _mil_tids_mgr = _get_mil_tids_mgr(c)
-    queue = list(dict.fromkeys(vacancies))     # 중복 제거, 순서 유지
+    _cf_wait = _cfound.waiting(c)               # [2026-12-23 신민용 확정] 참가 전 창설 구단의 감독은 구단주만 뽑는다(없으면 빈 집합)
+    queue = [t for t in dict.fromkeys(vacancies) if t not in _cf_wait]     # 중복 제거, 순서 유지
     queue.sort(key=lambda t: -teams.get(t, {}).get("level", 0.0))
     # [2026-10 6번 ① 감독 시장] 자리 요구 능력(팀 OVR) — 공석이 있을 때만 집계.
     # 능력 적합도는 후보 점수의 보조축이다(상한/하한·하향 폭·이직 수락은 그대로).
@@ -18581,16 +18618,13 @@ def _formation_choice_ctx(c):
         style_by_team = {}   # 감독 표가 아직 없는 세이브 — 폴백 경로
     # [2026-10 확정] 감독 포메이션 계열 — 감독 id + 월드 salt 해시(난수 미소비)로
     # 4백 75% / 3백·5백 25%, 계열 안 포메이션 선택 점수 +0.10.
-    import constants as _sq_c
     family_by_team: dict = {}
-    import zlib as _zlib
     from database import get_world_salt as _gws
     _fam_salt = _gws()
     try:
         for r in c.execute("""SELECT team_id, manager_id FROM team_managers
                               WHERE end_year IS NULL"""):
-            _h = _zlib.crc32(f"mgrfam:{_fam_salt}:{int(r[1])}".encode("utf-8")) % 100
-            family_by_team[r[0]] = "back3" if _h < _sq_c.MANAGER_FAMILY_BACK3_PCT else "back4"
+            family_by_team[r[0]] = manager_formation_family(r[1], _fam_salt)
     except Exception:
         family_by_team = {}
     return style_by_team, family_by_team
@@ -18666,7 +18700,15 @@ class _FormCands:
         return v
 
 
-def _shuffle_formations(c, forced_teams=None):
+def manager_formation_family(manager_id, salt):
+    """감독 포메이션 계열("back4"/"back3") — 감독 id + 월드 salt 해시(난수 미소비)."""
+    import constants as _sq_c
+    import zlib as _zlib
+    _h = _zlib.crc32(f"mgrfam:{salt}:{int(manager_id)}".encode("utf-8")) % 100
+    return "back3" if _h < _sq_c.MANAGER_FAMILY_BACK3_PCT else "back4"
+
+
+def _shuffle_formations(c, forced_teams=None, keep_teams=None):
     """[2026-08 재설계, 신민용 확정: "포메이션 20개 확장 + 스쿼드 적합도/
     전술 성향 기반 선택"] 예전엔 팀의 20%가 완전 무작위로 다른 포메이션을
     뽑았다(스쿼드 구성도 감독 성향도 전혀 안 봄) — 함수 이름은 하위호환
@@ -18685,6 +18727,7 @@ def _shuffle_formations(c, forced_teams=None):
          5개 후보 중 가중 랜덤으로 고른다("수비 성향 팀이 무조건 5-4-1만
          고르지 않는다"는 신민용 요청 반영). 안 걸린 팀은 기존 포메이션
          유지.
+    keep_teams: [2026-12-23 구단 창설] 막 참가해 방금 감독 성향으로 포메이션을 정한 구단 — 재검토하지 않는다. 비어 있으면 예전과 같다.
     반환: 실제로 포메이션이 바뀐 팀 수(기존 반환값과 동일한 의미)."""
     from squad import formation_logic as _flogic
 
@@ -18742,7 +18785,7 @@ def _shuffle_formations(c, forced_teams=None):
         # 항상 먼저 소비한다 — 순서를 건너뛰면 그 뒤 난수열이 팀마다 다르게
         # 밀려서 같은 세이브를 다시 돌렸을 때 재현이 안 된다.
         _roll = random.random()
-        if t["id"] in _user_tids:
+        if t["id"] in _user_tids or (keep_teams and t["id"] in keep_teams):
             _fname = cur_formation if cur_formation in FORMATION_SLOTS else "4-4-2"
             penalty = _flogic.formation_fit_penalty_prepped(
                 prepped, _fname, FORMATION_SLOTS[_fname])

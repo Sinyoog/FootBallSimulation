@@ -25,6 +25,7 @@ from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton, QTableWidget,
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QMessageBox, QComboBox, QFrame)
 
+from founding import club_founding as CF
 from club import club_owner as CO
 
 SEARCH_LIMIT = 300            # 필터만으로 고르면 결과가 많을 수 있어 예전(50)보다 넉넉히 — 가격은 뒤에서 채우므로 가볍다
@@ -455,7 +456,9 @@ class ClubBuyWindow(QDialog):
         self.buy_btn.setEnabled(can_buy)
         self.buy_btn.setVisible(not (s and s.get("owned")))
         self.sell_btn.setVisible(bool(s and s.get("owned")))
-        self.sell_btn.setEnabled(bool(s and s.get("owned") and self._open and priced))
+        block = CF.sale_block(s["id"], get_conn()) if s and s.get("owned") else None     # 직접 만든 구단은 3시즌 동안 못 판다
+        self.sell_btn.setEnabled(bool(s and s.get("owned") and self._open and priced and not block))
+        self.sell_btn.setToolTip(block or "")
         if priced and not s.get("owned") and (s.get("price") or 0) > assets:
             self.buy_btn.setToolTip(f"재산이 부족합니다 ({_fmt(s['price'] - assets)} 모자람)")
         elif s and not self._open:
@@ -492,21 +495,46 @@ class ClubBuyWindow(QDialog):
 
     @staticmethod
     def _staff_cost_text(tid):
-        """[2026-12-22] 사면 해마다 내 재산에서 나갈 감독·코치 연봉(B군 포함) — owner_staff."""
+        """[2026-12-23] 사면 해마다 시즌 결산(club_finance)으로 낼 돈의 예상 — 지금 명단, 중간 순위 기준."""
         try:
-            from club import owner_staff
+            from club import club_finance
             from database import get_conn
-            return f"감독·코치 연봉으로 매년 약 {_fmt(owner_staff.estimate(tid, get_conn()))}이 따로 나갑니다.\n"
+            d = club_finance.outlook(tid, get_conn())
+            y, t = club_finance.last_transfers(tid, get_conn())
+            v = t["sold"] - t["bought"]
+            return (f"시즌 결산 예상: 비용 {_fmt(d['cost'])}(선수·감독·코치 연봉 + 운영비) − 구단 수입 {_fmt(d['income'])}\n"
+                    + (f"→ 중간 순위면 매년 약 {_fmt(d['net'])}을 내 재산에서 냅니다.\n" if d["net"] >= 0 else
+                       f"→ 중간 순위면 매년 약 {_fmt(-d['net'])} 흑자가 구단 예산에 쌓입니다.\n")
+                    + f"이적료는 여기에 더해집니다 — {y}시즌 이 구단의 이적 손익은 {'+' if v > 0 else '-' if v < 0 else ''}{_fmt(abs(v))}"
+                      f"(판 돈 {_fmt(t['sold'])} · 산 돈 {_fmt(t['bought'])}).\n")
         except Exception as e:
-            print(f"[구단주] 지도자 연봉 예상 오류({tid}): {e}")
+            print(f"[구단주] 시즌 결산 예상 오류({tid}): {e}")
             return ""
+
+    @staticmethod
+    def _debt_text(conn, tid):
+        """[2026-12-23] 밀린 감독·코치 연봉과 시즌 결산 미지급 — 매각 대금에서 빠진다."""
+        from club import club_finance, club_invest, owner_staff
+        left = sum(d for _y, d in owner_staff.debts(conn, tid) + club_finance.debts(conn, tid))
+        fund, cut = club_invest.balance(tid, conn), club_invest.price_cut(conn, tid, CO._clock(conn)[0])
+        v = club_finance.pending(conn, tid)            # 아직 결산하지 않은 이적 손익(1주차면 직전 연말 이적)과 클럽 월드컵 상금
+        what = "이적 손익·클럽 월드컵 상금" if club_finance._pending_cwc(conn, tid) else "이적 손익"
+        return ((f"안 쓴 이적 투자금 {_fmt(fund)}은 내 재산으로 돌려받습니다.\n" if fund else "")
+                + ("투자로 산 선수는 몸값의 2배가 아니라 낸 이적료까지만 쳐 줍니다(위 매각가에 반영).\n" if cut else "")
+                + (f"밀린 미지급금 {_fmt(left)}은 매각 대금에서 뺍니다.\n" if left else "")
+                + (f"아직 결산하지 않은 {what} {'+' if v > 0 else '-'}{_fmt(abs(v))}도 함께 정산합니다.\n" if v else ""))
 
     def _on_sell(self):
         s = self._sel
         if not s or s.get("price") is None:
             return
-        if not self._confirm("구단 매각", f"{s['name']}을(를) 지금 가격 {_fmt(s['price'])}에 매각합니다.\n"
-                                         "매각 대금은 내 재산으로 들어옵니다.\n\n매각하시겠습니까?"):
+        from database import get_conn
+        conn = get_conn()
+        price = CF.sale_price(s["id"], CO._clock(conn)[0], conn)
+        low = f"직접 만든 구단은 지금 가격({_fmt(s['price'])})보다 낮게 팔립니다.\n" if CF._mine(conn, s["id"]) else ""
+        if not self._confirm("구단 매각", (f"{s['name']}을(를) 지금 가격 {_fmt(price)}에 매각합니다.\n" if price == s["price"] else
+                                       f"{s['name']}을(를) {_fmt(price)}에 매각합니다.\n" + low) +
+                                         "매각 대금은 내 재산으로 들어옵니다.\n" + self._debt_text(conn, s["id"]) + "\n매각하시겠습니까?"):
             return
         r = CO.sell_club(s["id"])
         self._after(r.get("ok"), r.get("reason") or "")

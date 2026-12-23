@@ -11860,7 +11860,9 @@ def _advance_week(p, base_week, n_weeks=4, progress_cb=None):
     # 나더라도 hist(이미 커밋된 발롱도르 등)와 main이 같은 시점을 가리키게
     # 된다. 기존 4주 단위 주기저장은 그대로 유지(크래시 대비 안전장치) —
     # 이건 그 사이의 유일한 공백(51·52주차 부근)만 추가로 메우는 것.
-    if _year_transition_happened:
+    # [2026-12-23 신민용 승인] 전환이 중간에 끊긴 해는 여기서 저장하지 않는다 — 화면이 바로 알리고, 저장하지 않고 끄면 직전 자동저장
+    # (전환 전)으로 돌아갈 수 있게. 계속하기로 하면 다음 주기 저장이 평소대로 저장한다.
+    if _year_transition_happened and not (_OFFSEASON_ERROR and _OFFSEASON_ERROR["year"] == new_year - 1):
         try:
             from database import flush_to_disk_async
             flush_to_disk_async()
@@ -12611,29 +12613,31 @@ def _assignment_min_cost(cost):
         p[0] = i
         j0 = 0
         minv = [INF] * (m + 1)
-        used = [False] * (m + 1)
+        used = []                       # [2026-12-24 성능] 안 쓴 열만 돈다 — 비교·덧셈 순서가 같아 동점 처리까지 그대로
+        free = list(range(1, m + 1))
         while True:
-            used[j0] = True
+            used.append(j0)
+            if j0:
+                free.remove(j0)
             i0 = p[j0]
             row = a[i0 - 1]
             ui0 = u[i0]
             delta = INF
             j1 = 0
-            for j in range(1, m + 1):
-                if not used[j]:
-                    cur = row[j - 1] - ui0 - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(m + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
+            for j in free:
+                cur = row[j - 1] - ui0 - v[j]
+                mj = minv[j]
+                if cur < mj:
+                    minv[j] = mj = cur
+                    way[j] = j0
+                if mj < delta:
+                    delta = mj
+                    j1 = j
+            for j in used:
+                u[p[j]] += delta
+                v[j] -= delta
+            for j in free:
+                minv[j] -= delta
             j0 = j1
             if p[j0] == 0:
                 break
@@ -24435,6 +24439,16 @@ def _my_aging_updates(p, new_age):
     return stat_updates
 
 
+_OFFSEASON_ERROR = None      # 연도 전환의 AI 오프시즌 처리가 중간에 끊겼으면 {"year", "msg", "trace"} — 화면이 pop_offseason_error로 꺼내 알린다
+
+
+def pop_offseason_error():
+    """마지막 연도 전환이 끊겼으면 그 내용(dict)을 한 번 돌려주고 비운다. 정상이면 None."""
+    global _OFFSEASON_ERROR
+    e, _OFFSEASON_ERROR = _OFFSEASON_ERROR, None
+    return e
+
+
 def _end_of_season(p, year, progress_cb=None):
     # 커리어 기록은 37~40주차 진입 시 이미 저장됨 → 여기선 생략
 
@@ -24832,6 +24846,10 @@ def _end_of_season(p, year, progress_cb=None):
         print(f"[AI생애주기 오류] {year}년: {_e}")
         _tb.print_exc()
         add_log(f"⚠ 이적시장 처리 중 오류: {_e}", "event", year, 52)
+        # [2026-12-23 신민용 승인] 끊긴 것을 화면이 바로 알리게 남긴다. 어디서 났는지는 live_sim.log에도 적는다.
+        global _OFFSEASON_ERROR
+        _OFFSEASON_ERROR = {"year": year, "msg": f"{type(_e).__name__}: {_e}", "trace": _tb.format_exc()}
+        _live_debug(f"[AI생애주기 오류] {year}년 연도 전환이 중간에 끊김\n{_OFFSEASON_ERROR['trace']}")
         # [2026-11-28] 진로 시장 보류 목록(virtual_youth._SA_HOLD)은 한 오프시즌 안에서만 쓴다 — 중간에 멈췄으면 여기서 비운다
         # (남은 24세는 다음 오프시즌 24세 정리가 기존 규칙대로 지운다).
         try:

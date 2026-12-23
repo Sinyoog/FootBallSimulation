@@ -177,7 +177,9 @@ class OwnerBox(QFrame):
                 st = OR.live_standing(tid, conn)
             except Exception as e:
                 print(f"[구단주] 순위 읽기 오류({tid}): {e}")
-            league = (st or {}).get("league") or r[1] or "-"
+            from founding import club_founding
+            prep = club_founding.preparing(tid, conn) if not r[1] else None
+            league = (st or {}).get("league") or r[1] or (f"{prep['year']}시즌 {prep['league']} 참가 준비" if prep else "-")
             if st and st.get("rank") and st.get("played"):
                 rank_text = f"{st['rank']}/{st['total']}"
             elif st and st.get("total"):

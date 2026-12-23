@@ -166,6 +166,7 @@ DEFAULT_MATCH_DAY_GAP = 2
 # 훅 자체를 해제해 두어 평소 SQL 핫패스에 비용이 붙지 않는다.
 _DAY_MAP_CACHE: dict = {}
 _DAY_MAP_HOOK_ON = False
+_WEEK_ROWS: dict = {}     # [2026-12-24 성능] (연도, 주) → 그 주 경기 줄. 주마다 3주치를 겹쳐 읽던 것을 한 주씩 한 번만 읽는다
 
 # ── 대회 경기일 세대 카운터 (2026-09 신설) ──────────────────────
 # [신민용 리포트 20번] game_engine._week_intl_cl_day는 (주차, 내 팀, 시즌)
@@ -199,6 +200,7 @@ def invalidate_league_day_map_cache():
     """match_results 쓰기 감지 시 호출 — 캐시를 비우고 훅도 해제한다."""
     global _DAY_MAP_HOOK_ON
     _DAY_MAP_CACHE.clear()
+    _WEEK_ROWS.clear()
     if _DAY_MAP_HOOK_ON:
         _DAY_MAP_HOOK_ON = False
         try:
@@ -216,9 +218,16 @@ def _load_week_day_map(conn, year, weeks):
                 WHERE year=? AND week IN ({wph}) AND day IS NOT NULL AND day>0""")
     sql_fast = f"""SELECT home_team_id, away_team_id, day
                    FROM match_results INDEXED BY idx_mr_week_season
-                   WHERE year=? AND week IN ({wph}) AND day IS NOT NULL AND day>0"""
+                   WHERE year=? AND week=? AND day IS NOT NULL AND day>0"""
     try:
-        rows = conn.execute(sql_fast, (year, *weeks)).fetchall()
+        rows = []
+        for w in sorted(set(weeks)):
+            wr = _WEEK_ROWS.get((year, w))
+            if wr is None:
+                if len(_WEEK_ROWS) >= 8:
+                    _WEEK_ROWS.clear()
+                wr = _WEEK_ROWS[(year, w)] = conn.execute(sql_fast, (year, w)).fetchall()
+            rows += wr
     except Exception:
         # 인덱스가 없는 구간(연도전환 벌크)/구형 세이브 — 평소 쿼리로 폴백.
         rows = conn.execute(
@@ -253,6 +262,8 @@ def league_day_map(conn, year, week, team_ids, span=1):
     key = (year, weeks)
     full = _DAY_MAP_CACHE.get(key)
     if full is None:
+        if not _DAY_MAP_HOOK_ON:
+            _WEEK_ROWS.clear()          # 쓰기 감시가 꺼져 있던 동안의 줄은 믿지 않는다
         full = _load_week_day_map(conn, year, weeks)
         # 캐시는 최근 몇 주치만 들고 있으면 충분하다(호출은 항상 "지금
         # 처리 중인 주차"에 몰린다) — 무한히 쌓이지 않게 상한을 둔다.
@@ -595,6 +606,8 @@ def _league_shift_for(conn, year, week, h, a, busy, cand_days, cur_day, pending=
     그래서 이동 뒤 pending 경기 중 이동한 팀이 낀 경기가 (이동 전엔 가능일이 있었는데) 가능일 0이 되면 그 이동은 하지 않는다."""
     from constants import (MIN_MATCH_DAY_GAP, is_club_blackout_day, CLUB_SEASON_END_DAY, WINTER_OFFER_START_DAY,
                            LEAGUE_SECOND_HALF_START_DAY, LEAGUE_MAX_MATCHES_PER_WEEK, day_to_week)
+    # [2026-12-24 성능] 아래 match_results 조회의 +year·+day는 오타가 아니다 — 첫 시즌엔 통계가 없어 SQLite가 연도 인덱스로 그 해
+    # 경기 20만 줄을 매번 훑었다. +를 붙이면 그 칸의 인덱스를 안 쓰고 날짜·리그·팀 인덱스로 찾는다(결과는 같다).
     ts = [t for t in (h, a) if t]
     plans = []
     for c in cand_days:
@@ -605,7 +618,7 @@ def _league_shift_for(conn, year, week, h, a, busy, cand_days, cur_day, pending=
         x = next(iter(days_))
         rows = conn.execute(
             """SELECT id, league_id, home_team_id, away_team_id, day FROM match_results
-               WHERE year=? AND day=? AND home_score<0 AND (home_team_id IN (%s) OR away_team_id IN (%s))"""
+               WHERE +year=? AND day=? AND home_score<0 AND (home_team_id IN (%s) OR away_team_id IN (%s))"""
             % (",".join("?" * len(ts)), ",".join("?" * len(ts))), (year, x, *ts, *ts)).fetchall()
         if len(rows) != 1:
             continue                       # 그 날을 막는 게 리그 경기 하나가 아님 — 옮기지 않는다
@@ -637,10 +650,10 @@ def _league_shift_for(conn, year, week, h, a, busy, cand_days, cur_day, pending=
                 continue
             od = _shift_orig_day(conn, year, mid, d0)   # 이미 한 번 옮긴 경기면 처음 날짜 기준으로 ±3일
             _mine = bool(my_tid) and my_tid in (p, q)
-            last = conn.execute("SELECT MAX(day) FROM match_results WHERE league_id=? AND year=?", (lid, year)).fetchone()[0]
+            last = conn.execute("SELECT MAX(day) FROM match_results WHERE league_id=? AND +year=?", (lid, year)).fetchone()[0]
             if d0 == last:
                 continue                   # 시즌 마지막 라운드(전 구단 동시)
-            first = conn.execute("SELECT MIN(day) FROM match_results WHERE league_id=? AND year=?", (lid, year)).fetchone()[0]
+            first = conn.execute("SELECT MIN(day) FROM match_results WHERE league_id=? AND +year=?", (lid, year)).fetchone()[0]
             first_half = d0 < WINTER_OFFER_START_DAY
             lo, hi = (first, WINTER_OFFER_START_DAY - 1) if first_half else (LEAGUE_SECOND_HALF_START_DAY, CLUB_SEASON_END_DAY)
             for nd in (d0 + k, d0 - k):
@@ -663,7 +676,7 @@ def _league_shift_for(conn, year, week, h, a, busy, cand_days, cur_day, pending=
                         ok = False
                         break
                     n_wk = conn.execute(
-                        """SELECT COUNT(*) FROM match_results WHERE year=? AND id<>? AND day BETWEEN ? AND ?
+                        """SELECT COUNT(*) FROM match_results WHERE +year=? AND id<>? AND +day BETWEEN ? AND ?
                            AND (home_team_id=? OR away_team_id=?)""",
                         (year, mid, (nw - 1) * DAYS_PER_WEEK + 1, nw * DAYS_PER_WEEK, t, t)).fetchone()[0]
                     if n_wk + 1 > LEAGUE_MAX_MATCHES_PER_WEEK:

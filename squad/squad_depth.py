@@ -171,6 +171,8 @@ def repair(c, year, mid=False, new_only=False):
     from economy import estimate_transfer_fee
     STATS.clear()
     skip = set(MS.get_military_team_ids(c)) | set(VY.vids(c)) | set(TP.user_team_ids())
+    from founding import club_founding
+    skip |= set(club_founding.new_teams(c, year))        # [2026-12-23 구단 창설] 막 참가한 구단은 참가하는 그 오프시즌만 뺀다(겨울·다음 오프시즌부터는 똑같이)
     T = {}
     for r in c.execute(
             "SELECT t.id, t.name, t.formation, t.league_id, l.country_id, t.current_tier, n.name, n.continent, "

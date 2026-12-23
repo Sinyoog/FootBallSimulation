@@ -350,7 +350,8 @@ def club_salary(c, team_id, manager_id, sign_year, job_level, memo=None, base_ye
     """jitter_year: 고정 변동을 정하는 연도. 기본(None)은 sign_year — 부임·재계약은 그대로.
     승강 조정(_promotion_adjust)만 계약 칸의 원래 서명 연도를 넘겨 계약 때 고정 변동을 유지한다."""
     memo = {} if memo is None else memo
-    t = c.execute("""SELECT l.id, l.tier, cn.name FROM teams t JOIN leagues l ON l.id = t.league_id
+    t = c.execute("""SELECT l.id, l.tier, cn.name FROM teams t
+                     JOIN leagues l ON l.id = COALESCE(t.league_id, t.join_league_id)
                      JOIN countries cn ON cn.id = l.country_id WHERE t.id = ?""", (team_id,)).fetchone()
     if not t:
         return (0, {}) if detail else 0
@@ -485,12 +486,16 @@ def _promotion_adjust(c, cur_year, memo):
     계약 만료(contract_log)는 그대로, 금액은 cur_year 경제지수, 적용은 cur_year+1부터."""
     if cur_year is None:
         return 0
+    # [2026-12-24 성능] 마지막 연봉 기록의 리그가 지금 리그와 같은 임기(대부분)는 아래에서 어차피 건너뛰므로 SQL에서 미리 뺀다.
+    # rtrim은 끝의 빈 칸(;)과 사유 글자(:P·:R 등)를 떼어 리그 번호가 맨 뒤에 오게 한다.
     rows = c.execute(
         """SELECT tm.id, tm.manager_id, tm.team_id, tm.job_level, tm.contract_log, tm.salary_log,
                   t.league_id, l.tier
            FROM team_managers tm JOIN teams t ON t.id = tm.team_id JOIN leagues l ON l.id = t.league_id
            WHERE tm.end_year IS NULL AND COALESCE(tm.job_kind,'club') = 'club'
-             AND COALESCE(tm.salary_log,'') <> '' ORDER BY tm.id""").fetchall()
+             AND COALESCE(tm.salary_log,'') <> ''
+             AND rtrim(tm.salary_log, ';ABCDEFGHIJKLMNOPQRSTUVWXYZ:') NOT LIKE '%:' || t.league_id
+           ORDER BY tm.id""").fetchall()
     tier_of = {}
     ups = []
     for tmid, mid, team_id, jl, clog, slog, cur_lid, cur_tier in rows:

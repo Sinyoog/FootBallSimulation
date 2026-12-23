@@ -1629,8 +1629,8 @@ def _build_team_finance_summary(fin, mode):
     포메이션 위쪽 가로 공간으로 옮기고, 표를 90도 돌려 **항목명을 헤더로
     올리고 그 아래 금액·건수를 쌓는다**.
 
-    두 구역으로 나눈다(신민용 확정 — 상위 개념과 하위 개념 분리):
-      구단 전체 재정        : 총지출 / 총수입 / 구단 순수익
+    [2026-12-23 신민용 확정] "구단 전체 재정"(총지출/총수입/구단 순수익)은 뺐다 — 수입이 선수 판매액뿐이라 모든 구단이 큰 적자로
+    보였다. 구단 전체의 손익은 시즌 결산(club_finance)이 보여준다. 이 요약은 구단 운영 창의 재정 탭이 쓴다.
       이적 시장 및 선수 운영 : 연봉 지출 / 총 영입 / 총 판매 / 이적 순수익
     부호는 world_browser.FINANCE_SIGN 규칙을 그대로 따른다(지출은 항상
     "-", 수입은 부호 없이, 순수익류는 음수일 때만 "-").
@@ -1647,6 +1647,8 @@ def _build_team_finance_summary(fin, mode):
     outer.addWidget(head)
 
     for sec_title, keys in wb.FINANCE_SUMMARY_SECTIONS:
+        if sec_title == "구단 전체 재정":
+            continue
         cells = [(k, fin.get(k) or {}) for k in keys]
         cells = [(k, c) for k, c in cells if "value" in c]
         if not cells:
@@ -1693,9 +1695,9 @@ def _build_team_finance_summary(fin, mode):
     return box
 
 
-def _build_team_finance_panel(fin, mode, width=260, on_click=None):
+def _build_team_finance_panel(fin, mode, width=260, on_click=None, rows=None):
     """재정 패널 — 신민용 요청대로 "그리드 형태의 테이블"(QTableWidget).
-    3컬럼: 항목 | 금액 | 건수.
+    3컬럼: 항목 | 금액 | 건수. rows: 보여줄 줄(없으면 wb.FINANCE_ROW_ORDER 전부).
       - 합계 줄: [총 영입][3286.46억][9건]
       - 선수 줄: [최고 영입][663.00억][  ] 다음에 선수 이름이 한 줄을
         통째로 쓰는 행(setSpan으로 3컬럼 병합)이 이어진다.
@@ -1706,8 +1708,9 @@ def _build_team_finance_panel(fin, mode, width=260, on_click=None):
     # 안 지워져 옛 이름이 계속 남았다. 대표 선수 6명분뿐이라 캐시할 이유가
     # 없어서 매번 새로 조회한다 — 이름 변경 후 위젯을 다시 그리면 항상
     # 최신 이름이 나온다.
+    order = tuple(rows or wb.FINANCE_ROW_ORDER)
     _ids = []
-    for _n in wb.FINANCE_ROW_ORDER:
+    for _n in order:
         _r = (fin.get(_n) or {}).get("row")
         if _r and not _r.get("is_me") and _r.get("player_id") != wb.MY_PLAYER_ID:
             _p = _r.get("player_id")
@@ -1748,7 +1751,7 @@ def _build_team_finance_panel(fin, mode, width=260, on_click=None):
     # 행 수 = 합계줄 + (선수줄 x 2: 금액행 + 이름행)
     rows = []
     _row_meta = {}      # 표의 행 번호 -> (player_id, 그 당시 포지션)
-    for name in wb.FINANCE_ROW_ORDER:
+    for name in order:
         cell = fin.get(name) or {}
         if "value" in cell:
             # [2026-09] 부호 규칙을 요약 줄과 통일(임대 영입료는 "-",
@@ -1844,6 +1847,51 @@ def _build_team_finance_panel(fin, mode, width=260, on_click=None):
     lay.addWidget(tbl)
     lay.addStretch(1)
     return box
+
+
+def _record_finance_table(d):
+    """다른 구단(또는 내가 결산하지 않은 해)의 시즌 재정 — 큰 틀 여섯 줄(신민용 확정 — 대회 상금은 뒤에 추가)."""
+    from ui.owner_ops_window import _RIGHT, _cell, _fixed_table, _fmt, _stretch, prize_note
+    tr, pz = d["tr"], d["prize"]
+    rows = [("인건비", "선수 · 감독 · 코치 연봉", -(d["players"] + d["me"] + d["staff"])),
+            ("운영비", f"{d['league']}({d['tier']}부)", -d["opex"]),
+            ("구단 수입", "리그 배분금 · 스폰서 · 관중 · 성적" + (f"({d['rank']}위 / {d['teams']}팀)" if d.get("rank") else ""), d["income"]),
+            ("이적 손익", f"판 돈 {_fmt(tr['sold'])}({tr['n_sold']}건) − 산 돈 {_fmt(tr['bought'])}({tr['n_bought']}건)"
+             if tr["n_sold"] or tr["n_bought"] else "이적료가 있는 거래 없음", d["transfer"]),
+            ("대회 상금", prize_note(pz) + (" (한도 적용)" if pz["raw"] > pz["total"] else ""), d["award"]),
+            ("시즌 손익", "", -d["net"])]
+    t = _fixed_table(["항목", "비고", "금액"], len(rows))
+    for i, (name, note, v) in enumerate(rows):
+        _cell(t, i, 0, name, "#ffdd44" if name == "시즌 손익" else "#bbbbbb")
+        _cell(t, i, 1, note, "#999999")
+        _cell(t, i, 2, "-" if not v else ("-" if v < 0 else "+") + _fmt(abs(v)), "#777777" if not v else "#ff7b7b" if v < 0 else "#6fcf8b", _RIGHT)
+    return _stretch(t, 1)
+
+
+# 재정 화면의 거래 표 — 줄 이름(wb.get_team_season_finance의 키)과 부호(-1 지출 / 1 수입 / 0 값의 부호)
+_TRADE_ROWS = (("총 영입", -1), ("총 판매", 1), ("이적 순수익", 0), ("임대 영입료", -1), ("임대 방출료", 1), ("유스 수익", 1))
+
+
+def _record_trade_table(first, second):
+    """1군의 이적 거래를 상반기 | 하반기 | 합계로 한 번에. first/second: 그 반기의 재정(아직 진행 전이면 None)."""
+    from ui.owner_ops_window import _RIGHT, _cell, _fixed_table, _fmt, _stretch
+    t = _fixed_table(["항목", "상반기", "하반기", "합계"], len(_TRADE_ROWS))
+    for i, (name, sign) in enumerate(_TRADE_ROWS):
+        _cell(t, i, 0, name, "#bbbbbb")
+        got = [f[name] if f else None for f in (first, second)]
+        have = [g for g in got if g]
+        tot = {"value": sum(g["value"] for g in have), "n": sum(g.get("n") or 0 for g in have)} if have else None
+        for j, g in enumerate(got + [tot], 1):
+            if g is None:
+                _cell(t, i, j, "아직 없음", "#666666", _RIGHT)
+                continue
+            v = g["value"] * (sign or 1)
+            n = g.get("n")
+            _cell(t, i, j, ("-" if not v else ("-" if v < 0 else "+") + _fmt(abs(v))) + (f"  ({n}건)" if n else ""),
+                  "#777777" if not v else "#ff7b7b" if v < 0 else "#6fcf8b", _RIGHT)
+    for j in (1, 2):
+        _stretch(t, j)
+    return _stretch(t, 3)
 
 
 def _attach_label_copy(label, clean_text):
@@ -3612,9 +3660,60 @@ def refresh_population_in_open_browsers():
     진행 중에 메인 스레드가 DB를 건드리면 안 되는 규칙(_toggle_popup_timers 주석) 그대로."""
     for w in list(_OPEN_WORLD_BROWSERS):
         try:
-            w._refresh_population_stats()
+            if w.isVisible():              # [2026-12-23 성능] 닫힌 창·복사용 숨은 창까지 다시 세지 않는다
+                w._refresh_population_stats()
         except (AttributeError, RuntimeError):
             pass
+
+
+class _NullUi:
+    """[2026-12-23 신설] 복사 전용 — 화면 위젯 자리에 끼우는 빈 객체. 어떤 메서드를 불러도 아무 일도 하지 않는다."""
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return self
+
+    def __call__(self, *_a, **_k):
+        return self
+
+
+_NULL_UI = _NullUi()
+
+
+class _CopyHarvester:
+    """[2026-12-23 신설, 신민용 리포트: "국가 검색에서 복사하면 렉 걸린다"] 스쿼드 복사용 선수 기록 수집기.
+
+    예전엔 복사를 누를 때마다 숨은 세계 기록실 창을 통째로 하나 더 만들고(탭·필터·선수 300줄 목록), 그 창의
+    선수 검색 화면을 선수 수만큼 다시 그려서 값만 빼 왔다 — 26명 × 연도 수 × 칸 11개짜리 표를 보이지도 않는데
+    그렸고, 기록이 쌓일수록 더 오래 멈췄다. 이 수집기는 WorldBrowserWindow의 같은 함수(_show_player_detail 등)를
+    그대로 돌리되 표·칸 그리기만 빈 객체로 바꾼다. 계산 코드가 하나라서 화면 값과 복사 값이 어긋나지 않는다.
+
+    사용법은 숨은 창과 같다: open_to_player(pid) → _player_copy_* 읽기 → _format_player_history_text(...)."""
+
+    _UI_ATTRS = frozenset((
+        "player_team_tbl", "player_team_award_tbl", "player_intl_tbl", "player_detail_tbl", "player_totals_tbl",
+        "player_detail_placeholder", "player_retirement_note", "player_copy_btn", "player_full_copy_btn"))
+    # 칸 위젯을 만들거나 표 크기를 맞추기만 하는 함수 — 복사에 쓰는 값은 만들지 않는다.
+    _UI_FUNCS = frozenset((
+        "_fill_player_detail_row", "_fill_player_totals_row", "_resize_self_sizing_table", "_two_line_cell",
+        "_cup_carabao_cell", "_cup_award_summary_cell", "_cl_award_summary_cell", "_comp_stat_cell",
+        "_awards_summary_cell", "_col_label", "_team_name_item", "_dim_dash_item"))
+
+    def __getattr__(self, name):
+        # 인스턴스에 없는 이름만 여기로 온다.
+        if name in self._UI_ATTRS or name in self._UI_FUNCS:
+            return _NULL_UI
+        try:
+            attr = WorldBrowserWindow.__dict__[name]
+        except KeyError:
+            raise AttributeError(name) from None
+        return attr.__get__(self, type(self)) if hasattr(attr, "__get__") else attr
+
+    def open_to_player(self, player_id):
+        self._show_player_detail(player_id)
+
+    def deleteLater(self):
+        """숨은 창을 쓰던 자리에 그대로 끼우기 위한 빈 함수 — 지울 위젯이 없다."""
 
 
 class WorldBrowserWindow(QDialog):
@@ -3727,9 +3826,9 @@ class WorldBrowserWindow(QDialog):
         hdr_row.addWidget(self._population_lbl)
         hdr_row.addStretch(1)
         _OPEN_WORLD_BROWSERS.add(self)
-        _tp0 = _time_open.perf_counter()
-        self._refresh_population_stats()
-        self._perf_open["인구 집계"] = _time_open.perf_counter() - _tp0
+        # [2026-12-23 성능, 신민용 승인] 인구 집계는 창을 먼저 띄운 뒤에 채운다(showEvent)
+        self._population_lbl.setText("<span style='color:#888;'>🌐 인구 집계 중…</span>")
+        self._pop_hold = False
         _click_lbl = QLabel("선수 클릭")
         _click_lbl.setStyleSheet("color:#888;font-size:11px;")
         hdr_row.addWidget(_click_lbl)
@@ -4216,46 +4315,49 @@ class WorldBrowserWindow(QDialog):
         popup.activateWindow()
         self._set_quick_manager_highlight(manager.get("id"))
 
-    def _assistant_year_grid(self, r):
-        """[2026-12-18 신민용 요청] 수석 시절 줄 펼침 — "모신 감독 | MG0HZD" 그리드. 값 칸을 누르고 Ctrl+C(또는
+    def _staff_year_grid(self, r):
+        """수석코치·유스 감독 시절 줄 펼침 — 위 연도별 표처럼 제목 줄 아래에 값을 한 칸씩 나눈 그리드. 값 칸을 누르고 Ctrl+C(또는
         우클릭 → 복사)하면 그 값만 복사된다(_enable_plain_copy).
-        [2026-12-23 신민용 요청] 모신 감독 오른쪽에 그 해 연봉·계약 기간(wb.get_assistant_pay)."""
-        pay = wb.get_assistant_pay(self._mgr_detail_id, r)
-        _amt = fmt_money(pay[0]) if pay else "기록 없음"
-        # (항목, 화면 글자, 복사할 글자, 항목 폭, 값 폭)
-        items = [("모신 감독", r.get("served") or "-", r.get("served") or "", 84, 170),
-                 ("연봉", _amt + ("" if not pay or pay[4] else " (감독 연봉 기준)"), _amt if pay else "", 56, 200),
-                 ("계약", f"{pay[1]}년 ({pay[2]}~{pay[3]})" if pay else "기록 없음",
-                  f"{pay[1]}년 ({pay[2]}~{pay[3]})" if pay else "", 56, 140)]
+        수석: 모신 감독 | 연봉 | 계약 | 계약 기간(wb.get_assistant_pay) · 유스 감독: 연봉 | 계약 | 계약 기간(wb.get_youth_coach_pay).
+        [2026-12-18 신민용 요청] 모신 감독 · [2026-12-23 신민용 요청] 연봉·계약, "(감독 연봉 기준)" 같은 괄호 글 없이 칸을 나눠서."""
+        _asst = r["kind"] == "assistant"
+        pay = (wb.get_assistant_pay if _asst else wb.get_youth_coach_pay)(self._mgr_detail_id, r)
+        items = [("모신 감독", r.get("served") or "-")] if _asst else []
+        if pay and pay[0]:
+            items += [("연봉", fmt_money(pay[0])), ("계약", f"{pay[1]}년"), ("계약 기간", f"{pay[2]} ~ {pay[3]}")]
+        else:
+            items += [("연봉", "기록 없음"), ("계약", "-"), ("계약 기간", "-")]
         wrap = QWidget()
         wrap.setStyleSheet("background:#2b2b33;")
         lay = QVBoxLayout(wrap)
-        lay.setContentsMargins(14, 6, 14, 6)
-        g = QTableWidget(1, 2 * len(items))
+        lay.setContentsMargins(10, 6, 10, 6)
+        g = QTableWidget(1, len(items))
+        g.setHorizontalHeaderLabels([k_ for k_, _v in items])
         g.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        g.horizontalHeader().setVisible(False)
         g.verticalHeader().setVisible(False)
-        g.verticalHeader().setDefaultSectionSize(24)
+        g.verticalHeader().setDefaultSectionSize(30)
+        _hh = g.horizontalHeader()
+        _hh.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)      # 칸 폭 같게
+        _hh.setSectionsClickable(False)
+        _hh.setHighlightSections(False)
+        _hh.setFixedHeight(26)
         g.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         g.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        g.setStyleSheet("QTableWidget{background:#1e1e24;color:#eee;gridline-color:#44444c;"
+        g.setStyleSheet("QTableWidget{background:#1e1e24;color:#fff;gridline-color:#44444c;"
                         "border:1px solid #44444c;font-size:12px;}"
-                        "QTableWidget::item:selected{background:#3b4a7a;color:#fff;}")
-        for _i, (k_, v_, copy_, kw_, vw_) in enumerate(items):
-            ki, vi = QTableWidgetItem(k_), QTableWidgetItem(v_)
-            ki.setForeground(QColor("#9fb7bd"))
-            ki.setData(_CLEAN_TEXT_ROLE, k_)
-            vi.setForeground(QColor("#ffffff"))
-            vi.setData(_CLEAN_TEXT_ROLE, copy_)
+                        "QTableWidget::item:selected{background:#3b4a7a;color:#fff;}"
+                        "QHeaderView::section{background:#252525;color:#9fb7bd;border:none;border-right:1px solid #44444c;"
+                        "border-bottom:1px solid #44444c;padding:4px;font-size:12px;}"
+                        "QHeaderView::section:last{border-right:none;}")
+        for _i, (_k, v_) in enumerate(items):
+            vi = QTableWidgetItem(v_)
+            vi.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             vi.setToolTip("클릭 후 Ctrl+C(또는 우클릭 → 복사)로 이 값만 복사할 수 있습니다")
-            g.setItem(0, 2 * _i, ki)
-            g.setItem(0, 2 * _i + 1, vi)
-            g.setColumnWidth(2 * _i, kw_)
-            g.setColumnWidth(2 * _i + 1, vw_)
+            g.setItem(0, _i, vi)
         _enable_plain_copy(g)
-        g.setFixedSize(sum(x[3] + x[4] for x in items) + 4, 24 + 4)
+        g.setFixedSize(180 * len(items) + 2, 26 + 30 + 2)      # 표가 화면보다 넓어도 오른쪽 칸이 안 잘리게 폭 고정
         lay.addWidget(g, 0, Qt.AlignmentFlag.AlignLeft)
-        _h = 24 + 4 + 12
+        _h = 26 + 30 + 2 + 12
         wrap._wb_measure = (lambda w, _h=_h: _h)
         return wrap
 
@@ -4511,6 +4613,10 @@ class WorldBrowserWindow(QDialog):
         if self._first_show_done:
             QTimer.singleShot(0, self._ensure_all_lists_fit)
 
+    def _first_population_stats(self):
+        if not self._pop_hold:             # 진행 워커가 DB를 쓰는 중이면 끝난 뒤 refresh_population_in_open_browsers가 채운다
+            self._refresh_population_stats()
+
     def _refresh_population_stats(self):
         """상단 가운데 인구 표시 — wb.get_world_population_stats 참고."""
         try:
@@ -4551,6 +4657,7 @@ class WorldBrowserWindow(QDialog):
             self._first_show_done = True
             from PyQt6.QtCore import QTimer
             QTimer.singleShot(0, self._ensure_all_lists_fit)
+            QTimer.singleShot(40, self._first_population_stats)
             # [2026-09 신설] 위 "창 전체 화면" 주석 참고 — 호출부가 show()/
             # exec()를 실제로 부르는 이 시점에, 딱 한 번만 최대화한다.
             # [2026-10 버그수정, 신민용 리포트: "창을 잡고 마우스로 움직이면 크기가 변한다"]
@@ -5283,12 +5390,13 @@ class WorldBrowserWindow(QDialog):
         먼저 이렇게 방어해둔 것과 동일한 이유 — 이 창만 목록에서 빠져있었다).
         pause 중 눌린 키 입력 자체는 막지 않고, 그 결과로 예약된 새로고침만
         보류한다 — resume 후 사용자가 다시 타이핑하면 정상적으로 반영된다."""
+        self._pop_hold = True
         self._search_debounce.stop()
 
     def resume_refresh(self):
         """pause 동안 새로 시작된 타이머는 없으므로(stop만 호출) 되돌릴 상태가
         없다 — 다음 텍스트 변경 시 디바운스가 다시 정상적으로 예약된다."""
-        pass
+        self._pop_hold = False
 
     def _refresh_league_list(self, *_a):
         # [2026-08 계측 추가, 신민용 리포트: "폰트캐싱/N+1 고쳤는데도
@@ -7228,9 +7336,6 @@ class WorldBrowserWindow(QDialog):
         tname = getattr(self, "_team_copy_name", None) or ""
         # [2026-09 신설] 새로 펼칠 때는 항상 하반기(half=False, 기존과 동일한
         # "그 해를 마무리한" 로스터)부터 보여준다 — 상반기는 버튼으로 전환.
-        widget = self._build_team_year_lineup_widget(
-            tid, year, f"{year}년 {tname} 포메이션", half=False)
-
         detail_row = target_row + 1
         tbl.insertRow(detail_row)
         # [2026-09 수정, 신민용 리포트: "보면 옆에 칸이 더 있잖아 —
@@ -7241,19 +7346,141 @@ class WorldBrowserWindow(QDialog):
         # 값이다. 8로 맞춰 카드가 행 전체를 덮게 하고, 그렇게 생긴
         # 오른쪽 공간에 재정 패널이 들어간다.
         tbl.setSpan(detail_row, 0, 1, 8)
-        tbl.setCellWidget(detail_row, 0, widget)
-        tbl.resizeRowToContents(detail_row)
-        h = widget.sizeHint().height()
-        if h > tbl.rowHeight(detail_row):
-            tbl.setRowHeight(detail_row, h + 8)
         self._team_expanded = {"year": year, "detail_row": detail_row,
-                                "half": False, "fin_mode": None}
+                                "half": False, "view": "squad"}
+        self._put_team_card(tid, year, f"{year}년 {tname} 포메이션")
         year_item = tbl.item(target_row, 0)
         if year_item:
             tbl.scrollToItem(year_item)
 
-    def _build_team_year_lineup_widget(self, tid, year, header_title, half=False,
-                                        fin_mode=None):
+    # [2026-12-23 신민용 확정] 연도 카드는 [선수단] [재정] 버튼으로 나눈다 — 새로 펼치면 항상 선수단.
+    @staticmethod
+    def _team_year_card():
+        box = QFrame()
+        box.setObjectName("teamYearCard")      # 카드 테두리가 안쪽 글자마다 붙지 않게 카드에만 건다
+        box.setStyleSheet(
+            "#teamYearCard{background:#262626;border:1px solid #3a3a3a;border-left:3px solid #4da6ff;border-radius:6px;}"
+            "#teamYearCard QLabel{background:transparent;border:none;}")
+        box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setSpacing(10)
+        return box, lay
+
+    def _add_team_view_buttons(self, row, tid, year, header_title, view):
+        for key, text in (("squad", "👥 선수단"), ("finance", "💰 재정")):
+            b = QPushButton(text)
+            b.setStyleSheet(
+                "QPushButton{background:#ffc14d;color:#1a1a1a;border:1px solid #ffc14d;border-radius:4px;padding:4px 14px;"
+                "font-size:12px;font-weight:bold;}" if key == view else
+                "QPushButton{background:#333;color:#ffc14d;border:1px solid #6b5a30;border-radius:4px;padding:4px 14px;"
+                "font-size:12px;font-weight:bold;}QPushButton:hover{background:#3d3d3d;}")
+            b.clicked.connect(lambda _=False, k=key: self._switch_team_card_view(tid, year, header_title, k))
+            row.addWidget(b)
+        row.addSpacing(10)
+
+    def _switch_team_card_view(self, tid, year, header_title, view):
+        exp = getattr(self, "_team_expanded", None)
+        if not exp or exp.get("year") != year or exp.get("view") == view:
+            return
+        exp["view"] = view
+        self._put_team_card(tid, year, header_title)
+
+    def _put_team_card(self, tid, year, header_title, fresh=False):
+        """펼친 연도 칸에 지금 고른 화면(exp의 view·half)을 보여준다. [2026-12-23 성능, 신민용 승인] 한 번 만든 화면은 칸 안에 숨겨 두었다가
+        다시 누르면 바로 보여준다 — 그 사이 세이브가 조금이라도 바뀌었거나(database._main_mark) fresh면 버리고 새로 만든다."""
+        import database
+        exp, tbl = self._team_expanded, self.team_detail_tbl
+        row = exp.get("detail_row")
+        if row is None or not (0 <= row < tbl.rowCount()):
+            return
+        half, finance = bool(exp.get("half")), exp.get("view") == "finance"
+        key, mark = "finance" if finance else ("squad", half), database._main_mark()
+        cards = exp.get("cards") if not fresh and mark is not None and mark == exp.get("mark") else None
+        host = tbl.cellWidget(row, 0) if cards else None
+        if host is None:
+            cards, host = {}, QWidget()
+            hl = QVBoxLayout(host)
+            hl.setContentsMargins(0, 0, 0, 0)
+        if key not in cards:
+            cards[key] = (self._build_team_year_finance_widget(tid, year, header_title) if finance else
+                          self._build_team_year_lineup_widget(tid, year, header_title, half=half))
+            host.layout().addWidget(cards[key])
+        for k, w in cards.items():
+            w.setVisible(k == key)
+        host.layout().activate()
+        exp.update(cards=cards, mark=mark)
+        if tbl.cellWidget(row, 0) is not host:
+            tbl.setCellWidget(row, 0, host)
+        tbl.resizeRowToContents(row)
+        h = host.sizeHint().height()
+        if h > tbl.rowHeight(row):
+            tbl.setRowHeight(row, h + 8)
+
+    def _build_team_year_finance_widget(self, tid, year, header_title):
+        """[2026-12-23 신설, 신민용 확정] 그 해 구단 재정 — 시즌 결산(내가 결산한 해는 구단 운영 창과 같은 표, 그 밖은 큰 틀 여섯 줄) +
+        1군 이적 거래(상반기 | 하반기 | 합계) + 대표 선수(최고·최저 영입·판매·연봉·몸값). 읽기 전용 — 지난 시즌은 남은 기록으로 다시
+        계산해 보여주기만 하고 저장하지 않는다(club_finance.record)."""
+        from club import club_finance as FIN
+        conn = get_conn()
+        with wb.finance_rows_cache(conn, year, FIN._family(conn, tid)):
+            return self._team_year_finance_body(conn, tid, year, header_title)
+
+    def _team_year_finance_body(self, conn, tid, year, header_title):
+        from club import club_finance as FIN
+        from ui.owner_ops_window import SETTLEMENT_NOTE, _note, _section, settlement_table
+        box, lay = self._team_year_card()
+        d = FIN.record(conn, tid, year)
+        guess = bool(d) and (d["kind"] == "expected" or (d["kind"] == "mine" and not d["settled"]))
+        head = QHBoxLayout()
+        title = QLabel(f"💰 {header_title.replace(' 포메이션', '')} 재정" + (" (예상)" if guess else ""))
+        title.setStyleSheet("color:#4da6ff;font-size:13px;font-weight:bold;")
+        head.addWidget(title)
+        self._add_team_view_buttons(head, tid, year, header_title, "finance")
+        head.addStretch(1)
+        lay.addLayout(head)
+
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        if not d:
+            left.addWidget(_section(f"🏦 {year}시즌 결산"))
+            left.addWidget(_note("이 해 이 팀의 리그 순위나 명단 기록이 없어 결산을 보여줄 수 없습니다."))
+        else:
+            left.addWidget(_section(f"🏦 {year}시즌 결산" + (" (예상 — 시즌이 끝나면 달라질 수 있음)" if guess else
+                                                          " (내 구단)" if d["kind"] == "mine" else "")))
+            if d["kind"] == "mine":
+                left.addWidget(settlement_table(conn, d))
+                left.addWidget(_note(SETTLEMENT_NOTE))
+            else:
+                left.addWidget(_record_finance_table(d))
+                left.addWidget(_note(("※ 올해는 지금 명단과 순위로 계산한 예상입니다." if guess else
+                                      "※ 그 해 명단 연봉·순위·이적 기록으로 다시 계산한 값입니다. 코치 연봉은 감독 연봉에 맞춘 추정입니다.")
+                                     + " 이적 손익에는 B군·유스와 은퇴 대체 영입, 임대료까지 들어갑니다."))
+        avail = wb.finance_availability(conn, year)
+        first, second = (wb.get_team_season_finance(tid, year, m, conn) if avail.get(m) else None for m in ("first", "second"))
+        if first or second:
+            left.addWidget(_section("🔁 1군 이적 거래"))
+            left.addWidget(_record_trade_table(first, second))
+            left.addWidget(_note("※ 상반기 = 직전 연말 이적, 하반기 = 겨울 이적. 은퇴 대체 영입과 임대 연장은 뺀 표라 위 이적 손익과 다를 수 있습니다."
+                                 + (" 내가 구단을 사기 전에 끝난 이적도 여기에는 나오지만 결산에는 들어가지 않습니다." if d and d["kind"] == "mine" else "")))
+        left.addStretch(1)
+        body = QHBoxLayout()
+        body.setSpacing(14)
+        body.addLayout(left, 1)
+        if first or second:
+            if first and second:
+                fin, mode = wb.get_team_season_finance(tid, year, "both", conn), "both"
+                if not avail.get("both"):           # 진행 중인 해 — 연봉·몸값은 지금 명단(하반기) 기준
+                    fin.update({k: second[k] for k in ("최고 연봉", "최저 연봉", "최고 몸값", "최저 몸값")})
+            else:
+                fin, mode = (first, "first") if first else (second, "second")
+            body.addWidget(_build_team_finance_panel(
+                fin, mode, on_click=self._player_click_at_year(year),
+                rows=[k for k in wb.FINANCE_ROW_ORDER if not k.startswith("임대")]), 0, Qt.AlignmentFlag.AlignTop)
+        lay.addLayout(body)
+        return box
+
+    def _build_team_year_lineup_widget(self, tid, year, header_title, half=False):
         """[2026-08 신설] wb.get_team_season_lineup()이 돌려주는 그 해
         슬롯별 선수(이름만, 신민용 요청대로 OVR 없음)를 국가 검색 스쿼드
         카드(_build_country_squad_detail_widget)와 같은 스타일로 그린다.
@@ -7278,27 +7505,11 @@ class WorldBrowserWindow(QDialog):
         무관하게 완전히 동일하다(어느 표에서 읽어왔든 starters/bench
         형식이 같으므로). 주전/스쿼드/요약 복사 버튼도 여기서 만든
         starters/bench를 그대로 참조하므로 자동으로 "지금 보고 있는
-        반기" 기준으로 복사된다."""
+        반기" 기준으로 복사된다.
+
+        [2026-12-23 신민용 확정] 재정은 [재정] 버튼(_build_team_year_finance_widget)으로 나눴다 — 여기는 선수단만."""
         data = wb.get_team_season_lineup(tid, year, half=half)
-        # [2026-09 신설] 우측 재정 패널 — fin_mode가 None이면 지금 보고 있는
-        # 반기를 그대로 따라간다(신민용: "상반기 포메이션이 뜨면 우측에
-        # 상반기 관련 정보들이 뜨는거지"). "총합" 버튼만 both로 바꾼다.
-        _fin_avail = wb.finance_availability(get_conn(), year)
-        _fin_mode = fin_mode or ("first" if half else "second")
-        if not _fin_avail.get(_fin_mode):
-            # 아직 진행되지 않은 반기(예: 2001년 3주차의 하반기)는 안 띄운다.
-            _fin_mode = None
-        _fin = (wb.get_team_season_finance(tid, year, _fin_mode)
-                if _fin_mode else None)
-        box = QFrame()
-        box.setStyleSheet(
-            "background:#262626;border:1px solid #3a3a3a;border-left:3px solid #4da6ff;"
-            "border-radius:6px;")
-        # [2026-09] 셀 폭을 꽉 채워야 오른쪽 끝 재정 패널이 제자리에 간다.
-        box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        lay = QVBoxLayout(box)
-        lay.setContentsMargins(16, 12, 16, 14)
-        lay.setSpacing(10)
+        box, lay = self._team_year_card()
 
         starters = data.get("starters") or []
         bench = data.get("bench") or []
@@ -7310,6 +7521,7 @@ class WorldBrowserWindow(QDialog):
         title = QLabel(f"🧩 {header_title}")
         title.setStyleSheet("color:#4da6ff;font-size:13px;font-weight:bold;")
         header_row.addWidget(title)
+        self._add_team_view_buttons(header_row, tid, year, header_title, "squad")
         _btn_qss = (
             "QPushButton{background:#333;color:#ddd;border:1px solid #4a4a4a;"
             "border-radius:4px;padding:3px 10px;font-size:11px;}"
@@ -7432,10 +7644,6 @@ class WorldBrowserWindow(QDialog):
             lay.addWidget(live_note)
 
         formation = data.get("formation") or "4-4-2"
-        # [2026-09 수정, 신민용 요청: "총합 버튼은 구단 사용 금액 위에
-        # 크게 만들고 싶어 — 위치는 포메이션 표시하는 줄 우측 끝이야"]
-        # 포메이션 라벨 줄을 가로 행으로 바꿔 왼쪽엔 라벨, 오른쪽 끝엔
-        # 총합 버튼을 둔다(그 아래 우측에 오는 재정 패널 바로 위가 된다).
         _form_row = QHBoxLayout()
         _form_row.setContentsMargins(0, 0, 0, 0)
         if data.get("formation"):
@@ -7484,34 +7692,7 @@ class WorldBrowserWindow(QDialog):
         except Exception as _e_bd:
             print(f"[포지션 인원 표시] 집계 실패(표시만 생략): {_e_bd}")
         _form_row.addStretch(1)
-        # 총합은 그 해가 끝나야 성립하므로(상반기+하반기 전체) 진행 중인
-        # 연도에서는 버튼 자체를 만들지 않는다.
-        if _fin_avail.get("both"):
-            _total_btn = QPushButton("📊 총합")
-            _total_btn.setMinimumHeight(32)
-            _total_btn.setMinimumWidth(110)
-            _total_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            _total_btn.setStyleSheet(
-                ("QPushButton{background:#ffc14d;color:#1a1a1a;border:none;"
-                 "border-radius:5px;padding:5px 16px;font-size:13px;"
-                 "font-weight:bold;}")
-                if _fin_mode == "both" else
-                ("QPushButton{background:#333;color:#ffc14d;"
-                 "border:1px solid #ffc14d;border-radius:5px;padding:5px 16px;"
-                 "font-size:13px;font-weight:bold;}"
-                 "QPushButton:hover{background:#3d3d3d;}"))
-            _total_btn.clicked.connect(
-                lambda: self._switch_team_finance_mode(
-                    tid, year, header_title,
-                    None if _fin_mode == "both" else "both"))
-            _form_row.addWidget(_total_btn)
         lay.addLayout(_form_row)
-
-        # [2026-09 신설, 신민용 확정] 집계 7줄은 포메이션 라벨 바로 아래,
-        # 선수 그림 위에 가로로 눕혀서 보여준다(_build_team_finance_summary
-        # 정의부 주석 참고). 우측 패널에는 대표 선수 줄과 임대료만 남는다.
-        if _fin:
-            lay.addWidget(_build_team_finance_summary(_fin, _fin_mode))
 
         slot_players = [(s.get("slot") or "", s.get("display_name"), s.get("id"),
                          s.get("is_foreign", False)) for s in starters]
@@ -7537,14 +7718,6 @@ class WorldBrowserWindow(QDialog):
                                            on_assistant_click=self._on_assistant_click,
                                            youth=self._youth_for_card(tid, year))
         content_row.addWidget(roster, 1)
-        # [2026-09 신설] 피치(좌)/명단(중) 오른쪽 끝(표의 마지막 컬럼
-        # "국내슈퍼컵" 아래)에 재정 패널을 붙인다. 명단이 stretch=1로
-        # 남는 폭을 먹으므로 패널은 자연히 오른쪽 끝에 정렬된다.
-        if _fin:
-            content_row.addWidget(
-                _build_team_finance_panel(_fin, _fin_mode,
-                                           on_click=self._player_click_at_year(year)),
-                0, Qt.AlignmentFlag.AlignTop)
         lay.addLayout(content_row)
         return box
 
@@ -7576,16 +7749,8 @@ class WorldBrowserWindow(QDialog):
         exp = getattr(self, "_team_expanded", None)
         if not exp or exp.get("year") != year:
             return
-        tbl = self.team_detail_tbl
-        detail_row = exp.get("detail_row")
-        if detail_row is None or not (0 <= detail_row < tbl.rowCount()):
-            return
-        new_widget = self._build_team_year_lineup_widget(tid, year, header_title, half=_half)
-        tbl.setCellWidget(detail_row, 0, new_widget)
-        tbl.resizeRowToContents(detail_row)
-        h = new_widget.sizeHint().height()
-        if h > tbl.rowHeight(detail_row):
-            tbl.setRowHeight(detail_row, h + 8)
+        exp.update(view="squad", half=bool(_half))
+        self._put_team_card(tid, year, header_title, fresh=True)
 
     def _switch_team_lineup_half(self, tid, year, header_title, half):
         """[2026-09 신설, 신민용 요청: "시즌 중 이적한 경우 상반기엔
@@ -7600,45 +7765,8 @@ class WorldBrowserWindow(QDialog):
             return
         if bool(exp.get("half")) == bool(half):
             return
-        tbl = self.team_detail_tbl
-        detail_row = exp.get("detail_row")
-        if detail_row is None or not (0 <= detail_row < tbl.rowCount()):
-            return
-        # [2026-09] 반기를 바꾸면 재정 패널도 그 반기를 따라가야 하므로
-        # "총합" 고정을 푼다(fin_mode=None → 지금 보는 반기를 따름).
-        new_widget = self._build_team_year_lineup_widget(
-            tid, year, header_title, half=half, fin_mode=None)
-        tbl.setCellWidget(detail_row, 0, new_widget)
-        tbl.resizeRowToContents(detail_row)
-        h = new_widget.sizeHint().height()
-        if h > tbl.rowHeight(detail_row):
-            tbl.setRowHeight(detail_row, h + 8)
         exp["half"] = bool(half)
-        exp["fin_mode"] = None
-
-    def _switch_team_finance_mode(self, tid, year, header_title, fin_mode):
-        """[2026-09 신설, 신민용 요청: "맨 위에 총합 버튼"] 우측 재정
-        패널만 상반기/하반기 -> 총합으로 바꾼다. 포메이션은 "상반기"나
-        "하반기" 둘 중 하나일 수밖에 없어서(합쳐진 포메이션이라는 건
-        없다) 총합은 금액 패널에만 적용된다 — 같은 버튼을 다시 누르면
-        fin_mode=None으로 돌아가 지금 보고 있는 반기를 다시 따른다.
-        위젯 교체 방식은 _switch_team_lineup_half와 완전히 동일하다."""
-        exp = getattr(self, "_team_expanded", None)
-        if not exp or exp.get("year") != year:
-            return
-        tbl = self.team_detail_tbl
-        detail_row = exp.get("detail_row")
-        if detail_row is None or not (0 <= detail_row < tbl.rowCount()):
-            return
-        new_widget = self._build_team_year_lineup_widget(
-            tid, year, header_title, half=bool(exp.get("half")),
-            fin_mode=fin_mode)
-        tbl.setCellWidget(detail_row, 0, new_widget)
-        tbl.resizeRowToContents(detail_row)
-        h = new_widget.sizeHint().height()
-        if h > tbl.rowHeight(detail_row):
-            tbl.setRowHeight(detail_row, h + 8)
-        exp["fin_mode"] = fin_mode
+        self._put_team_card(tid, year, header_title)
 
     def _open_world_browser_from_team_lineup(self, starters, row):
         """[2026-08 신설] 팀 검색의 그 해 포메이션 표에서 이름을 클릭하면
@@ -10260,12 +10388,11 @@ class WorldBrowserWindow(QDialog):
             # 나중에 일어난 일이 위(아래가 먼저 일어난 일). 데이터(note — 복사 텍스트도 씀)는 그대로.
             _note_disp = "\n".join(reversed([x for x in note.split(" · ") if x])) if note else ""
             yt.setCellWidget(i, 5, self._two_line_cell(_note_disp or "-", _nc if note else "#555"))
-            if _key in _exp and r["kind"] == "assistant":
-                # [2026-12-18] 수석 시절 펼침 — 그리드(항목 | 값). 칸을 누르고 Ctrl+C·우클릭 복사로 값만(감독 이름) 복사.
-                # 나중에 그 해 수석 기록을 더 넣을 수 있게 줄 단위 표로 둔다.
+            if _key in _exp and r["kind"] in ("assistant", "youth"):
+                # [2026-12-18 · 2026-12-23] 수석·유스 감독 시절 펼침 — 제목 줄 + 값 칸 그리드(_staff_year_grid)
                 _ti += 1
                 yt.setSpan(_ti, 0, 1, 6)
-                yt.setCellWidget(_ti, 0, self._assistant_year_grid(r))
+                yt.setCellWidget(_ti, 0, self._staff_year_grid(r))
                 continue
             if _key in _exp:
                 _ti += 1
@@ -10475,7 +10602,7 @@ class WorldBrowserWindow(QDialog):
             self.open_to_player(pid)
 
     def _manager_year_detail_text(self, b, r):
-        """연도 펼침 줄 글자 — 그 해 전술(감독 스타일 4종), 연봉·계약 기간, 주로 쓴 포메이션. 유스 감독 줄은 연봉·계약만.
+        """연도 펼침 줄 글자 — 그 해 전술(감독 스타일 4종), 연봉·계약 기간, 주로 쓴 포메이션. 수석·유스 감독 줄은 _staff_year_grid.
         [2026-10 감독 연봉] 연봉·계약 줄은 주 포메이션 앞 — 그 해에 적용된 계약(부임 또는 재계약).
         승강 조정 조항으로 금액이 바뀐 해는 "(승격 조정)" 같은 비고를 붙인다(manager_salary 참고)."""
         _k = "<span style='color:#c9b6ff;font-weight:bold;'>"
@@ -10488,12 +10615,6 @@ class WorldBrowserWindow(QDialog):
             return (f"💰 {_k}연봉</span>&nbsp;&nbsp;{_v}{fmt_money(amt)}</span>"
                     + (f" {_dim}({note})</span>" if note else "")
                     + f" · 계약 {_v}{n_}년</span> ({s_}~{u_})")
-        if r["kind"] == "youth":
-            # [2026-12-23 신민용 요청: "유스 감독도 연도를 누르면 연봉"] 전술·포메이션은 없고 연봉 줄만.
-            _yp = wb.get_youth_coach_pay(self._mgr_detail_id, r)
-            if not (_yp and _yp[0]):
-                return f"💰 {_k}연봉</span>&nbsp;&nbsp;기록 없음"
-            return _pay_text(_yp, "" if _yp[4] else "1군 감독 연봉 기준")
         # [2026-11-15 신민용 요청: "전술 위에 한 줄 — 구단이 그 당시 목표했던 내용, 국대도 마찬가지"]
         # 클럽 = 그 시즌 구단 목표(world_browser.get_manager_career의 club_objective),
         # 대표팀·U-23 = 그 해 본선 대회별 목표(national_objectives / oly_objectives — 예선·평가전은 목표 없음).
@@ -14538,7 +14659,9 @@ class WorldBrowserWindow(QDialog):
         전환돼버려, 사용자가 보고 있던 국가/팀 검색 화면이 계속 다른
         탭으로 튀는 문제가 생긴다. 그래서 화면에 띄우지 않는 별도
         WorldBrowserWindow 인스턴스를 하나 더 만들어 그 안에서만 조회하고
-        끝나면 버린다. 기존 country_copy_btn/team_copy_btn(그 나라/팀
+        끝나면 버린다. [2026-12-23] 이제 숨은 창 대신 _CopyHarvester(같은
+        함수로 값만 모으고 화면은 안 그림)를 쓴다 — 누를 때마다 창을 새로
+        짓고 선수마다 표를 그려 멈추던 것. 기존 country_copy_btn/team_copy_btn(그 나라/팀
         자체의 트로피·시즌 기록 텍스트를 복사)과는 전혀 다른 기능 —
         여기서는 이 스쿼드에 속한 선수 개개인의 [선수 기록] 텍스트를
         모아서 한 번에 복사한다.
@@ -14600,7 +14723,7 @@ class WorldBrowserWindow(QDialog):
         ids = [i for i in dict.fromkeys(ids) if i is not None]
         if not ids:
             return
-        harvester = WorldBrowserWindow(self)
+        harvester = _CopyHarvester()
         texts = []
         try:
             for pid in ids:
@@ -14929,7 +15052,7 @@ class WorldBrowserWindow(QDialog):
 
         # ── 선수별 그 해 기록 수집(get_ai_player_career_history가 이미
         # 만들어둔 상/하반기 분리 결과를 그대로 재사용) ──
-        harvester = WorldBrowserWindow(self)
+        harvester = _CopyHarvester()
         per_player = {}
         try:
             for pid in all_ids:

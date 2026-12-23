@@ -1505,10 +1505,21 @@ def get_team_ps_map(conn, team_ids) -> dict:
     # 시드가 아직 한 번도 안 된 팀(이론상 거의 없음, 게임 시작 시 전 팀
     # 시드됨)은 team_power_rating 행 자체가 없을 수 있어 폴백 seed 계산.
     missing = [tid for tid in team_ids if tid not in found]
-    for tid in missing:
-        ps, _ = _team_seed_ab(conn, tid, {})
-        found[tid] = ps
+    if missing:
+        from database import aip_generation
+        if _SEED_PS_MEMO["gen"] != aip_generation():
+            _SEED_PS_MEMO.update(gen=aip_generation(watch=True), ps={})
+        memo = _SEED_PS_MEMO["ps"]
+        for tid in missing:
+            ps = memo.get(tid)
+            if ps is None:
+                ps = memo[tid] = _team_seed_ab(conn, tid, {})[0]
+            found[tid] = ps
     return found
+
+
+# [2026-12-24 성능] 첫 시즌에는 팀 PS 행이 없어 매주 전 팀의 시작 점수를 다시 계산했다. 선수 표(ai_players)가 바뀌면 버린다.
+_SEED_PS_MEMO = {"gen": None, "ps": {}}
 
 
 def flush_opp_strength(conn, season: int, acc: dict):

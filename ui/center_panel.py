@@ -2460,6 +2460,8 @@ class CenterPanel(QWidget):
         안 막히는데, 검색창 디바운스 타이머(250ms)가 워커와 같은 풀 커넥션을
         건드려서 "not an error"/"no transaction is active" 류 크래시의
         실제 원인 중 하나였다(다른 타이머는 이미 다 막아뒀는데 이 창만 누락)."""
+        if pause:
+            self._drop_world_keep()          # 진행하면 보관해 둔 기록실 창은 옛 내용이 된다
         for win in (getattr(self, "_schedule_win", None), getattr(self, "_standings_win", None),
                     getattr(self, "_world_win", None)):
             if win is None:
@@ -2723,6 +2725,50 @@ class CenterPanel(QWidget):
             self._proc_overlay.show_progress(
                 f"⏳ {label}...", done, total, unit="단계")
 
+    # ── 연도 전환이 끊겼을 때 알림 ──
+    def _show_offseason_error(self, err):
+        """err = game_engine.pop_offseason_error(). 저장하지 않고 끄면 돌아갈 시점(디스크에 있는 세이브)을 함께 보여준다."""
+        import os
+        import sqlite3
+        import database
+        from pathlib import Path
+        back = None
+        try:
+            database.wait_for_pending_flush(timeout=60)          # 진행 중이던 자동저장이 있으면 끝난 뒤의 파일을 본다
+            conn = sqlite3.connect(Path(database.DB_PATH).resolve().as_uri() + "?mode=ro", uri=True, timeout=3)
+            try:
+                back = conn.execute("SELECT current_year, current_week FROM season_state WHERE id=1").fetchone()
+            finally:
+                conn.close()
+        except Exception as e:
+            print(f"[연도 전환 오류 안내] 저장된 시점을 읽지 못함: {e!r}")
+        can_quit = bool(database.USE_MEMORY_DB and back and back[0] <= err["year"])
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Critical)
+        box.setWindowTitle("연도 전환 오류")
+        box.setText(f"{err['year']}년 연도 전환이 중간에 끊겼습니다.\n\n{err['msg']}")
+        info = ("이적·보충·감독 교체·OVR 기록 가운데 뒤쪽 처리가 빠졌을 수 있습니다. 이 상태는 아직 저장하지 않았습니다.\n\n")
+        if can_quit:
+            info += (f"· 저장하지 않고 끄기: 다음에 켜면 {back[0]}년 {back[1]}주차부터 다시 진행합니다. "
+                     "오류를 고친 뒤 이어 하려면 이쪽을 고르세요.\n"
+                     "· 그대로 계속: 빠진 처리는 되돌릴 수 없습니다.\n\n")
+        info += "어디서 난 오류인지는 DB 폴더의 live_sim.log에 적혀 있습니다."
+        box.setInformativeText(info)
+        quit_btn = box.addButton("저장하지 않고 끄기", QMessageBox.ButtonRole.DestructiveRole) if can_quit else None
+        keep_btn = box.addButton("그대로 계속" if can_quit else "확인", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep_btn)
+        box.setEscapeButton(keep_btn)
+        box.exec()
+        if quit_btn is not None and box.clickedButton() is quit_btn:
+            # 보통 종료는 지금 상태를 저장하므로 여기서 바로 끝낸다. 기록 DB에 먼저 적힌 다음 해 기록은 다시 켤 때 정리된다
+            # (database._repair_future_hist_data — 비정상 종료 때와 같은 길).
+            try:
+                database.history_drain()
+            except Exception as e:
+                print(f"[연도 전환 오류 안내] 기록 저장 대기 실패: {e!r}")
+            database._history_log(f"[끄기] 연도 전환 오류로 저장하지 않고 끔 — 세이브는 {back[0]}년 {back[1]}주차")
+            os._exit(0)
+
     # ── 진행 바 시간 예측(ui/progress_time — 화면 전용) ──
     def _pt_begin(self, week, year, n, p):
         """week주차부터 n주의 예측을 시작한다. 쓸 수 없으면 False(예전 방식 바)."""
@@ -2742,7 +2788,9 @@ class CenterPanel(QWidget):
         _pt_call(m, "finish" if ok and self._pt_keep else "abort")
 
     def _on_advance_finished(self):
-        self._pt_end(True)
+        from game_engine import pop_offseason_error
+        _terr = pop_offseason_error()
+        self._pt_end(_terr is None)
         from PyQt6.QtWidgets import QApplication
         QApplication.restoreOverrideCursor()
         self._hide_processing_overlay()
@@ -2750,6 +2798,8 @@ class CenterPanel(QWidget):
         if self.main_win:
             self.main_win.setEnabled(True)
         self._toggle_popup_timers(pause=False)
+        if _terr:
+            self._show_offseason_error(_terr)
 
         # ── 묶음 진행 상태 갱신 ──
         if self._step_mode:
@@ -3132,6 +3182,8 @@ class CenterPanel(QWidget):
 
     def _on_year_step_finished(self):
         from PyQt6.QtWidgets import QApplication
+        from game_engine import pop_offseason_error
+        _terr = pop_offseason_error()          # 전환이 끊겼으면 여러 해를 넘기는 중이라도 멈추고 알린다
         self._year_weeks_done += 1
         # [2026-10] 1년 진행 중에도 주마다(워커가 끝난 직후 — DB를 아무도 안 쓰는 순간)
         # 세계축구기록실 상단 인구를 갱신한다 — 시즌 전환 직후 바로 바뀐 숫자가 보인다.
@@ -3157,6 +3209,8 @@ class CenterPanel(QWidget):
         if p2.get("current_team_id"):
             # 정상적으로는 _skip_join_lock 때문에 일어나지 않지만, 방어적으로.
             self._finalize_year_mode(refresh=True)
+            if _terr:
+                self._show_offseason_error(_terr)
             show_toast(self, "⚽ 팀에 입단해서 1년 넘기기를 마쳤습니다", "#006622", 2000)
             return
 
@@ -3191,6 +3245,8 @@ class CenterPanel(QWidget):
 
         if self._year_weeks_done >= self._year_weeks_total:
             self._finalize_year_mode(refresh=True, revert_mode=False)
+            if _terr:
+                self._show_offseason_error(_terr)
             show_toast(self, "🗓 연도 넘기기 완료!", "#006622", 2000)
             # [2026-12-04 유스 흐름 A] 넘기기가 프리시즌 1주차에서 끝났고 유스 소속이면 그 주의 자동 오퍼 창을 띄운다.
             # [2026-12-11 버그수정, 신민용 리포트: "1년씩 돌리면 유스팀 1주차에 오퍼가 안 뜬다"] "이번 구간 자동 오퍼를 이미 띄움"
@@ -3210,6 +3266,11 @@ class CenterPanel(QWidget):
         if self._auto_commit_forced_nationality(intl_engine):
             show_toast(self, "🌍 만 22세 국적을 원 국적으로 자동 확정하고 계속 진행합니다",
                        "#1a4d8f", 2000)
+
+        if _terr:                              # 고른 뒤 '이어하기' 버튼으로 남은 해를 계속할 수 있다
+            self._pause_year_mode(refresh=True)
+            self._show_offseason_error(_terr)
+            return
 
         # 계속 다음 주로.
         QApplication.processEvents()
@@ -5135,14 +5196,36 @@ class CenterPanel(QWidget):
         self._new_world_win().show()
 
     def _new_world_win(self):
-        """기록실 창을 만들기만 한다(표시는 부른 쪽에서) — 이 창 하나를 메인 메뉴·가족·내 구단·구단 구매가 같이 쓴다."""
+        """기록실 창을 만들기만 한다(표시는 부른 쪽에서) — 이 창 하나를 메인 메뉴·가족·내 구단·구단 구매가 같이 쓴다.
+        [2026-12-23 성능, 신민용 승인] 닫은 창은 하나만 보관해 두고, 만든 뒤로 세이브가 전혀 바뀌지 않았으면 그대로 다시 쓴다(마지막에 보던
+        화면으로 열린다). 조금이라도 바뀌었거나 진행을 시작하면 버리고 새로 만든다."""
+        import database
+        keep = getattr(self, "_world_keep", None)
+        if keep is not None and keep[1] is not None and keep[1] == database._main_mark():
+            self._world_win, self._world_keep = keep[0], None
+            return self._world_win
+        self._drop_world_keep()
         from ui.world_browser_window import WorldBrowserWindow
-        self._world_win = WorldBrowserWindow(self)
+        mark = database._main_mark()
+        win = self._world_win = WorldBrowserWindow(self)
 
         def _clear_world(*_a):
             self._world_win = None
-        self._world_win.finished.connect(_clear_world)
-        return self._world_win
+            self._drop_world_keep()
+            self._world_keep = (win, mark)
+        win.finished.connect(_clear_world)
+        return win
+
+    def _drop_world_keep(self):
+        """보관해 둔 기록실 창을 지운다. 그 창에서 연 다른 창이 아직 떠 있으면 같이 닫히지 않게 그대로 둔다."""
+        keep, self._world_keep = getattr(self, "_world_keep", None), None
+        if keep is None:
+            return
+        try:
+            if not any(w.isWindow() and w.isVisible() for w in keep[0].findChildren(QWidget)):
+                keep[0].deleteLater()
+        except RuntimeError:
+            pass
 
     def _do_game_mode(self):
         """[2026-12-12] 게임 모드 창 — 같은 종류 창은 하나만(이미 떠 있으면 앞으로)."""
@@ -5492,6 +5575,8 @@ class CenterPanel(QWidget):
         self._owner_win.changed.connect(_box_refresh)
         self._owner_win.open_record.connect(self._open_world_record)       # [2026-12-22] 감독 후보 기록실 버튼
         self._owner_win.money_changed.connect(self._on_owner_changed)     # [2026-12-22] 감독 위약금 — 상단 재산 갱신
+        if getattr(self, "owner_box", None) is not None:
+            self._owner_win.buy_requested.connect(self.owner_box.open_buy_window)     # [2026-12-24] 내 구단 창의 구단 구매하기
 
         def _clear_owner(*_a):
             self._owner_win = None

@@ -13,7 +13,7 @@
     구단 예산끼리는 절대 자동으로 합치거나 옮기지 않는다. 같은 대회 소유 구단 간 거래 제한 같은
     규칙은 아직 없다(필요하면 나중에 별도로).
   · 역할 구분 — "구단주일 때는 감독만 선임, 감독일 때는 선수 영입(금액 한도 있음)".
-      구단주: 구단 예산에 돈을 넣고(owner_invest), 감독을 바꾼다(owner_manager.change_manager).
+      구단주: 이적 투자금을 넣고(owner_invest), 감독을 바꾼다(owner_manager.change_manager).
               선수 영입은 직접 못 한다.
       사용자 감독: 선수 영입은 구단 예산 한도 안에서만 — club_budget_spend가 그 한도 검사 창구다.
               (감독 모드 화면·영입 흐름은 아직 없다. 감독 모드를 만들 때 이 함수로 붙인다.)
@@ -31,6 +31,7 @@
     부임은 연도 전환의 감독 시장이 기존 감독을 평가한 직후(apply_owner_appointments)다. 위약금은 개인 자산에서 낸다.
 
 금액 단위는 게임 공통 천원(fmt_money와 같다)."""
+import json
 import sqlite3
 
 from constants import INTL_CALLUP_WEEK, INTL_OFFSEASON_WEEK_END
@@ -83,12 +84,16 @@ RESET_TABLES = ("club_ownership", "club_budget", "club_budget_log", "team_custom
 def create_tables(c):
     for s in DDL:
         c.execute(s)
+    if "log_from" not in {r[1] for r in c.execute("PRAGMA table_info(club_ownership)")}:
+        c.execute("ALTER TABLE club_ownership ADD COLUMN log_from TEXT")       # 산 때까지의 마지막 이적 기록 번호(club_finance.log_mark)
     from club import owner_manager
     owner_manager.create_tables(c)
     from club import owner_staff
     from club import owner_talks
     owner_staff.create_tables(c)
     owner_talks.create_tables(c)
+    from founding import club_founding
+    club_founding.create_tables(c)         # [2026-12-23] 구단 창설
     # [2026-12-19] 구단 가격의 부수 평균(_played_tiers)이 구단별 지난 시즌 리그를 빨리 찾게 — 기존 세이브는 처음 불러올 때
     # 한 번 만들어진다. hist가 아직 없거나(구세이브 변환 중 등) 표가 없으면 조용히 넘어간다(가격 계산은 색인 없이도 맞다).
     try:
@@ -383,7 +388,7 @@ def club_price(team_id, year=None, conn=None):
 def _team_row(conn, team_id):
     return conn.execute(
         """SELECT t.id, t.name AS tname, cn.name AS cname, cn.grade AS ngrade, l.tier AS tier
-           FROM teams t JOIN leagues l ON t.league_id = l.id
+           FROM teams t JOIN leagues l ON l.id = COALESCE(t.league_id, t.join_league_id)
            JOIN countries cn ON l.country_id = cn.id WHERE t.id=?""", (team_id,)).fetchone()
 
 
@@ -587,6 +592,27 @@ def save_soon():
         print(f"[구단주] 자동저장 실패(다음 자동저장 때 저장됨): {e}")
 
 
+def _take_club(conn, team_id, year, week, paid):
+    """내 구단으로 만든다(구매·창설 공통) — 돈을 빼고 소유 기록·예산·메인 화면 자리를 만든다. 반환 소유 기록 id."""
+    conn.execute("UPDATE my_player SET total_assets = total_assets - ? WHERE id=1", (paid,))
+    oid = conn.execute("INSERT INTO club_ownership(team_id, start_year, start_week, price_paid) "
+                       "VALUES(?,?,?,?)", (team_id, year, week, paid)).lastrowid
+    from club import club_finance                 # 이미 끝난 이적은 내 이적 손익에 넣지 않는다
+    conn.execute("UPDATE club_ownership SET log_from=? WHERE id=?", (json.dumps(club_finance.log_mark(conn)), oid))
+    conn.execute("INSERT OR IGNORE INTO club_budget(team_id, balance) VALUES(?, 0)", (team_id,))
+    # [2026-12-19] 메인 화면 자리가 비어 있으면 새로 산 구단을 바로 올린다(정한 적이 없으면 구매 순 앞 3개라 그대로)
+    try:
+        if has_saved_featured(conn):
+            cur = featured_team_ids(conn)
+            if len(cur) < FEATURED_MAX and int(team_id) not in cur:
+                conn.execute("DELETE FROM club_owner_featured")
+                conn.executemany("INSERT INTO club_owner_featured(slot, team_id) VALUES(?,?)",
+                                 [(0, None)] + [(i + 1, x) for i, x in enumerate(cur + [int(team_id)])])
+    except sqlite3.OperationalError:
+        pass
+    return oid
+
+
 def buy_club(team_id, conn=None):
     """오프시즌에 구단을 산다(B군도 함께). 내 총자산에서 가격을 뺀다. 여러 구단 소유 가능, 산하(B)팀 단독·군팀 불가."""
     conn, own = _with_conn(conn)
@@ -613,20 +639,7 @@ def buy_club(team_id, conn=None):
             return _fail("가격 계산 불가")
         if assets < price:
             return _fail("자산 부족", price=price, assets=assets)
-        conn.execute("UPDATE my_player SET total_assets = total_assets - ? WHERE id=1", (price,))
-        conn.execute("INSERT INTO club_ownership(team_id, start_year, start_week, price_paid) "
-                     "VALUES(?,?,?,?)", (team_id, year, week, price))
-        conn.execute("INSERT OR IGNORE INTO club_budget(team_id, balance) VALUES(?, 0)", (team_id,))
-        # [2026-12-19] 메인 화면 자리가 비어 있으면 새로 산 구단을 바로 올린다(정한 적이 없으면 구매 순 앞 3개라 그대로)
-        try:
-            if has_saved_featured(conn):
-                cur = featured_team_ids(conn)
-                if len(cur) < FEATURED_MAX and int(team_id) not in cur:
-                    conn.execute("DELETE FROM club_owner_featured")
-                    conn.executemany("INSERT INTO club_owner_featured(slot, team_id) VALUES(?,?)",
-                                     [(0, None)] + [(i + 1, x) for i, x in enumerate(cur + [int(team_id)])])
-        except sqlite3.OperationalError:
-            pass
+        _take_club(conn, team_id, year, week, price)
         conn.commit()
         from club import owner_staff                 # [2026-12-22 3-1단계] 감독·코치 계약과 연봉 장부 시작
         owner_staff.refresh(conn)
@@ -642,7 +655,8 @@ def buy_club(team_id, conn=None):
 
 def sell_club(team_id, conn=None):
     """오프시즌에 소유 구단 하나를 지금 가격으로 판다(B군도 함께). 그 구단의 남은 예산도 돌려받는다(다른 소유 구단
-    예산은 그대로). 이미 위약금을 내고 정해 둔 새 감독은 팔아도 그대로 부임한다."""
+    예산은 그대로). 이미 위약금을 내고 정해 둔 새 감독은 팔아도 그대로 부임한다.
+    [2026-12-23] 직접 만든 구단은 매각 금지 기간과 매각가가 따로 있다(founding/club_founding.py sale_block·sale_price)."""
     conn, own = _with_conn(conn)
     try:
         year, week = _clock(conn)
@@ -652,54 +666,44 @@ def sell_club(team_id, conn=None):
         if not o:
             return _fail("소유한 구단이 아님")
         tid = o["team_id"]
-        price = club_price(tid, year, conn) or 0
-        left = club_budget(tid, conn)
-        if left:
-            _budget_add(conn, tid, -left, "withdraw", "매각 정산", year, week)
+        from founding import club_founding
+        why = club_founding.sale_block(tid, conn)
+        if why:
+            return _fail(why)
+        price = club_founding.sale_price(tid, year, conn) or 0
         from club import owner_manager
         from club import owner_staff
         clk = owner_manager._now(conn)
-        owner_staff.settle(conn, clk, commit=False)      # 리그가 끝난 해의 연봉이 아직이면 먼저 낸다
-        debt = owner_staff.on_sell(conn, tid, clk)       # 못 낸 감독·코치 연봉은 매각 대금에서 뺀다
-        conn.execute("UPDATE my_player SET total_assets = total_assets + ? WHERE id=1", (price + left - debt,))
+        owner_staff.settle(conn, clk, commit=False)      # 리그가 끝난 해의 결산이 아직이면 먼저 한다(흑자면 예산이 늘어 아래에서 돌려받는다)
+        from club import club_finance
+        what = "연말 이적 손익" + ("·클럽 월드컵 상금" if club_finance._pending_cwc(conn, tid) else "")
+        moved, owe = club_finance.sell_transfers(conn, tid, clk)      # 아직 결산하지 않은 이적 손익(1주차 매각 = 직전 연말 이적)·클럽 월드컵 상금
+        from club import club_invest
+        fund = club_invest.on_sell(conn, tid, (year, week))   # 안 쓴 이적 투자금 — 돌려받는다
+        left = club_budget(tid, conn)
+        if left:
+            _budget_add(conn, tid, -left, "withdraw", "매각 정산", year, week)
+        debt = owner_staff.on_sell(conn, tid, clk) + owe      # 못 낸 연봉·시즌 결산은 매각 대금에서 뺀다
+        conn.execute("UPDATE my_player SET total_assets = total_assets + ? WHERE id=1", (price + left + fund - debt,))
         conn.execute("UPDATE club_ownership SET end_year=?, end_week=?, sale_price=?, "
                      "pending_manager_id=NULL, pending_years=0 WHERE id=?", (year, week, price, o["id"]))
         conn.commit()
         name = conn.execute("SELECT name FROM teams WHERE id=?", (tid,)).fetchone()
         _log(f"🏟️ 구단 매각: {name[0] if name else tid}  +{_fmt(price)}"
-             + (f" · 남은 예산 +{_fmt(left)}" if left else "")
-             + (f" · 밀린 감독·코치 연봉 -{_fmt(debt)}" if debt else ""), year, week)
+             + (f" · 남은 예산 +{_fmt(left)}" if left else "") + (f" · 안 쓴 투자금 +{_fmt(fund)}" if fund else "")
+             + (f" · 밀린 미지급금 -{_fmt(debt - owe)}" if debt > owe else "")
+             + (f" · {what} {'+' if moved > 0 else '-'}{_fmt(abs(moved))}" + (" (예산에 포함)" if moved > 0 else "") if moved else ""), year, week)
         save_soon()
-        return {"ok": True, "price": price, "budget_returned": left, "staff_debt": debt}
+        return {"ok": True, "price": price, "budget_returned": left, "staff_debt": debt, "transfer": moved, "fund_returned": fund}
     finally:
         if own:
             conn.close()
 
 
-def owner_invest(team_id, amount, conn=None):
-    """구단주가 내 총자산에서 team_id 구단 예산으로 돈을 넣는다(현역 선수여도 가능, 기간 제한 없음).
-    넣은 돈은 그 구단 예산에만 쌓인다."""
-    conn, own = _with_conn(conn)
-    try:
-        amount = int(amount)
-        o = current_ownership(team_id, conn)
-        if not o:
-            return _fail("소유한 구단이 아님")
-        if amount <= 0:
-            return _fail("금액은 0보다 커야 함")
-        assets = _assets(conn)
-        if assets < amount:
-            return _fail("자산 부족", assets=assets)
-        year, week = _clock(conn)
-        conn.execute("UPDATE my_player SET total_assets = total_assets - ? WHERE id=1", (amount,))
-        _budget_add(conn, o["team_id"], amount, "invest", "구단주 투자", year, week)
-        conn.commit()
-        _log(f"🏟️ 구단 예산 투자  -{_fmt(amount)}  (구단 예산: {_fmt(club_budget(o['team_id'], conn))})",
-             year, week)
-        return {"ok": True, "balance": club_budget(o["team_id"], conn)}
-    finally:
-        if own:
-            conn.close()
+def owner_invest(team_id, amount, conn=None, source="assets"):
+    """[2026-12-23 신민용 확정] 구단주의 이적 투자 — 규칙·한도·저장은 club_invest.py. (예전에는 구단 예산에 넣어 적자를 메우는 데 쓰였다.)"""
+    from club import club_invest
+    return club_invest.invest(team_id, amount, source, conn)
 
 
 def club_budget_spend(team_id, amount, note="", conn=None):

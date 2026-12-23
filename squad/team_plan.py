@@ -628,29 +628,31 @@ def _hungarian(cost):
         p[0] = i
         j0 = 0
         minv = [_INF] * (m + 1)
-        used = [False] * (m + 1)
+        used = []                       # [2026-12-24 성능] 안 쓴 열만 돈다 — 비교·덧셈 순서가 같아 동점 처리까지 그대로
+        free = list(range(1, m + 1))
         while True:
-            used[j0] = True
+            used.append(j0)
+            if j0:
+                free.remove(j0)
             i0 = p[j0]
             delta = _INF
             j1 = 0
             ci = cost[i0 - 1]
             ui0 = u[i0]
-            for j in range(1, m + 1):
-                if not used[j]:
-                    cur = ci[j - 1] - ui0 - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(m + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
+            for j in free:
+                cur = ci[j - 1] - ui0 - v[j]
+                mj = minv[j]
+                if cur < mj:
+                    minv[j] = mj = cur
+                    way[j] = j0
+                if mj < delta:
+                    delta = mj
+                    j1 = j
+            for j in used:
+                u[p[j]] += delta
+                v[j] -= delta
+            for j in free:
+                minv[j] -= delta
             j0 = j1
             if p[j0] == 0:
                 break

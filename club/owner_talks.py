@@ -14,7 +14,8 @@
   이 추첨은 고정 난수(전역 난수를 쓰지 않음)이고 아무것도 저장하지 않는다 — 보기만 해서는 세계가 바뀌지 않는다. 계약한 선수만 연말
   은퇴 추첨에서 확률 1이 되고(signed_players — ai_lifecycle._retire_and_replace), 나머지는 원래 추첨 그대로다.
 [가족] 선수로 뛰지 않고 지도자로 재직 중이 아닌 자식·손자. 유스 감독은 22세부터 경력 없이, B군 감독은 지도자 경력 3시즌, 1군 감독은
-  30세와 지도자 경력 5시즌부터. 능력이 자리에 맞아야 하는 것은 다른 후보와 같다(owner_manager.fit_only).
+  30세와 지도자 경력 5시즌부터. 전력 60 이하 구단은 경력을 안 본다(나이는 그대로). 능력이 모자라면 안 되는 것은 다른 후보와 같고,
+  구단보다 높은 것은 괜찮다(owner_manager.fit_only). 후보가 아닌 어른 가족은 이유를 알려 준다(family_notes).
   지도자 경력이 있으면 그 능력, 없으면 지휘 재능 백분위를 지금 그 직책 사람들의 능력 분포에 대 본 값(감독은 30세 전 한 살당 −1).
 [코드] 아직 사람 행이 없는 신인도 MG 코드로 보여준다 — 다음에 쓸 번호를 표(club_staff_codes)에 맡아 두고, 뽑히면 그 번호로 등록한다.
   감독 표는 건드리지 않으므로 보기만 해서는 세계가 바뀌지 않는다. 그사이 그 번호를 다른 사람이 쓰면 새 번호로 바뀐다."""
@@ -47,6 +48,11 @@ RETIRE_MIN_AGE = 34                       # 시즌이 끝난 뒤 나이
 # [2026-12-22 신민용 확정] 가족은 유스 감독부터 — 유스 22세·경력 불필요, B군은 지도자 경력 3시즌, 1군은 5시즌·30세.
 FAMILY_MIN_AGE = {"youth": 22, "b": 24, "first": 30}
 FAMILY_MIN_SEASONS = {"youth": 0, "b": 3, "first": 5}
+# [2026-12-24 신민용 확정] 전력이 이 값 이하인 구단은 가족의 지도자 경력을 안 본다(나이 조건은 그대로) — 유스팀이 없는 약한 구단에서는
+# 가족이 경력을 쌓기 시작할 자리가 없었다. 능력이 구단보다 높은 것도 가족은 탈락 사유가 아니다(owner_manager.fit_only).
+FAMILY_FREE_POWER = 60
+FAMILY_NOTE_AGE = 18                      # 교체 창에서 "왜 후보가 아닌지"를 알려 주는 나이
+WHY_PLAYING, WHY_WORKING = "아직 선수로 뛰는 중", "다른 자리에서 일하는 중"
 FAMILY_EXP_AGE = 30                       # 경력 없는 가족 감독 — 이 나이 전 한 살당 능력 −1
 
 
@@ -321,10 +327,14 @@ _DIST = {"manager": """SELECT m.manager_ability FROM team_managers t JOIN manage
          "youth": "SELECT assistant_ability FROM managers WHERE retired=0 AND status='youth' AND assistant_ability>0"}
 
 
-def talent_ability(conn, kind, coach_z):
-    """지휘 재능 백분위를 지금 그 직책 사람들의 능력 분포에 대 본 값."""
+def talent_ability(conn, kind, coach_z, pools=None):
+    """지휘 재능 백분위를 지금 그 직책 사람들의 능력 분포에 대 본 값. pools: 여러 명을 볼 때 분포를 담아 두는 dict."""
     from statistics import NormalDist
-    lst = sorted(int(r[0]) for r in conn.execute(_DIST[kind]))
+    lst = pools.get(kind) if pools is not None else None
+    if lst is None:
+        lst = sorted(int(r[0]) for r in conn.execute(_DIST[kind]))
+        if pools is not None:
+            pools[kind] = lst
     return lst[min(len(lst) - 1, int(NormalDist().cdf(coach_z or 0.0) * len(lst)))] if lst else 50
 
 
@@ -341,14 +351,14 @@ def coach_seasons(conn, manager_id, clk):
     return len(ys)
 
 
-def family_barred(conn, manager_id, role, clk):
-    """이 지도자가 가족인데 아직 그 자리(first/b/youth)의 나이·경력이 모자라면 True. 가족이 아니면 False."""
+def family_barred(conn, manager_id, role, clk, power=None):
+    """이 지도자가 가족인데 아직 그 자리(first/b/youth)의 나이·경력이 모자라면 True. 가족이 아니면 False. power: 그 구단 전력."""
     try:
         r = conn.execute("SELECT birth_year FROM family_members WHERE manager_id=? AND is_player=0", (manager_id,)).fetchone()
     except sqlite3.OperationalError:
         return False
     return bool(r) and (clk[0] - int(r[0]) < FAMILY_MIN_AGE[role] or
-                        coach_seasons(conn, manager_id, clk) < FAMILY_MIN_SEASONS[role])
+                        not _career_free(role, power) and coach_seasons(conn, manager_id, clk) < FAMILY_MIN_SEASONS[role])
 
 
 def family_ids(conn):
@@ -360,41 +370,77 @@ def family_ids(conn):
     return {int(r[0]) for r in rows if r[0]}, {int(r[1]) for r in rows if r[1]}
 
 
-def family_candidates(conn, role, clk):
-    """role: "first"/"b"/"youth". [{fid, manager_id(지도자 경력이 있으면), player_id(은퇴 선수면), name, nat, age, ability, potential,
-    note, member}] 1군·B군은 지도자 경력이 있어야 한다(FAMILY_MIN_SEASONS)."""
+def _career_free(role, power):
+    """이 자리는 가족의 지도자 경력을 안 보나 — 유스, 그리고 전력 FAMILY_FREE_POWER 이하 구단. power=None이면 모름(경력을 본다)."""
+    return not FAMILY_MIN_SEASONS[role] or (power is not None and power <= FAMILY_FREE_POWER)
+
+
+def _family_look(conn, role, clk, power, min_age):
+    """min_age살부터의 자식·손자를 한 사람씩 본다 — [(가족 행, 후보 dict 또는 None, 후보가 아닌 이유)]. 읽기 전용."""
     year = clk[0]
     try:
         from family import core as F
-        rows = F._rows(conn, "SELECT * FROM family_members WHERE is_player=0 AND ?-birth_year>=? ORDER BY birth_year, id",
-                       (year, FAMILY_MIN_AGE[role]))
+        rows = F._rows(conn, "SELECT * FROM family_members WHERE is_player=0 AND ?-birth_year>=? ORDER BY birth_year, id", (year, min_age))
     except Exception:
         return []
-    out = []
+    out, pools = [], {}                                 # pools: 직책별 능력 분포 — 가족이 많아도 한 번만 읽는다
+    seat = {"first": "1군", "b": "B군", "youth": "유스"}[role]
     for m in rows:
         pid, mid = m.get("ai_player_id"), m.get("manager_id")
+        age = year - int(m["birth_year"])
         if pid and conn.execute("SELECT 1 FROM ai_players WHERE id=?", (pid,)).fetchone():
-            continue                                    # 아직 선수로 뛰는 중
-        if FAMILY_MIN_SEASONS[role] and (not mid or coach_seasons(conn, mid, clk) < FAMILY_MIN_SEASONS[role]):
+            out.append((m, None, WHY_PLAYING))
             continue
         ab = pot = None
         if mid:
             r = conn.execute("""SELECT status, retired, COALESCE(manager_ability,0), COALESCE(manager_potential,0),
                                        COALESCE(assistant_ability,0) FROM managers WHERE id=?""", (mid,)).fetchone()
-            if not r or r[1] or r[0] not in ("free", "asst_free", "youth_free"):
-                continue                                # 재직 중(다른 구단 현직 영입은 다음 단계)이거나 은퇴
+            if not r or r[1]:
+                out.append((m, None, "지도자에서 은퇴함"))
+                continue
+            if r[0] not in ("free", "asst_free", "youth_free"):
+                out.append((m, None, WHY_WORKING))      # 재직 중(현직 영입은 owner_manager._club_managers 등)
+                continue
             ab, pot = (r[4], 0) if role == "youth" else (r[2], r[3])
-        age = year - int(m["birth_year"])
+        if age < FAMILY_MIN_AGE[role]:
+            out.append((m, None, f"{seat} 감독은 {FAMILY_MIN_AGE[role]}세부터(지금 {age}세)"))
+            continue
+        if not _career_free(role, power):
+            n = coach_seasons(conn, mid, clk) if mid else 0
+            if n < FAMILY_MIN_SEASONS[role]:
+                out.append((m, None, f"지도자 경력 {FAMILY_MIN_SEASONS[role]}시즌 필요(지금 {n}시즌) — 전력 {FAMILY_FREE_POWER} 넘는 구단의 {seat} 감독"))
+                continue
         if not ab:
             kind = "youth" if role == "youth" else "manager"
-            full = talent_ability(conn, kind, m.get("coach_z"))
+            full = talent_ability(conn, kind, m.get("coach_z"), pools)
             ab = full if role == "youth" else max(C.MANAGER_ABILITY_MIN, full - max(0, FAMILY_EXP_AGE - age))
             pot = full
-        out.append({"fid": int(m["id"]), "manager_id": int(mid) if mid else None, "player_id": int(pid) if pid else None,
-                    "name": F.display_name(m, conn), "nat": m.get("rep_nat") or m.get("nat1") or "", "age": age, "ability": int(ab),
-                    "potential": int(max(ab, pot or 0)), "note": "지도자 경력" if mid else ("은퇴 선수" if pid else "경력 없음"),
-                    "member": m})
+        out.append((m, {"fid": int(m["id"]), "manager_id": int(mid) if mid else None, "player_id": int(pid) if pid else None,
+                        "name": F.display_name(m, conn), "nat": m.get("rep_nat") or m.get("nat1") or "", "age": age, "ability": int(ab),
+                        "potential": int(max(ab, pot or 0)), "note": "지도자 경력" if mid else ("은퇴 선수" if pid else "경력 없음"),
+                        "member": m}, None))
     return out
+
+
+def family_candidates(conn, role, clk, power=None):
+    """role: "first"/"b"/"youth". [{fid, manager_id(지도자 경력이 있으면), player_id(은퇴 선수면), name, nat, age, ability, potential,
+    note, member}] 1군·B군은 지도자 경력이 있어야 한다(FAMILY_MIN_SEASONS) — 전력(power)이 FAMILY_FREE_POWER 이하면 없어도 된다."""
+    return [f for _m, f, _why in _family_look(conn, role, clk, power, FAMILY_MIN_AGE[role]) if f]
+
+
+def family_notes(conn, role, clk, power, cands, hard=False):
+    """교체 창 안내 — 후보에 없는 어른 가족과 그 이유 [(이름, 이유)]. cands: 지금 창에 나온 후보. hard: 어려움(능력 숫자를 안 보인다)."""
+    shown = {x["key"] for x in cands if x["source"] == "family"} | {x["key"] for x in cands if x["cand"].startswith("mgr:")}
+    out = []
+    for m, f, why in _family_look(conn, role, clk, power, FAMILY_NOTE_AGE):
+        if (m.get("manager_id") or -int(m["id"])) in shown:
+            continue
+        if f:
+            why = "이 자리를 맡기엔 능력이 모자람" + ("" if hard else f"(능력 {f['ability']})")
+        from family import core as F
+        busy = not f and why in (WHY_PLAYING, WHY_WORKING)
+        out.append((busy, F.display_name(m, conn), why))
+    return [x[1:] for x in sorted(out, key=lambda x: x[0])]      # 나이·경력·능력이 모자란 사람 먼저, 이미 다른 일을 하는 사람은 뒤에
 
 
 def family_row(conn, f, team_id, year):

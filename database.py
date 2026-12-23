@@ -755,7 +755,9 @@ def _maybe_invalidate_sql_caches(sql):
         _h = sql[:1]
         if _h in (" ", "\n", "\t", "\r"):
             _h = sql.lstrip()[:1]
-        if _h in _SQL_WRITE_HEADS and "match_results" in sql:
+        if (_h in _SQL_WRITE_HEADS and "match_results" in sql
+                and not sql.startswith("UPDATE match_results SET home_score=?,away_score=? WHERE id=?")):
+            # [2026-12-24 성능] 점수만 적는 문장은 경기 날짜·팀을 안 바꾼다 — 일정 캐시를 그대로 둔다
             try:
                 _MR_WRITE_HOOK()
             except Exception:
@@ -1417,7 +1419,8 @@ def _migrate_managers():
                LEFT JOIN countries c ON c.id = t.country_id
                LEFT JOIN leagues lg ON lg.id = t.league_id
                WHERE NOT EXISTS (SELECT 1 FROM team_managers tm
-                                 WHERE tm.team_id = t.id AND tm.end_year IS NULL)""" + _VY_and_not_vt(conn)
+                                 WHERE tm.team_id = t.id AND tm.end_year IS NULL)
+                 AND t.join_league_id IS NULL""" + _VY_and_not_vt(conn)     # [2026-12-23] 창설 준비 중 구단은 구단주가 뽑는다
             + " ORDER BY t.id").fetchall()   # [2026-11-22 1단계] 가상 유스 팀엔 감독 없음
         if not todo:
             return 0
@@ -2283,6 +2286,11 @@ def _clear_load_caches():
     새 게임은 디스크를 다시 읽지 않아도 이건 비워야 한다, reset_game_data 참고)."""
     invalidate_intl_apps_cache()   # [2026-09] intl_squad 합계 캐시(새 DB/초기화 시 반드시 버린다)
     invalidate_military_cache()    # [2026-10] 군팀 id 캐시(team_id가 새 판에서 재사용되므로 반드시 버린다)
+    try:
+        from competition.competition_common import invalidate_league_day_map_cache as _dm_ld
+        _dm_ld()                   # [2026-12-24] 주별 리그 일정 캐시(다른 세이브의 일정이 남지 않게)
+    except Exception:
+        pass
     try:
         from competition import league_live as _ll_cc
         _ll_cc.clear_cache()       # [2026-12-01] 주별 득점자 비중 캐시(팀 id가 세이브마다 다르다)
@@ -3444,6 +3452,8 @@ def init_db(load=True):
         c.execute("ALTER TABLE teams ADD COLUMN parent_team_id INTEGER")
     if "review_reason" not in _existing_team_cols:
         c.execute("ALTER TABLE teams ADD COLUMN review_reason TEXT")
+    if "join_league_id" not in _existing_team_cols:      # [2026-12-23 구단 창설] 준비 중 구단이 다음 시즌 참가할 리그(다른 팀은 늘 NULL)
+        c.execute("ALTER TABLE teams ADD COLUMN join_league_id INTEGER")
 
     c.execute("CREATE INDEX IF NOT EXISTS idx_teams_parent_team_id ON teams(parent_team_id)")
     c.execute("CREATE INDEX IF NOT EXISTS idx_teams_classification_status ON teams(classification_status)")
@@ -9083,6 +9093,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
     # 목록에서 빠져 있었다 — 그래서 이전 캐릭터의 과거 부상 이력이 새로
     # 시작한 캐릭터의 player_id=1과 그대로 매칭돼 커리어/은퇴 창에 이전
     # 플레이의 부상 기록이 섞여 나왔다.
+    from founding import club_founding as _cf_rst
+    _cf_rst.drop_all(c)   # [2026-12-23] 지난 판에서 만든 구단은 새 판에 남지 않게 팀 행까지 지운다(소유 기록 등은 아래 목록이 비운다)
     for t in ["military_po",   # [2026-10] 군데스리가 승강 플레이오프 기록
               # [2026-10 주포·부포] player_id가 ai_players.id(새 게임에서 재사용)와 내 선수(-1)라
               # 이전 판 부포가 새 판 선수에게 붙지 않도록 반드시 비운다(sub_positions.py).
@@ -9339,6 +9351,9 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
               "ai_transfer_log_archive",
               "ai_player_realstat_season"]:
         c.execute(f"DELETE FROM {t}")
+    # [2026-12-23 구단주 이적 투자] 표가 있을 때만 비운다(처음 투자할 때 생기는 표라 위 목록에 넣으면 투자한 적 없는 세이브에서 새 게임이 멈춘다).
+    from club import club_invest as _cinv_reset
+    _cinv_reset.reset(c)
     # [2026-11-25 SUB_POS_V2] 새 부포 표·생성 판정 완료 표·변환 표시도 비운다(표가 없으면 무동작 — V2를 켠 적 없는 세이브).
     try:
         from squad import sub_positions as _subp_v2r

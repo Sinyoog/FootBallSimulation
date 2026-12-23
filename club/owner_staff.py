@@ -2,8 +2,9 @@
 """owner_staff.py — 소유 구단 지도자의 연봉·계약·위약금, 수석코치 사단, 유스 감독 교체. [2026-12-22 신설 — 구단 운영 3-1단계, 신민용 확정]
 
 확정 규칙
-  · 소유 구단의 1군·B군 감독과 수석코치, 유스 감독 연봉을 구단주 개인 자산(my_player.total_assets)에서 해마다 한 번 낸다.
-    선수 연봉은 넣지 않는다. 소유하지 않은 구단은 아무것도 만들지도 빼지도 않는다.
+  · 소유 구단의 1군·B군 감독과 수석코치, 유스 감독 연봉을 해마다 한 번 낸다. 소유하지 않은 구단은 아무것도 만들지도 빼지도 않는다.
+    [2026-12-23 신민용 확정] 이 연봉은 시즌 결산(club_finance — 선수 연봉·운영비·구단 수입)의 비용에 합쳐 한 번만 나간다. 그 전에 시작한
+    시즌(club_staff_payroll.merged 0)만 예전처럼 감독·코치 연봉을 내 재산에서 따로 낸다.
   · 연봉 비율(그 구단 1군 감독 연봉 기준, [2026-12-22 신민용 요청으로 낮춤]): 수석 40% · B군 감독 25%(두 번째 산하팀(C팀)부터 12%) ·
     U-21 15% · U-18 12% · U-15 8%. B군·C팀 수석은 자기 감독 연봉의 33%. 능력 보정 = 그 직책의 기대 능력과의 차이 1점당 2%, 0.8~1.2배.
     B군 감독은 기존 연봉(자기 리그 기준)과 새 기준 중 높은 쪽. 유스 감독은 그 구단 B군·C팀 감독 중 가장 적은 연봉을 넘지 않는다.
@@ -27,8 +28,8 @@
     · 승강 조정·재계약은 다음 시즌 연봉이라, 처리 순서와 관계없이 이번 시즌 지출은 이번 시즌 연봉으로 계산된다.
     · 시즌 중 바꾼 자리는 떠난 사람 (떠난 주 − 1)주분 + 새 사람 나머지 주분(43주 기준). 떠난 사람의 남은 주는 위약금에 들어간다.
     · 이 기능이 처음 켜진 주부터 센다 — 이미 구단을 가진 세이브를 시즌 중에 불러오면 그 주부터, 시즌이 끝난 뒤면 다음 시즌부터.
-    · 재산이 모자라면 있는 만큼 내고 나머지는 미지급으로 남아 매주 먼저 빠진다. 구단 예산은 쓰지 않는다. 미지급이 있어도
-      감독·코치는 바꿀 수 있고(위약금은 그때 재산으로), 구단을 팔면 매각 대금에서 뺀다.
+    · 재산이 모자라면 있는 만큼 내고 나머지는 미지급으로 남아 매주 먼저 빠진다. 결산 전의 미지급과 결산 미지급을 합쳐 오래된 해부터,
+      그 구단 예산 → 내 재산 순으로 갚는다. 미지급이 있어도 감독·코치는 바꿀 수 있고(위약금은 그때 재산으로), 구단을 팔면 매각 대금에서 뺀다.
 
 [저장] club_staff_contracts 코치(수석·유스 감독) 계약 — 감독 계약은 예전처럼 managers.contract_until·team_managers.salary_log.
        club_staff_pay 사람별 지급 줄 · club_staff_payroll 구단·연도별 합계. 금액은 천원.
@@ -84,6 +85,8 @@ def create_tables(c):
         c.execute("ALTER TABLE club_staff_contracts ADD COLUMN rule INTEGER DEFAULT 1")
     if "hire" not in {r[1] for r in c.execute("PRAGMA table_info(club_staff_contracts)")}:
         c.execute("ALTER TABLE club_staff_contracts ADD COLUMN hire TEXT DEFAULT NULL")       # 예약의 부가 정보(arrivals)
+    from club import club_finance
+    club_finance.create_columns(c)
 
 
 def _rng(tag, *key):
@@ -137,6 +140,8 @@ def youth_seats(conn, owner):
     try:
         vys = [int(r[0]) for r in conn.execute("SELECT id FROM teams WHERE parent_team_id=? AND "
                                                "classification_status='VIRTUAL_YOUTH' ORDER BY id", (owner,))]
+        gone = YC.closed_teams(conn) if vys else ()             # 폐쇄된 유스팀은 자리가 없다(다시 열리면 돌아온다)
+        vys = [v for v in vys if v not in gone]
         if not vys or not YC.enabled():
             return out
         aff = {owner} if conn.execute("SELECT 1 FROM teams WHERE classification_status='AFFILIATE' AND parent_team_id=? LIMIT 1",
@@ -290,12 +295,12 @@ def b_floor(conn, owner, team_id, idx, year):
     return max(1, int(round(manager_salary(conn, owner, year) * b_rate(idx) * mult)))
 
 
-def estimate(team_id, conn):
-    """아직 안 산 구단을 사면 해마다 낼 지도자 연봉(지금 기준) — 읽기 전용. 구매 확인 창용."""
+def estimate(team_id, conn, year=None):
+    """그 구단 지도자 연봉 합(지금 사람들 기준) — 읽기 전용. year가 없으면 지금 정하는 연봉이 적용되는 첫 시즌."""
     from club import club_owner as CO
     from club import owner_manager as OM
     clk = OM._now(conn)
-    y = pay_year(clk)
+    y = pay_year(clk) if year is None else int(year)
     pay = {}
     if _open_manager(conn, team_id):
         pay[team_id] = manager_salary(conn, team_id, y)
@@ -351,7 +356,7 @@ def coach_severance(conn, team_id, seat, clk):
 
 
 def _sign(conn, owner, s, until, year, salary=None):
-    lid = conn.execute("SELECT league_id FROM teams WHERE id=?",
+    lid = conn.execute("SELECT COALESCE(league_id, join_league_id) FROM teams WHERE id=?",
                        (s["team_id"] if s["seat"] == "assistant" else owner,)).fetchone()[0]
     conn.execute("UPDATE club_staff_contracts SET active=0 WHERE team_id=? AND seat=? AND active=1", (s["team_id"], s["seat"]))
     conn.execute("""INSERT INTO club_staff_contracts(owner_id, team_id, seat, manager_id, sign_year, until, pay_log, league_id, rule)
@@ -431,6 +436,7 @@ def _sync_b_managers(conn, owner, clk):
 def sync(conn, clk, commit=True):
     """소유 구단의 지급 장부·코치 계약을 지금 재임 상태에 맞춘다(새로 온 사람 계약, 떠난 사람 계약 끝, 만료 재계약, 승강 조정).
     몇 번을 불러도 같은 결과 — 소유 구단이 없으면 아무것도 안 한다."""
+    from club import club_finance as FIN
     from club import club_owner as CO
     owners = _owned(conn)
     if not owners:
@@ -439,8 +445,9 @@ def sync(conn, clk, commit=True):
     first = pay_year(clk)
     for o in owners:
         if not conn.execute("SELECT 1 FROM club_staff_payroll WHERE owner_id=? AND year=?", (o, y)).fetchone():
-            conn.execute("INSERT INTO club_staff_payroll(owner_id, year, from_week, due) VALUES(?,?,?,?)",
-                         (o, y, w, 0 if _over(clk) else None))
+            conn.execute("INSERT INTO club_staff_payroll(owner_id, year, from_week, due, merged) VALUES(?,?,?,?,?)",
+                         (o, y, w, 0 if _over(clk) else None, int(not _over(clk) and FIN.starts_merged(conn, o, y, w))))
+        FIN.open_transfers(conn, o, y)                 # 이적 손익을 어디서부터 셀지(한 해 한 번)
         raised = _sync_b_managers(conn, o, clk)
         live = set()
         for s in coach_seats(conn, o):
@@ -465,7 +472,7 @@ def sync(conn, clk, commit=True):
                 until = mu if mu and mu >= y else y + CO.OWNER_AUTO_RENEW_YEARS - 1
                 _sign(conn, o, s, until, y)
                 continue
-            lid = conn.execute("SELECT league_id FROM teams WHERE id=?",
+            lid = conn.execute("SELECT COALESCE(league_id, join_league_id) FROM teams WHERE id=?",
                                (s["team_id"] if s["seat"] == "assistant" else o,)).fetchone()[0]
             if lid != k["league_id"]:                  # 승강 — 감독 연봉과 같이 다음 시즌부터
                 eff = y if w == 1 else y + 1
@@ -530,40 +537,65 @@ def lines(conn, owner, year):
 
 
 def settle(conn, clk, commit=True):
-    """리그가 끝났으면 올해 지도자 연봉을 확정해 내 재산에서 낸다. 이미 확정한 해는 건너뛴다. 밀린 돈도 여기서 갚는다."""
+    """리그가 끝났으면 올해 지도자 연봉을 확정하고 시즌 결산(club_finance.close)을 한다. 이미 확정한 해는 건너뛴다. 밀린 돈도 여기서 갚는다 —
+    모든 소유 구단의 미지급을 오래된 해부터, 그 구단 예산 → 내 재산 순으로."""
+    from club import club_finance as FIN
     from club import club_owner as CO
-    for o in _owned(conn):
-        r = conn.execute("SELECT due FROM club_staff_payroll WHERE owner_id=? AND year=?", (o, clk[0])).fetchone()
+    owned, new = _owned(conn), {}
+    for o in owned:
+        r = conn.execute("SELECT due, COALESCE(merged,0) FROM club_staff_payroll WHERE owner_id=? AND year=?", (o, clk[0])).fetchone()
         if r and r[0] is None and _over(clk):
             for t, seat, mid, sal, wk, amt in lines(conn, o, clk[0]):
                 conn.execute("""INSERT INTO club_staff_pay(owner_id, team_id, year, seat, manager_id, salary, weeks, to_week, amount)
                                 VALUES(?,?,?,?,?,?,?,?,?)""", (o, t, clk[0], seat, mid, sal, wk, _weeks(), amt))
             due = conn.execute("SELECT COALESCE(SUM(amount),0) FROM club_staff_pay WHERE owner_id=? AND year=?",
                                (o, clk[0])).fetchone()[0]
-            conn.execute("UPDATE club_staff_payroll SET due=? WHERE owner_id=? AND year=?", (int(due), o, clk[0]))
-        for y, left in debts(conn, o):
-            have = max(0, CO._assets(conn))
-            pay = min(have, left)
-            if pay:
-                _book(conn, o, y, pay, clk, from_assets=True)
-            if y == clk[0] and r and r[0] is None:
-                name = conn.execute("SELECT name FROM teams WHERE id=?", (o,)).fetchone()[0]
-                CO._log(f"🏟️ {name} 감독·코치 연봉({y}년)  -{CO._fmt(pay)}  (총자산: {CO._fmt(have - pay)})"
-                        + (f"  ⚠ 재산이 모자라 {CO._fmt(left - pay)} 미지급" if pay < left else ""), clk[0], clk[1])
+            # 결산에 합치는 해는 "결산으로 냄"(paid = due)이라 따로 빠져나가지 않는다
+            conn.execute("UPDATE club_staff_payroll SET due=?, paid=? WHERE owner_id=? AND year=?", (int(due), int(due) if r[1] else 0, o, clk[0]))
+            new[o] = FIN.close(conn, o, clk, int(due)) if r[1] else None
+            if not r[1]:
+                FIN.close_transfers(conn, o, clk[0])   # 예전 방식으로 끝난 해 — 이적 손익은 다음 시즌분부터
+    paid = {}
+    for y, _k, o, left in sorted([(y, 0, o, d) for o in owned for y, d in debts(conn, o)] + [(y, 1, o, d) for o in owned for y, d in FIN.debts(conn, o)]):
+        cover = min(max(0, CO.club_budget(o, conn)), left)
+        pay = min(max(0, CO._assets(conn)), left - cover)
+        for amount, src in ((cover, "budget"), (pay, "assets")):
+            if amount and _k:
+                FIN.book(conn, o, y, amount, clk, src)
+            elif amount:
+                _book(conn, o, y, amount, clk, src)
+        if y == clk[0]:
+            paid[o] = (cover, pay, left - cover - pay)
+    for o, d in new.items():
+        div = FIN.dividend(conn, o, clk, d)            # 미지급금을 다 갚은 뒤 — 상한을 넘은 구단 예산을 내 재산으로
+        name, (cover, pay, short) = conn.execute("SELECT name FROM teams WHERE id=?", (o,)).fetchone()[0], paid.get(o, (0, 0, 0))
+        head = f"🏟️ {name} {clk[0]}시즌 결산" if d else f"🏟️ {name} 감독·코치 연봉({clk[0]}년)"
+        if d and d.get("transfer"):
+            head += f" (이적 손익 {'+' if d['transfer'] > 0 else '-'}{CO._fmt(abs(d['transfer']))} 포함)"
+        if d and d["net"] < 0:
+            CO._log(f"{head}  흑자 {CO._fmt(-d['net'])} → 구단 예산" + (f" · 배당 +{CO._fmt(div)} → 내 재산" if div else ""), clk[0], clk[1])
+        elif d or pay or cover or short:
+            CO._log(f"{head}  -{CO._fmt(pay)}  (총자산: {CO._fmt(CO._assets(conn))})" + (f" · 구단 예산 -{CO._fmt(cover)}" if cover else "")
+                    + (f"  ⚠ 재산이 모자라 {CO._fmt(short)} 미지급" if short else ""), clk[0], clk[1])
     if commit:
         conn.commit()
 
 
-def _book(conn, owner, year, pay, clk, from_assets):
-    if from_assets:
-        conn.execute("UPDATE my_player SET total_assets = total_assets - ? WHERE id=1", (pay,))
+def _book(conn, owner, year, pay, clk, source):
+    """감독·코치 연봉 미지급(예전 방식의 해)을 갚는다 — source: "budget"(구단 예산) · "assets"(내 재산) · "sale"(매각 대금에서 뺌)."""
     conn.execute("UPDATE club_staff_payroll SET paid = paid + ? WHERE owner_id=? AND year=?", (pay, owner, year))
+    if source == "budget":
+        from club import club_owner as CO
+        CO._budget_add(conn, owner, -pay, "season_cover", f"{year}년 연봉", clk[0], clk[1])
+        return
+    if source == "assets":
+        conn.execute("UPDATE my_player SET total_assets = total_assets - ? WHERE id=1", (pay,))
     conn.execute("INSERT INTO club_budget_log(team_id, year, week, kind, amount, note) VALUES(?,?,?,?,?,?)",
                  (owner, clk[0], clk[1], "staff_pay", -pay, f"{year}년 연봉"))
 
 
 def debts(conn, owner):
-    """미지급 [(연도, 남은 금액)] 오래된 해부터."""
+    """감독·코치 연봉 미지급(예전 방식의 해) [(연도, 남은 금액)] 오래된 해부터 — 결산 미지급은 club_finance.debts."""
     try:
         return [(int(y), int(d - p)) for y, d, p in conn.execute(
             "SELECT year, due, paid FROM club_staff_payroll WHERE owner_id=? AND due IS NOT NULL AND paid < due ORDER BY year",
@@ -573,9 +605,11 @@ def debts(conn, owner):
 
 
 def payroll_view(conn, owner, clk):
-    """화면용 — {"year", "settled", "total"(올해 낼 돈 — 확정 전이면 지금 사람 기준 예상), "from_week", "debt", "next"(다음 시즌 예상)}."""
+    """화면용 — {"year", "settled", "total"(올해 낼 돈 — 확정 전이면 지금 사람 기준 예상), "from_week", "debt"(결산 미지급까지), "next"(다음
+    시즌 예상), "merged"(올해 연봉이 시즌 결산에 들어가나)}."""
+    from club import club_finance as FIN
     y = clk[0]
-    r = conn.execute("SELECT from_week, due FROM club_staff_payroll WHERE owner_id=? AND year=?", (owner, y)).fetchone()
+    r = conn.execute("SELECT from_week, due, COALESCE(merged,0) FROM club_staff_payroll WHERE owner_id=? AND year=?", (owner, y)).fetchone()
     settled = bool(r and r[1] is not None)
     if settled:
         total = int(r[1])
@@ -583,7 +617,7 @@ def payroll_view(conn, owner, clk):
         gone = conn.execute("SELECT COALESCE(SUM(amount),0) FROM club_staff_pay WHERE owner_id=? AND year=?", (owner, y)).fetchone()[0]
         total = int(gone) + sum(x[5] for x in lines(conn, owner, y))
     return {"year": y, "settled": settled, "total": total, "from_week": int(r[0]) if r else clk[1],
-            "debt": sum(d for _y, d in debts(conn, owner)),
+            "debt": sum(d for _y, d in debts(conn, owner) + FIN.debts(conn, owner)), "merged": bool(r and r[2]),
             "next": sum(x[3] for x in lines(conn, owner, y + 1)) if settled else None}
 
 
@@ -596,6 +630,8 @@ def weekly(year, week):
             conn.commit()
         if not _owned(conn):
             return
+        from founding import club_founding
+        club_founding.weekly(conn, year, week)
         clk = (int(year), int(week), (int(week) - 1) * 7 + 1)
         sync(conn, clk, commit=False)
         settle(conn, clk, commit=False)
@@ -618,10 +654,14 @@ def refresh(conn):
 
 
 def on_sell(conn, owner, clk):
-    """매각 — 계약·이번 시즌 장부를 닫고, 매각 대금에서 뺄 미지급 연봉을 돌려준다."""
+    """매각 — 계약·이번 시즌 장부를 닫고, 매각 대금에서 뺄 미지급(감독·코치 연봉 + 시즌 결산)을 돌려준다."""
+    from club import club_finance as FIN
     left = 0
     for y, d in debts(conn, owner):
-        _book(conn, owner, y, d, clk, from_assets=False)
+        _book(conn, owner, y, d, clk, "sale")
+        left += d
+    for y, d in FIN.debts(conn, owner):
+        FIN.book(conn, owner, y, d, clk, "sale")
         left += d
     conn.execute("DELETE FROM club_staff_pay WHERE owner_id=? AND year IN "
                  "(SELECT year FROM club_staff_payroll WHERE owner_id=? AND due IS NULL)", (owner, owner))
@@ -866,7 +906,7 @@ def seat_arrivals(conn, year, keys, title_of):
         title = title_of(k)
         YC._open(conn, year, [(mid, k, title, _youth_level(conn, o["owner"], k[1]), "moved")])
         conn.execute("UPDATE managers SET status='youth', jobless_since=NULL WHERE id=?", (mid,))
-        lg = conn.execute("SELECT league_id FROM teams WHERE id=?", (o["owner"],)).fetchone()
+        lg = conn.execute("SELECT COALESCE(league_id, join_league_id) FROM teams WHERE id=?", (o["owner"],)).fetchone()
         conn.execute("UPDATE club_staff_contracts SET active=0 WHERE team_id=? AND seat=? AND active=1", k)
         conn.execute("UPDATE club_staff_contracts SET active=?, league_id=? WHERE id=?",
                      (int(o["owner"] in _owned(conn)), lg[0] if lg else None, o["id"]))
@@ -960,7 +1000,7 @@ def youth_pay_for_year(conn, owner, vy_id, seat, title, manager_id, first_year, 
     return coach_salary(conn, owner, s, start), n, start, until, False
 
 
-def _working_youth(conn, owner, vy_id, seat, nat, expected, clk):
+def _working_youth(conn, owner, vy_id, seat, nat, expected, clk, fam_ids=()):
     """이 자리로 올 수 있는 현직 유스 감독 — ([우리 구단], [다른 구단]). 같은 나라 · 지금 자리 YOUTH_TITLE_MIN_YEARS년 이상 · 지금보다
     낮은 자리 · 능력 ±15(AI 유스 시장과 같은 조건). 다른 구단은 44~52주에만, 내가 가진 다른 구단·이미 옮기기로 한 사람·내년에 강제
     은퇴 나이인 사람은 뺀다. [{id, team, team_id, seat, title, level, first, until}] 능력순."""
@@ -969,15 +1009,15 @@ def _working_youth(conn, owner, vy_id, seat, nat, expected, clk):
     owned, gsy, lv = set(_owned(conn)), int(get_game_start_year()), _youth_level(conn, owner, seat)
     arr = arrivals(conn)
     busy = {o["manager_id"] for o in arr.values()} | promised(conn)
-    mine, other = [], []
+    mine, other, far = [], [], set()
     for r in conn.execute(
-            """SELECT m.id, l.team_id, l.seat, l.title, l.start_year, t.parent_team_id, p.name, m.birth_year,
-                      COALESCE(m.youth_seed,0) AND l.id = (SELECT MIN(x.id) FROM youth_coach_links x WHERE x.manager_id=m.id)
+            f"""SELECT m.id, l.team_id, l.seat, l.title, l.start_year, t.parent_team_id, p.name, m.birth_year,
+                      COALESCE(m.youth_seed,0) AND l.id = (SELECT MIN(x.id) FROM youth_coach_links x WHERE x.manager_id=m.id), m.assistant_ability
                FROM youth_coach_links l JOIN managers m ON m.id=l.manager_id JOIN teams t ON t.id=l.team_id
                JOIN teams p ON p.id=t.parent_team_id
                WHERE l.end_year IS NULL AND m.status='youth' AND m.retired=0 AND m.nationality=? AND COALESCE(m.assistant_ability,0)>0
-                 AND ABS(m.assistant_ability-?)<=? ORDER BY m.assistant_ability DESC, m.id""",
-            (nat, expected, C.ASSISTANT_FREE_MAX_GAP)).fetchall():
+                 AND (ABS(m.assistant_ability-?)<=? OR (m.assistant_ability>? AND m.id IN ({OM._ids(fam_ids)}))) ORDER BY m.assistant_ability DESC, m.id""",
+            (nat, expected, C.ASSISTANT_FREE_MAX_GAP, expected)).fetchall():
         mid, par, sy = int(r[0]), int(r[5]), int(r[4] or 0)
         same = par == int(owner)
         if mid in busy or (par in owned and not same) or (same and (int(r[1]), r[2]) in arr) or (not same and not OM.club_window(clk)):
@@ -991,7 +1031,10 @@ def _working_youth(conn, owner, vy_id, seat, nat, expected, clk):
         (mine if same else other).append({"id": mid, "team": f"{r[6]} {r[3]}", "team_id": int(r[1]), "parent": par, "seat": r[2],
                                           "title": r[3], "level": cur, "first": first,
                                           "until": None if same else _youth_until(mid, first, clk[0])})
-    return mine, other[:FREE_LIMIT]
+        if abs(r[9] - expected) > C.ASSISTANT_FREE_MAX_GAP:
+            far.add(mid)
+    # 능력이 높은 가족(차이 15 초과)은 다른 사람을 밀어내지 않게 뒤에 덧붙인다
+    return mine, [x for x in other if x["id"] not in far][:FREE_LIMIT] + [x for x in other if x["id"] in far]
 
 
 def _youth_comp(conn, x, clk):
@@ -1017,7 +1060,7 @@ def _careered(conn, owner, vy_id, seat, nat, expected, clk, fam_ids, cur):
             out.append({"source": source, "key": m, "cand": f"mgr:{m}", "new_id": m, "name": b["display_name"],
                         "nationality": b["nationality"], "age": b["age"], "ability": b["coach"], "note": note(m),
                         **{k: f(m) for k, f in kw.items()}})
-    mine, other = _working_youth(conn, owner, vy_id, seat, nat, expected, clk)
+    mine, other = _working_youth(conn, owner, vy_id, seat, nat, expected, clk, fam_ids)
     at = {x["id"]: x for x in mine + other}
     career.update({m: (x["level"], 0) for m, x in at.items()})
     add("own", [x["id"] for x in mine], lambda m: f"우리 구단 {at[m]['title']} 감독 · {_served(at[m]['first'], clk)}시즌", club=at.get)
@@ -1039,7 +1082,7 @@ def _careered(conn, owner, vy_id, seat, nat, expected, clk, fam_ids, cur):
 def youth_candidates(owner, vy_id, seat, conn, clk, family=True):
     """유스 감독 후보. [{source, key, cand, name, nationality, age, ability, note, record, new_id, terms(희망 조건·협상 상태),
     spec/family/club/comp}] 세계는 바꾸지 않는다(커밋은 부른 쪽).
-      · U-15: 가족 → 무직 유스 감독(같은 국적·능력이 자리에 맞는 사람, 능력순) → 신인 3명, 수준에 맞는 사람만(owner_manager.fit_only).
+      · U-15: 가족 → 무직 유스 감독(같은 국적·능력이 자리에 맞는 사람, 능력순) → 신인 3명, 수준에 맞는 사람만(owner_manager.fit_only — 가족은 능력이 높은 쪽 제한이 없다).
       · U-18·U-21: 가족 → 경력자(_careered) → 맞는 경력자가 YOUTH_ENOUGH명이 안 되면 그만큼만 신인.
       · family=False는 자리를 저절로 채울 때 — 예전 규칙 그대로, 가족 없이, 추리지 않고."""
     from manager import assistant_coach as AC
@@ -1067,10 +1110,10 @@ def youth_candidates(owner, vy_id, seat, conn, clk, family=True):
     if senior:
         exp, career = _careered(conn, owner, vy_id, seat, nat, expected, clk, fam_ids, cur)
         gap = OM.FIT_GAPS[0] if sum(abs(x["ability"] - expected) <= OM.FIT_GAPS[0] for x in exp) >= OM.FIT_ENOUGH else OM.FIT_GAPS[-1]
-        exp = OM.fit_only(exp, expected)
-        need = max(0, YOUTH_ENOUGH - len(exp))
+        need = max(0, YOUTH_ENOUGH - len(OM.fit_only(exp, expected)))         # 신인 수는 예전 기준으로 — 능력이 높은 가족은 세지 않는다
+        exp = OM.fit_only(exp, expected, fam_ids)
         order = {k: i for i, k in enumerate(YOUTH_SOURCE_KO)}
-        out = [x for x in out if abs(float(x["ability"] or 0) - expected) <= gap] + sorted(exp, key=lambda x: order[x["source"]])
+        out = [x for x in out if abs(float(x["ability"] or 0) - expected) <= gap or OM.over_family(x, expected)] + sorted(exp, key=lambda x: order[x["source"]])
         lap("경력자")
     free = []
     for mid, ab, js in () if senior else conn.execute(
@@ -1160,7 +1203,7 @@ def _seat_youth(c, owner, s, cand, clk):
 def _promise_youth(c, owner, s, cand, sv, clk):
     """다른 구단 현직과 합의 — 다음 해 부임 예약을 적는다(계약 줄 active 2). 그 사람은 연말까지 지금 자리에 있다."""
     t, y = cand["terms"], pay_year(clk)
-    lid = c.execute("SELECT league_id FROM teams WHERE id=?", (owner,)).fetchone()[0]
+    lid = c.execute("SELECT COALESCE(league_id, join_league_id) FROM teams WHERE id=?", (owner,)).fetchone()[0]
     hire = {"team": cand["club"]["team"], "comp": cand["comp"]["fee"], "reason": "sacked" if sv["seasons"] else "contract_end"}
     c.execute("""INSERT INTO club_staff_contracts(owner_id, team_id, seat, manager_id, sign_year, until, pay_log, league_id, active, rule,
                  hire) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",

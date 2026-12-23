@@ -2,10 +2,11 @@
 """[2026-12-19 신설, 신민용 요청] 내 구단 창 — 메인 화면 '내 구단' 상자를 누르면 연다(창은 하나만, 가족 창과 같은 방식).
 
   · 왼쪽(그리드 — [2026-12-19 신민용 확정 배치]):
-      맨 위 '메인 화면 구단'(최대 3개) — 구단 | 리그 | 나라·부수 | [메인에서 내리기]
-      그 아래 '구매한 구단'(구매 순)   — 구단 | 리그 | 나라·부수 | [메인 화면 올리기](이미 올라간 구단은 '메인에 있음')
+      맨 위 '메인 화면 구단'(최대 3개) — 구단 | 리그 | 나라·부수 | [내리기]
+      그 아래 '구매한 구단'(구매 순)   — 구단 | 리그 | 나라·부수 | [올리기](이미 올라간 구단은 회색 '올라감')
       맨 아래 '매각한 구단'(있을 때만, 회색) — 기록은 그대로 볼 수 있다.
     올리기·내리기는 누르는 즉시 저장되고 메인 화면 상자에 바로 반영된다(저장 버튼 없음).
+    '내 구단' 줄 오른쪽 — [구단 구매하기](메인 화면 상자의 구매하기와 같은 창) · [내 구단 만들기].
   · 오른쪽: 처음엔 비어 있고, 왼쪽에서 구단 줄을 누르면 그 구단 정보가 뜬다:
       머리 — 구단 이름(바꾼 이름) · [🛠 운영](소유 중일 때) · [세계 축구 기록실에서 보기]
              이름 변경은 [2026-12-22 신민용 확정] 숨겼다(RENAME_ENABLED) — 이미 바꾼 구단만 [원래 이름으로]가 보인다
@@ -21,6 +22,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushBut
                              QTableWidgetItem, QHeaderView, QAbstractItemView, QWidget, QLineEdit, QMessageBox,
                              QSplitter, QFrame, QStackedWidget, QComboBox)
 
+from founding import club_founding as CF
 from club import club_owner as CO
 from club import owner_records as OR
 
@@ -43,6 +45,7 @@ QPushButton { background:#2a2a2a; color:#cccccc; border:1px solid #444; border-r
 QPushButton:hover { background:#383838; }
 QPushButton:disabled { color:#555555; background:#222222; border-color:#333; }
 QPushButton#saveBtn { background:#0d3d1a; color:#00cc44; border-color:#00cc44; }
+QPushButton#saveBtn:disabled { background:#222222; color:#666666; border-color:#333333; }
 QPushButton#wbBtn { background:transparent; color:#88aadd; border-color:#445566; }
 QPushButton#wbBtn:hover { background:#2a3a4a; }
 QFrame#card { background:#202020; border:1px solid #333; border-radius:4px; }
@@ -286,6 +289,7 @@ class OwnerWindow(QDialog):
     changed = pyqtSignal()          # 이름 변경·대표 구단 저장 뒤(메인 화면 상자 갱신용)
     open_record = pyqtSignal(str, int)      # [2026-12-22] 기록실 버튼("manager"/"player"/"team", id) — 메인 화면이 창 하나로 연다
     money_changed = pyqtSignal()    # [2026-12-22] 감독 위약금으로 내 재산이 바뀐 뒤(메인 화면 재산 갱신용)
+    buy_requested = pyqtSignal()    # [2026-12-24 신민용 요청] '구단 구매하기' — 메인 화면 상자의 구매 창을 같이 쓴다(창은 하나만)
 
     def __init__(self, parent=None, team_id=None):
         super().__init__(parent)
@@ -328,9 +332,25 @@ class OwnerWindow(QDialog):
         self.feat_note.setWordWrap(True)
         self.feat_note.setStyleSheet("color:#9a9a9a; font-size:11px;")
         lay.addWidget(self.feat_note)
-        t2 = QLabel("🏟️ 구매한 구단")
+        t2 = QLabel("🏟️ 내 구단")
         t2.setObjectName("secTitle")
-        lay.addWidget(t2)
+        # [2026-12-23] 구단 창설 — 1주차가 아니거나 올해 이미 만들었으면 잠그고 이유를 버튼 아래에 적는다
+        self.found_why = QLabel("")
+        self.found_why.setStyleSheet("color:#999999; font-size:11px;")
+        self.found_why.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.buy_btn = QPushButton("🏟️ 구단 구매하기")
+        self.buy_btn.setAutoDefault(False)
+        self.buy_btn.clicked.connect(self.buy_requested.emit)
+        self.found_btn = QPushButton("🏗 내 구단 만들기")
+        self.found_btn.setObjectName("saveBtn")
+        self.found_btn.clicked.connect(self._on_found)
+        hr = QHBoxLayout()
+        hr.addWidget(t2)
+        hr.addStretch(1)
+        hr.addWidget(self.buy_btn)
+        hr.addWidget(self.found_btn)
+        lay.addLayout(hr)
+        lay.addWidget(self.found_why)
         self.own_grid = self._club_grid()
         lay.addWidget(self.own_grid, 1)
         self.sold_title = QLabel("매각한 구단")
@@ -356,8 +376,14 @@ class OwnerWindow(QDialog):
         g.setWordWrap(False)
         hh = g.horizontalHeader()
         hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for c in (1, 2, 3):
+        for c in (1, 2):
             hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+        # 버튼 칸 — 칸 너비 자동 맞춤은 버튼 크기를 세지 않아 글자가 잘렸다. 가장 긴 버튼 글자에 맞춰 고정한다.
+        b = QPushButton("올리기")
+        b.setObjectName("upBtn")
+        b.setStyleSheet(_QSS)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        g.setColumnWidth(3, max(b.sizeHint().width(), QFontMetrics(b.font()).horizontalAdvance("올리기") + 22) + 14)
         hh.setMinimumSectionSize(40)
         g.cellClicked.connect(lambda r, _c, grid=g: self._on_grid_click(grid, r))
         return g
@@ -516,6 +542,8 @@ class OwnerWindow(QDialog):
     # ── 목록 ──────────────────────────────────────────────────────────
     def refresh(self, select=None):
         """목록 다시 읽기. select가 있으면 그 구단 정보를 띄우고, 없으면 지금 보던 구단을 그대로(처음엔 비어 있음)."""
+        if getattr(self, "_fresh", False):
+            return
         from database import get_conn
         conn = get_conn()
         owned = [int(o["team_id"]) for o in CO.current_ownerships(conn)]
@@ -526,6 +554,7 @@ class OwnerWindow(QDialog):
         except Exception:
             sold = []
         sold = [t for t in sold if t not in owned]
+        self._sync_found(conn)
         info = self._club_infos(conn, owned + sold)
         self._fill_grid(self.feat_grid, featured, info, "down")
         self._fill_grid(self.own_grid, owned, info, "up", list(featured))
@@ -549,6 +578,9 @@ class OwnerWindow(QDialog):
         for tid, tname, lname, tier, cname in conn.execute(
                 f"""SELECT t.id, t.name, l.name, l.tier, cn.name FROM teams t LEFT JOIN leagues l ON l.id=t.league_id
                     LEFT JOIN countries cn ON cn.id=l.country_id WHERE t.id IN ({','.join('?' * len(ids))})""", ids):
+            p = None if lname else CF.preparing(tid, conn)
+            if p:                                          # 창설 준비 중 — 다음 시즌에 참가할 리그
+                lname, tier, cname = p["league"] + " (준비 중)", p["tier"], p["country"]
             out[int(tid)] = (names.get(int(tid)) or tname, lname or "-",
                              f"{cname} {tier}부" if cname and tier else "-")
         return out
@@ -572,14 +604,16 @@ class OwnerWindow(QDialog):
                     it.setForeground(QColor("#b0b0b0"))
                 g.setItem(i, j, it)
             if action == "down":
-                b = QPushButton("메인에서 내리기")
+                b = QPushButton("내리기")
+                b.setToolTip("메인 화면에서 내립니다")
                 b.setObjectName("downBtn")
                 b.clicked.connect(lambda _=False, t=tid: self._on_feature(t, False))
                 g.setCellWidget(i, 3, self._wrap(b))
             elif action == "up":
                 on = tid in featured
                 full = len(featured) >= CO.FEATURED_MAX
-                b = QPushButton("메인에 있음" if on else "메인 화면 올리기")
+                b = QPushButton("올라감" if on else "올리기")
+                b.setToolTip("이미 메인 화면에 있습니다" if on else "메인 화면에 올립니다")
                 b.setObjectName("upBtn")
                 b.setEnabled(not on and not full)     # 3칸이 차 있으면 올리기 잠금(먼저 하나를 내려야 한다)
                 if full and not on:
@@ -725,10 +759,11 @@ class OwnerWindow(QDialog):
         """주간 진행 뒤 가벼운 갱신 — 이번 시즌 순위·가격 줄만(그래프·표는 창을 다시 열거나 구단을 다시 고를 때).
         운영 창이 열려 있으면 그 창도(지금 보는 탭만)."""
         self._sync_ops()
-        if self._tid is None:
-            return
         from database import get_conn
         conn = get_conn()
+        self._sync_found(conn)
+        if self._tid is None:
+            return
         self._fill_live(conn)
         self._fill_money(conn)
 
@@ -738,11 +773,16 @@ class OwnerWindow(QDialog):
             st = OR.live_standing(self._tid, conn)
         except Exception as e:
             print(f"[구단주] 순위 읽기 오류: {e}")
-        self.live_lbl.setText(self.live_text(st))
+        self.live_lbl.setText(self.live_text(st, CF.preparing(self._tid, conn) if not st else None))
 
     @staticmethod
-    def live_text(st):
-        """이번 시즌 순위 줄(운영 창 머리와 같이 쓴다). st = owner_records.live_standing 결과."""
+    def live_text(st, prep=None):
+        """이번 시즌 순위 줄(운영 창 머리와 같이 쓴다). st = owner_records.live_standing 결과, prep = club_founding.preparing 결과."""
+        if prep:
+            lg, y = f"{prep['league']} ({prep['tier']}부)", prep["year"]
+            return (f"{prep['country']} · <b style='color:#ffdd44'>창설 준비 중</b> — "
+                    + (f"<b style='color:#ff8844'>감독을 뽑아야 참가</b> · 지금 뽑으면 {y}시즌부터 {lg}" if not prep["manager"] else
+                       f"{'새 감독 ' + str(y - 1) + '년 1주 부임 · ' if prep['manager'] == 'next' else ''}{y}시즌부터 {lg} 참가"))
         if not st:
             return "<span style='color:#888'>리그 정보 없음</span>"
         zone = st.get("zone")
@@ -761,8 +801,9 @@ class OwnerWindow(QDialog):
         plc = "#00cc44" if s["pl"] > 0 else ("#ff6644" if s["pl"] < 0 else "#cccccc")
         if o:
             self.money_lbl.setText(
-                f"구매 {o['start_year']}년 {o['start_week']}주 · 구매가 {_fmt(o['price_paid'])} · "
-                f"지금 가격 {_fmt(s['value'])} · " + (f"구단 예산 {_fmt(s['budget'])} · " if s["budget"] else "") +
+                (f"창설 {o['start_year']}년 {o['start_week']}주 · 창설비 {_fmt(o['price_paid'])} · 매각가 {_fmt(s['value'])} · "
+                 if s["founded"] else
+                 f"구매 {o['start_year']}년 {o['start_week']}주 · 구매가 {_fmt(o['price_paid'])} · 지금 가격 {_fmt(s['value'])} · ") + (f"구단 예산 {_fmt(s['budget'])} · " if s["budget"] else "") +
                 f"평가 손익 <b style='color:{plc}'>{_signed(s['pl'])}</b>")
         else:
             self.money_lbl.setText(f"매각한 구단 · 실현 손익 <b style='color:{plc}'>{_signed(s['pl'])}</b>")
@@ -814,12 +855,12 @@ class OwnerWindow(QDialog):
                        Qt.AlignmentFlag.AlignRight)
             self._cell(t, i, 3, it.get("note") or "")
         plc = "#00cc44" if s["pl"] > 0 else ("#ff6644" if s["pl"] < 0 else "#cccccc")
-        lines = [f"낸 돈: 구매 {_fmt(s['paid'])}" + (f" + 예산 투자 {_fmt(s['invested'])}" if s["invested"] else "")
+        lines = [f"낸 돈: {'창설' if s['founded'] else '구매'} {_fmt(s['paid'])}" + (f" + 예산 투자 {_fmt(s['invested'])}" if s["invested"] else "")
                  + (f" + 감독·코치 위약금 {_fmt(s['severance'])}" if s.get("severance") else "")
                  + (f" + 감독·코치 연봉 {_fmt(s['staff'])}" if s.get("staff") else ""),
                  f"받은 돈: {_fmt(s['returned'])}"]
         if s["owning"]:
-            lines.append(f"지금 가치: 구단 가격 {_fmt(s['value'])}" + (f" + 남은 예산 {_fmt(s['budget'])}" if s["budget"] else ""))
+            lines.append(f"지금 가치: {'매각가' if s['founded'] else '구단 가격'} {_fmt(s['value'])}" + (f" + 남은 예산 {_fmt(s['budget'])}" if s["budget"] else ""))
             lines.append(f"평가 손익: <b style='color:{plc}'>{_signed(s['pl'])}</b>")
         else:
             lines.append(f"실현 손익: <b style='color:{plc}'>{_signed(s['pl'])}</b>")
@@ -903,6 +944,31 @@ class OwnerWindow(QDialog):
         self.stage_chart.set_comp(comp, self._decade)
 
     # ── 행동 ──────────────────────────────────────────────────────────
+    def _sync_found(self, conn):
+        why = CF.found_block(conn)
+        self.found_btn.setEnabled(not why)
+        self.found_why.setText(f"내 구단 만들기: {why}" if why else "")
+        self.found_why.setVisible(bool(why))
+
+    def _on_found(self):
+        from founding.club_found_window import ClubFoundWindow
+        win = ClubFoundWindow(self)
+        win.exec()
+        tid = win.made
+        win.deleteLater()
+        if tid is not None:
+            self.refresh(select=tid)
+            QTimer.singleShot(0, self._after_found)        # 이 창을 먼저 그리고 나서 메인 화면 → 저장 순서로
+
+    def _after_found(self):
+        self._fresh = True                 # 메인 화면이 이 창까지 다시 읽게 하는데, 방금 읽었으므로 그 한 번은 건너뛴다
+        try:
+            self.changed.emit()
+            self.money_changed.emit()
+        finally:
+            self._fresh = False
+        QTimer.singleShot(200, CO.save_soon)
+
     def _on_ops(self):
         """운영 창 — 하나만. 이미 열려 있으면 그 창을 고른 구단으로 바꿔 앞으로."""
         if self._tid is None:

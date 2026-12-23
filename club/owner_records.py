@@ -344,7 +344,8 @@ def _comp_name(text):
 
 def _team_country(conn, team_id):
     """(나라 이름, 나라 id, 대륙) — 구단의 나라는 바뀌지 않는다."""
-    r = conn.execute("""SELECT cn.name, cn.id, cn.continent FROM teams t JOIN leagues l ON l.id=t.league_id
+    r = conn.execute("""SELECT cn.name, cn.id, cn.continent FROM teams t
+                        JOIN leagues l ON l.id=COALESCE(t.league_id, t.join_league_id)
                         JOIN countries cn ON cn.id=l.country_id WHERE t.id=?""", (team_id,)).fetchone()
     return (r[0], r[1], r[2] or "") if r else ("", None, "")
 
@@ -420,26 +421,31 @@ def trophy_text(groups, sep=" · "):
 
 _KIND_TEXT = {"invest": "구단 예산 투자", "spend": "구단 예산 지출", "withdraw": "구단 예산 회수",
               # [2026-12-22] 개인 자산에서 바로 나간 돈(owner_manager·owner_staff)
-              "severance": "감독·코치 위약금", "staff_pay": "감독·코치 연봉"}
+              "severance": "감독·코치 위약금", "staff_pay": "감독·코치 연봉",
+              # [2026-12-23] 시즌 결산(club_finance) — season은 내 재산에서, 나머지 둘은 구단 예산 안에서 움직인 돈
+              "season": "시즌 결산 부담", "season_in": "시즌 결산 흑자", "season_cover": "미지급·적자 메움",
+              "fund_out": "이적 투자금으로", "dividend": "구단 배당"}
 
 
 def statement(team_id, conn=None):
     """구단주 명세서 — 내 재산 기준 ±. [{year, week, item, amount, note}] (오래된 순)와 요약
     {"paid", "invested", "returned", "budget", "value", "pl"}.
       · 구매 −가격 / 매각 +가격 / 예산 투자 −(내 재산 → 구단 예산) / 예산 회수 +(구단 예산 → 내 재산).
-      · 예산 지출은 구단 예산 안에서 나간 돈이라 내 재산 ±에는 넣지 않고 비고로만 보인다.
+      · 예산 지출·시즌 결산 흑자는 구단 예산 안에서 움직인 돈이라 내 재산 ±에는 넣지 않고 비고로만 보인다.
+      · 시즌 결산 부담 −(내 재산에서 메운 적자 — club_finance).
       · 평가 손익 = 지금 가격 + 남은 예산 + 받은 돈 − 낸 돈(지금 소유 중일 때). 판 뒤면 실현 손익."""
     conn = _conn(conn)
     year_now = _state(conn)[0]
     items = []
-    paid = returned = invested = severance = staff = 0
+    paid = returned = invested = severance = staff = season = 0
     try:
-        owns = conn.execute("""SELECT start_year, start_week, end_year, end_week, price_paid, sale_price
+        owns = conn.execute("""SELECT start_year, start_week, end_year, end_week, price_paid, sale_price,
+                                      EXISTS(SELECT 1 FROM club_founding f WHERE f.ownership_id=club_ownership.id)
                                FROM club_ownership WHERE team_id=? ORDER BY id""", (team_id,)).fetchall()
     except sqlite3.OperationalError:
         owns = []
-    for sy, sw, ey, ew, pp, sp in owns:
-        items.append({"year": sy, "week": sw, "item": "구단 구매", "amount": -int(pp or 0), "note": ""})
+    for sy, sw, ey, ew, pp, sp, made in owns:
+        items.append({"year": sy, "week": sw, "item": "구단 창설" if made else "구단 구매", "amount": -int(pp or 0), "note": ""})
         paid += int(pp or 0)
         if ey is not None:
             items.append({"year": ey, "week": ew, "item": "구단 매각", "amount": int(sp or 0), "note": ""})
@@ -460,19 +466,39 @@ def statement(team_id, conn=None):
         elif kind == "staff_pay":
             items.append({"year": y, "week": w, "item": _KIND_TEXT[kind], "amount": -abs(amt), "note": note or ""})
             staff += abs(amt)
-        elif kind == "withdraw":
+        elif kind == "season":
+            items.append({"year": y, "week": w, "item": _KIND_TEXT[kind], "amount": -abs(amt), "note": note or ""})
+            season += abs(amt)
+        elif kind == "season_in":
+            items.append({"year": y, "week": w, "item": _KIND_TEXT[kind], "amount": None, "note": f"구단 예산으로 {CO._fmt(abs(amt))}"})
+        elif kind in ("withdraw", "dividend"):
             items.append({"year": y, "week": w, "item": _KIND_TEXT[kind], "amount": abs(amt), "note": note or ""})
             returned += abs(amt)
         else:
             items.append({"year": y, "week": w, "item": _KIND_TEXT.get(kind, kind or "기타"), "amount": None,
                           "note": (f"예산에서 {abs(amt):,}천원" + (f" · {note}" if note else ""))})
+    from club import club_invest                     # [2026-12-23] 이적 투자 — 내 재산에서 넣은 돈 −, 매각 때 돌려받은 돈 +, 영입은 투자금 안에서
+    hist = club_invest.history(conn, team_id)
+    nm = _player_names(conn, [h[5] for h in hist if h[5]]) if hist else {}
+    for y, w, kind, amt, src, pid in hist:
+        if kind == "in" and src == "assets":
+            items.append({"year": y, "week": w, "item": "이적 투자", "amount": -amt, "note": ""})
+            invested += amt
+        elif kind == "buy":
+            items.append({"year": y, "week": w, "item": "투자 영입", "amount": None, "note": f"투자금에서 {CO._fmt(-amt)} · {nm.get(pid, '?')}"})
+        elif kind == "refund":
+            items.append({"year": y, "week": w, "item": "이적 투자금 반환", "amount": -amt, "note": ""})
+            returned += -amt
     items.sort(key=lambda it: (it["year"] or 0, it["week"] or 0))
     owning = CO.current_ownership(team_id, conn) is not None
+    fund = club_invest.balance(team_id, conn) if owning else 0
     budget = CO.club_budget(team_id, conn) if owning else 0
-    value = (CO.club_price(team_id, year_now, conn) or 0) if owning else 0
-    pl = value + budget + returned - paid - invested - severance - staff
-    return items, {"paid": paid, "invested": invested, "returned": returned, "budget": budget, "value": value,
-                   "severance": severance, "staff": staff, "pl": pl, "owning": owning}
+    from founding import club_founding
+    value = (club_founding.sale_price(team_id, year_now, conn) or 0) if owning else 0     # 산 구단은 지금 가격, 만든 구단은 매각가
+    founded = bool(owns and owns[-1][6])
+    pl = value + budget + fund + returned - paid - invested - severance - staff - season
+    return items, {"paid": paid, "invested": invested, "returned": returned, "budget": budget, "fund": fund, "value": value,
+                   "severance": severance, "staff": staff, "season": season, "pl": pl, "owning": owning, "founded": founded}
 
 
 # ════════════════════════════════════════════════════════════════

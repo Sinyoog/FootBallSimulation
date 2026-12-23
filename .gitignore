@@ -14,6 +14,8 @@ game_mode_state.json
 game_mode_presets.json
 game_mode_teams.json
 progress_time.json
+check_files.py
+prize_check.py
 
 # ── 실행 산출물 / 로그 ───────────────────────
 *.log

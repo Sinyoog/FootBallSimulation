@@ -66,11 +66,20 @@ def ensure_tables(conn):
 
 
 # ── 자리 ────────────────────────────────────────────────────────────
+def closed_teams(conn):
+    """폐쇄된 유스팀 id — 강등이 이어져 닫힌 팀은 선수만 비우고 팀 행은 기록용으로 남는다(virtual_youth.sa_close). 다시 열리면 빠진다."""
+    if not _has_table(conn, "vy_grace"):
+        return set()
+    return {int(r[0]) for r in conn.execute("SELECT vt_id FROM vy_grace WHERE closed=1")}
+
+
 def _vy_teams(conn):
-    """가상 유스팀 → (모구단 id, 나라)."""
+    """가상 유스팀 → (모구단 id, 나라). [2026-12-23 버그수정] 폐쇄된 팀은 뺀다 — 팀 행이 남아 있어 감독이 계속 재임했다.
+    빠진 팀의 감독은 offseason_pass ⓪이 자리를 닫고 무직으로 푼다. 다시 열리면 빈자리로 충원된다."""
+    gone = closed_teams(conn)
     return {int(r[0]): (int(r[1]), r[2] or "") for r in conn.execute(
         """SELECT t.id, t.parent_team_id, cn.name FROM teams t LEFT JOIN countries cn ON cn.id = t.country_id
-           WHERE t.classification_status='VIRTUAL_YOUTH' AND t.parent_team_id IS NOT NULL""")}
+           WHERE t.classification_status='VIRTUAL_YOUTH' AND t.parent_team_id IS NOT NULL""") if int(r[0]) not in gone}
 
 
 def _plan(conn, year, vy):
