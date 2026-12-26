@@ -483,6 +483,80 @@ _DEL_TABLES = (("ai_player_custom_names", "player_id"), ("ai_player_sub_position
                ("hist.ai_player_ovr_history", "player_id"), ("hist.ai_player_position_history", "player_id"),
                ("hist.ai_player_position_history_half", "player_id"), ("hist.ai_player_season_stats", "player_id"),
                ("hist.ai_player_season_team_stats", "player_id"))
+# [2026-12-25] 유스 전용 선수는 이적 기록(유스↔유스)·부상 기록이 있어도 완전 삭제하므로 _purge에서 같이 지운다
+_PURGE_EXTRA = (("ai_transfer_log", "player_id"), ("ai_transfer_log_archive", "player_id"),
+                ("injury_history", "player_id"))
+
+
+# ── [2026-12-25 신민용 요청: "유스만 하고 나가면 없어지는 걸로, 감독으로 태어날 이유도 없다"] 유스 전용 선수 ──────
+# 유스 전용 = 가상 유스(U-18·U-21) 밖의 팀 기록이 한 번도 없는 선수(성인 팀 이적 기록·시즌 기록 없음). B·C팀은 성인 리그를
+# 뛰므로 성인 경력이다. 화면에 남는 기록(국대·올림픽·수상·골 등)이 있거나 가족·이름 지어준 선수는 은퇴 기록으로는 남긴다.
+_VISIBLE_SKIP = ("ai_transfer_log", "injury_history")
+
+
+def adult_record_ids(cur, ids):
+    """ids 중 성인 팀(가상 유스가 아닌 팀) 기록이 있는 선수."""
+    v = vids(cur)
+    ids, out = list(ids), set()
+    for k in range(0, len(ids), 500):
+        part = ids[k:k + 500]
+        ph = ",".join("?" * len(part))
+        for tbl, cols in (("ai_transfer_log", ("from_team_id", "to_team_id")),
+                          ("ai_transfer_log_archive", ("from_team_id", "to_team_id")),
+                          ("hist.ai_player_season_stats", ("team_id",)),
+                          ("hist.ai_player_season_team_stats", ("team_id",))):
+            try:
+                for r in cur.execute(f"SELECT player_id, {', '.join(cols)} FROM {tbl} WHERE player_id IN ({ph})",
+                                     part).fetchall():
+                    if any(t and t > 0 and t not in v for t in tuple(r)[1:]):
+                        out.add(r[0])
+            except Exception:
+                pass
+    return out
+
+
+def visible_record_ids(cur, ids):
+    """유스 전용이어도 은퇴 기록으로 남길 선수 — 화면에 보이는 기록·가족·지정 이름."""
+    ids, out = list(ids), set()
+    for t, col in _KEEP_TABLES + (("ai_player_custom_names", "player_id"),):
+        if t not in _VISIBLE_SKIP:
+            out |= _ids_in(cur, t, col, ids)
+    try:
+        from family.core import family_player_ids
+        out |= family_player_ids(cur) & set(ids)
+    except Exception:
+        pass
+    return out
+
+
+_YO_CACHE = {}
+
+
+def youth_only_retired(c):
+    """(은퇴 선수 중 유스 전용 전체, 그중 화면에서 숨길 사람, {마지막 소속이 유스인 은퇴 선수 id: 그 팀}) — 은퇴 표가
+    바뀔 때만 다시 계산한다. 읽기 전용.
+    전체는 감독·코치 후보에서 빼고, 숨길 사람(남길 사유 없음 — 이 규칙 전에 보관된 선수)은 검색·인구수에서 뺀다."""
+    cur = _cur(c)
+    try:
+        import database as _db
+        n = tuple(cur.execute("SELECT COUNT(*), MAX(rowid) FROM ai_players_retired").fetchone())
+        key = (_db.DB_PATH, _db.get_world_salt(), n)
+    except Exception:
+        key = None
+    if key is not None and _YO_CACHE.get("key") == key:
+        return _YO_CACHE["val"]
+    try:
+        last = {r[0]: r[1] for r in cur.execute(
+            "SELECT id, last_team_id FROM ai_players_retired WHERE last_team_id IN "
+            "(SELECT id FROM teams WHERE classification_status=?)", (STATUS,)).fetchall()}
+        ids = list(last)
+    except Exception:
+        return frozenset(), frozenset(), {}
+    yo = set(ids) - adult_record_ids(cur, ids)
+    val = (frozenset(yo), frozenset(yo - visible_record_ids(cur, sorted(yo))), last)
+    if key is not None:
+        _YO_CACHE.update(key=key, val=val)
+    return val
 
 
 def _ids_in(cur, table, col, ids):
@@ -983,6 +1057,8 @@ def _purge(cur, ids, year):
         if hit:
             STATS[f"archive_reason|{t}"] += len(hit)
         keep |= hit
+    # [2026-12-25] 유스 전용 선수는 남길 사유(화면 기록·가족·지정 이름)가 있을 때만 은퇴 기록으로, 아니면 완전 삭제
+    keep = (keep - (set(ids) - adult_record_ids(cur, ids))) | visible_record_ids(cur, ids)
     arch = [i for i in ids if i in keep]
     dele = [i for i in ids if i not in keep]
     cur.execute("SAVEPOINT vy_cleanup")
@@ -993,7 +1069,9 @@ def _purge(cur, ids, year):
         for k in range(0, len(dele), 500):
             part = dele[k:k + 500]
             pp = ",".join("?" * len(part))
-            for t, col in _DEL_TABLES:
+            from records import past_records as _past
+            _past.stash_delete(cur, part)      # [2026-12-25] 보관표는 기록 DB에 있다 — 저장 전에 꺼지면 되살릴 사본
+            for t, col in _DEL_TABLES + _PURGE_EXTRA:
                 try:
                     n0 = cur.execute(f"DELETE FROM {t} WHERE {col} IN ({pp})", part).rowcount
                     if n0 and n0 > 0:

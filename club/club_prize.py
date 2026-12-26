@@ -109,7 +109,7 @@ def _league_costs(conn, lids, year, season):
             f"SELECT team_id, SUM(salary) FROM ai_players WHERE team_id IN ({','.join('?' * len(ids))}) GROUP BY team_id", ids)}
         staff_of = FIN._now_staff(conn, year)
     squad = {t: sum(pay.get(k, 0) for k in [t] + kids[t]) for t in kids}
-    opex = {lid: FIN._opex_base(conn, lid, year) for lid in main}
+    opex = {lid: FIN._opex_base(conn, lid, year) * FIN._era_share(year) for lid in main}   # 상금 상한은 시대 지수 운영비 — 운영비 물가 보정은 상금에 넣지 않는다
     cand = sorted(main, key=lambda lid: (-(statistics.median(squad[t] for t in main[lid]) + opex[lid]), lid))[:_CAND]
     out = []
     for lid in cand:

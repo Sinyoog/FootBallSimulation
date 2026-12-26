@@ -319,14 +319,17 @@ def _save_spectator(sim, hid, aid, focus, comp_name, kind, week, day, absence_re
     # 로그 — 클릭하면 관전 기록이 열리도록 SPECTATOR_ID_BASE를 더한 id를 마커에 쓴다.
     loc = "중립" if neutral else ("홈" if focus_home else "원정")
     _head = {"spectator": "👀 관전", "injury": "🚑 부상 결장"}.get(absence_reason, "결장")
+    # [2026-12-25 신민용 요청] 내 구단·감독 팀 관전은 log_type "spect" — 로그 패널 "관전" 탭에만 뜬다(전체·핵심·경기는 내 선수 것만).
+    # 내가 결장한 내 팀 경기는 예전처럼 "match".
+    _lt = "spect" if absence_reason == "spectator" else "match"
     ge.add_log("─" * 44, "sep")
     ge.add_log(f"{_head}  [{comp_name}]  {ge._day_label(week, day)}  ({loc}) "
-               f"[match:{SPECTATOR_ID_BASE + did}:{kind}]", "match")
-    ge.add_log(f"   {hn} {hs}-{as_} {an}  ({ {'win': '승', 'draw': '무', 'loss': '패'}[result] })", "match")
+               f"[match:{SPECTATOR_ID_BASE + did}:{kind}]", _lt)
+    ge.add_log(f"   {hn} {hs}-{as_} {an}  ({ {'win': '승', 'draw': '무', 'loss': '패'}[result] })", _lt)
     try:
         sc = ge._match_scorer_summary(sim.get("possession_log"), pr, hn, an)
         if sc:
-            ge.add_log(f"   {sc}", "match")
+            ge.add_log(f"   {sc}", _lt)
     except Exception:
         pass
     return did

@@ -420,7 +420,7 @@ def get_field_pos(p=None):
         slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
         # [2026-10 주포·부포] 내 부포 슬롯은 순위 SUB_POS_RANK(부포 = OVR −1 → 주포 다음, 호환 2순위 앞).
         # 부포가 없으면 sub_positions.best_slot이 예전 루프와 같은 결과를 낸다.
-        from squad import sub_positions as _subp
+        from subpos import sub_positions as _subp
         _my_sub = _subp.my_entry()      # [2026-11-25 SUB_POS_V2] 부포 2개면 튜플(1개면 예전 my_sub와 같은 값)
         if _my_sub:
             return _subp.best_slot(primary, _my_sub, slots)
@@ -1061,7 +1061,7 @@ def calc_positional_ovr(primary_pos: str, stats: dict, field_pos: str, cap: int 
     penalty = POSITION_MISMATCH_PENALTY[rank]
     if sub_pos and (field_pos in sub_pos if sub_pos.__class__ is tuple else field_pos == sub_pos):
         # [2026-11-25 SUB_POS_V2] sub_pos가 (부포1, 부포2)여도 된다. 감점은 sub_positions.sub_cost(A안 = 예전 값).
-        from squad import sub_positions as _subp_c
+        from subpos import sub_positions as _subp_c
         return round(max(calc_ovr(primary_pos, stats, cap=cap) - _subp_c.sub_cost(primary_pos, field_pos),
                          base - penalty), 1)
     return round(base - penalty, 1)
@@ -1380,6 +1380,7 @@ def create_player(name: str, position: str, sub_role: str,
         print(f"[FOOT] 내 선수 주발 배정 실패(빈 값으로 진행): {_e}")
         _my_foot = ""
 
+    conn.execute("DELETE FROM meta WHERE key IN (?, ?)", (_OFFER_MEMORY_META, _OFFER_SEEN_META))   # [2026-12-25] 이전 판의 오퍼 기록
     conn.execute("""
     INSERT INTO my_player(
         id, name, nationality, flag, age, birth_year,
@@ -1524,7 +1525,7 @@ def create_player(name: str, position: str, sub_role: str,
     # [2026-11-25 SUB_POS_V2] 새 게임: 월드 선수 + 내 선수에게 생성 부포를 판정한다(AI와 같은 규칙).
     # 꺼져 있으면 아무것도 안 한다.
     try:
-        from squad import sub_positions as _subp_cp
+        from subpos import sub_positions as _subp_cp
         if _subp_cp.v2():
             _subp_cp.ensure_v2(conn)
             _subp_cp.grant_innate_now(conn, "create_player")
@@ -4657,8 +4658,11 @@ def _process_training(p, week, ttype, focus_stat=None, day=None):
             _myg_cap_trim(p, stat_changes)          # [MYG] 일반 성장도 재능 상한을 넘지 않게
             _myg_try_break(p, ttype, stat_changes)  # [MYG] 한계 돌파(활동별 확률, 1개, +1)
 
-        label = {"경기실전": "[경기 성장]", "유스경기": "[유스 경기]"}.get(ttype, f"[{ttype}]")
+        label = {"경기실전": "[경기 성장]", "유스경기": "[유스 경기]", "포지션훈련": "[포지션 훈련]"}.get(ttype, f"[{ttype}]")
         log_parts = [f"🏃 {label}  {_day_label(week, day)}"]
+        if ttype == "포지션훈련":           # [2026-12-25] 목표 자리 숙련도(주 2회 인정, 70까지)
+            from subpos import my_subpos as _mysub
+            log_parts += _mysub.on_training(p, week)
         max_ups      = {k: v for k, v in stat_changes.items() if k.endswith("_max_up")}
         real_changes = {k: v for k, v in stat_changes.items() if not k.endswith("_max_up")}
         if real_changes or max_ups:
@@ -6810,6 +6814,13 @@ def _chain_me_result(p, sim, is_home, field):
         _yc_txt = f"누적 {_yc_now}장" if _yc_now else f"누적 {YELLOW_SUSPENSION_THRESHOLD}장"
         res["events"] = [(m_, f"🟨 경고 ({_yc_txt} — 다음 경기 출전정지)")
                          if t_ == "🟨 경고" else (m_, t_) for m_, t_ in res["events"]]
+    # [2026-12-25 신민용 확정] 실제로 선 자리·뛴 시간을 기록하고 그 자리 숙련도를 올린다(subpos/my_subpos.py, 난수 미사용).
+    try:
+        from subpos import my_subpos as _mysub
+        for _ln in _mysub.on_match(p, me.get("slot"), me.get("minutes"), me.get("started")):
+            add_log(_ln, "training")
+    except Exception as _e_ms:
+        print(f"[부포 숙련도] 출전 반영 실패(계속 진행): {_e_ms}")
     return res
 
 
@@ -7510,10 +7521,14 @@ def _player_perf(p, outcome, is_home, hs, as_, c=None, opp_ovr=None, opp_sot=Non
     # my_player만 이 함수를 거치므로 자동으로 범위가 제한된다.
     _stats_for_ovr = {s: p.get(s, 40) for s in ALL_STATS}
     _ovr_cap = p.get("talent_cap", 100) if p.get("talent_tier") == "god" else 100
-    from squad import sub_positions as _subp
+    from subpos import sub_positions as _subp
     _my_ovr   = calc_positional_ovr(p.get("position", "CM"), _stats_for_ovr, pos, cap=_ovr_cap,
                                      physical_trait=p.get("physical_trait"),
                                      sub_pos=_subp.my_entry())   # [2026-10 주포·부포] [2026-11-25] 2개면 튜플
+    if pos in (_subp.my_subs() or ()):      # [2026-12-25] 숙련도 100 미만이면 부포가 없을 때 값과의 사이(직선)
+        from subpos.my_subpos import effective as _ms_eff, skill_of as _ms_skill
+        _my_ovr = _ms_eff(calc_positional_ovr(p.get("position", "CM"), _stats_for_ovr, pos, cap=_ovr_cap,
+                                              physical_trait=p.get("physical_trait")), _my_ovr, _ms_skill(pos))
     my_score  = hs if is_home else as_
     opp_score = as_ if is_home else hs
     goals = assists = saves = 0
@@ -16790,6 +16805,13 @@ def _effective_award_position(reg_position, season_position, season_role, half_p
     return season_position or half_position or reg_position
 
 
+def _my_award_position(c, year, reg_position):
+    """[2026-12-25 신설, 신민용 확정] 내 선수의 개인상 심사 포지션 = 그 해 실제로 가장 오래 뛴 자리(연도별 포지션 기록과 같은
+    기준). AI는 이미 그 시즌 포지션으로 심사한다(_apply_award_season_positions). 출전 기록이 없으면 예전처럼 주포."""
+    from subpos.my_subpos import season_position
+    return season_position(c, year, reg_position) or reg_position
+
+
 def _effective_award_role(season_position, season_role, half_position, half_role):
     """[2026-09 신설, CB/LB/RB 생산성 재설계용] _effective_award_position과
     완전히 같은 반기 비교 로직으로, 그 함수가 최종 포지션을 고를 때 택한
@@ -17231,7 +17253,7 @@ def gerd_muller_goal_table(c, year):
                 d = _row(_SIA_MY_PLAYER_ID)
                 d["league"] += row[2] or 0
                 d["matches"] += row[1] or 0
-                d["team_id"], d["position"] = row[0], me[0]
+                d["team_id"], d["position"] = row[0], _my_award_position(c, year, me[0])
             # [2026-11 버그수정, 신민용 리포트: "상반기·하반기 팀이 다르면 게르트 뮐러상 골이 합쳐져야 하는데 안 된다"]
             # my_player_season_stats는 '그 해를 마무리한 팀' 몫만 담는다(이적하면 season_* 가 0으로 리셋). 시즌 중
             # 떠난 팀(상반기·임대 등)의 리그 몫은 그 재직 기록(career_entries — 이적 순간 확정)에 있으므로 더한다.
@@ -17259,7 +17281,7 @@ def gerd_muller_goal_table(c, year):
                 d["intl"] += gi[1] or 0
                 d["matches"] += gi[0]
             if d is not None and d["position"] is None:
-                d["position"] = me[0]
+                d["position"] = _my_award_position(c, year, me[0])
                 tr = c.execute("SELECT current_team_id FROM my_player WHERE id=1").fetchone()
                 d["team_id"] = tr[0] if tr else None
     except Exception as _e:
@@ -19616,12 +19638,10 @@ def _ballon_league_ctx_build(c, year, initial_first_season=True):
         "SELECT team_id FROM promotion_log WHERE year=? AND to_tier > from_tier", (year,)).fetchall()}
     ovr = dict(c.execute("SELECT player_id, ovr FROM hist.ai_player_ovr_history WHERE year=?", (year,)).fetchall())
     xi = {}
+    from records import lineup_pack as _lup
     for tid, sj in c.execute("SELECT team_id, slots_json FROM hist.team_season_lineup_half WHERE year=?",
                              (year,)).fetchall():
-        try:
-            slots = json.loads(sj or "[]")
-        except Exception:
-            slots = []
+        slots = _lup.loads(sj, tid, year, "slots_json", half=True)   # [2026-12-25] 압축본·원문 모두. 못 읽으면 기록을 남기고 []
         vals = [ovr[s.get("id")] for s in slots if isinstance(s, dict) and s.get("id") in ovr]
         if vals:
             xi[tid] = sum(vals) / len(vals)
@@ -20412,7 +20432,7 @@ def _get_puskas_candidates(c, year):
                        WHERE year=?""", (year,)).fetchone()
                 pool.append({"player_id": _SIA_MY_PLAYER_ID, "team_id": my_team_id,
                              "goal_event_id": my_goal["id"], "final_score": my_goal["final_score"],
-                             "position": _my_st["position"] if _my_st else None,
+                             "position": _my_award_position(c, year, _my_st["position"]) if _my_st else None,
                              "rating": _my_ss["rating"] if _my_ss else None,
                              "goals": _my_ss["goals"] if _my_ss else None,
                              "assists": _my_ss["assists"] if _my_ss else None,
@@ -20849,7 +20869,7 @@ def _club_comp_squad_pool(c, team_ids, year, competition, my_team_id, my_tournam
                 [(x.get("matches") or 0) for x in pool if x.get("team_id") == my_tid]
                 or [my_row["matches"]])
             pool.append({"player_id": _SIA_MY_PLAYER_ID, "team_id": my_tid,
-                         "position": my_p["position"] if my_p else None,
+                         "position": _my_award_position(c, year, my_p["position"]) if my_p else None,
                          "age": my_p["age"] if my_p else 25,
                          "matches": my_row["matches"], "goals": my_row["goals"],
                          "assists": my_row["assists"], "rating": my_row["rating"],
@@ -21693,6 +21713,9 @@ def _intl_award_pool(c, tournament_id):
         (tournament_id,)).fetchone()
     if my_row and my_row["matches"]:
         my_p = c.execute("SELECT position, age FROM my_player WHERE id=1").fetchone()
+        _my_xi = c.execute("SELECT my_position FROM intl_matches WHERE tournament_id=? AND my_played=1 "
+                           "AND COALESCE(my_position,'')!='' GROUP BY my_position ORDER BY COUNT(*) DESC, my_position "
+                           "LIMIT 1", (tournament_id,)).fetchone()
         # [2026-10 버그수정] 내가 뛴 나라를 intl_entries.is_my로만 찾았는데, 본선(월드컵·대륙컵·
         # 지역컵·올림픽 본선) 참가국 행은 is_my를 아예 안 채운다(예선만 채움) — 그래서 본선에선 내
         # 나라가 늘 None이 돼 진출 단계 계수가 최하(조별리그 탈락 취급)로, 출전 비중도 분모 없이
@@ -21717,7 +21740,10 @@ def _intl_award_pool(c, tournament_id):
         pool.append({"player_id": _SIA_MY_PLAYER_ID, "team_id": None,
                      # [2026-09] 국가대표 대회의 진출 단계 키는 국가명이다.
                      "stage_key": my_nat,
-                     "position": my_p["position"] if my_p else None,
+                     "position": (_my_award_position(c, _ty[0], my_p["position"]) if (_ty and _ty[0])
+                                  else my_p["position"]) if my_p else None,
+                     # [2026-12-25] 베스트 11 자리는 AI(intl_squad.slot)처럼 대표팀에서 실제로 선 자리가 먼저다
+                     "xi_pos": _my_xi[0] if _my_xi else None,
                      "age": my_p["age"] if my_p else 25,
                      "matches": my_row["matches"], "goals": my_row["goals"],
                      "assists": my_row["assists"], "rating": my_row["rating"],
@@ -21937,7 +21963,7 @@ def _my_award_ctx_list(p, year, cur, season_avg_rating):
             continue
         out.append({
             "league_id": _ctx_lid, "team_id": _ctx_sp["team_id"],
-            "position": p.get("position", "ST"), "age": p.get("age", 25),
+            "position": _my_award_position(cur, year, p.get("position", "ST")), "age": p.get("age", 25),
             "goals": _ctx_sp["goals"], "assists": _ctx_sp["assists"],
             "rating": _ctx_sp["rating"] or season_avg_rating,
             "cs": _ctx_sp["cs"], "matches": _ctx_sp["matches"],
@@ -23414,8 +23440,9 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
         _f_cs = _final_sp.get("cs", season_cs)
 
         # 내 선수 추가 — 이 pool은 이제 평점 기반 상 전용이다.
+        _apos = _my_award_position(c, year, p.get("position", "ST"))   # [2026-12-25] 심사 포지션 = 그 해 실제로 뛴 자리
         me = {
-            "name": p.get("name","나"), "position": p.get("position","ST"),
+            "name": p.get("name","나"), "position": _apos,
             "ovr": p.get("ovr",40), "goals": _final_sp.get("goals", season_goals),
             "assists": _final_sp.get("assists", season_assists),
             "rating": _f_rating, "is_mine": True, "age": p.get("age", 30),
@@ -23490,7 +23517,7 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
                         c, _lid, full_season_matches=_l_full,
                         team_goals_for={r["id"]: r["goals_for"] for r in c.execute(
                             "SELECT id, goals_for FROM teams WHERE league_id=?", (_lid,)).fetchall()})
-            _me2 = {"name": p.get("name", "나"), "position": p.get("position", "ST"),
+            _me2 = {"name": p.get("name", "나"), "position": _apos,
                     "ovr": p.get("ovr", 40), "goals": _sp["goals"], "assists": _sp["assists"],
                     "rating": _sp["rating"] or season_rating, "is_mine": True,
                     "age": p.get("age", 30), "cs": _sp["cs"], "matches": _sp["matches"],
@@ -23587,7 +23614,7 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
             return _team_rank_mult(_team_ranks.get(x.get("team_id"), _n_teams_in_league // 2 or 1),
                                     _n_teams_in_league)
 
-        my_pos = p.get("position", "ST")
+        my_pos = _apos
         # [2026-10 신민용 확정: "내 선수 수상 판정을 명단 기준으로 통일"] 그 시즌 이 리그의
         # 세계기록실 베스트 11 명단(_compute_league_individual_awards가 이 함수보다 먼저 저장)이
         # 있으면 내가 그 명단에 들었는지로만 정한다 — 발롱도르 가산점도 같은 명단을 읽으므로
@@ -23979,7 +24006,7 @@ def _process_awards(p, year, season_goals, season_assists, season_rating, season
         # 계산해둔 trophy_bonus/_other_bonus 재사용) 반영한다.
         if eligible_grade and tier == 1:
             _W11_FULL_SEASON = 38  # 톱리그 표준 시즌 길이 가정(리그마다 달라도 근사치로 통일)
-            _w11_pool = [{"position": p.get("position", "ST"),
+            _w11_pool = [{"position": _apos,
                           "goals": season_goals, "assists": season_assists, "rating": season_rating,
                           "ovr": p.get("ovr", 60), "cs": season_cs, "is_mine": True, "team_id": tid}]
             _w11_ALL_POS = GK_POS + DF_POS + AWARD_MF_POS + FW_POS
@@ -24643,12 +24670,13 @@ def _end_of_season(p, year, progress_cb=None):
     # 25골(EPL)이 "K리그1 66골"로 저장됐다. 이제 _season_league_splits로
     # 리그마다 그 리그에서 뛴 기록만 떼어 각각 후보로 넣는다.
     _my_ctx = []
+    _my_ctx_pos = _my_award_position(conn0.cursor(), year, p.get("position", "ST"))   # [2026-12-25] 그 해 실제로 뛴 자리
     for _ctx_lid, _ctx_sp in _season_league_splits(p, year, conn0.cursor()).items():
         if not _ctx_sp["matches"]:
             continue
         _my_ctx.append({
             "league_id": _ctx_lid, "team_id": _ctx_sp["team_id"],
-            "position": p.get("position", "ST"), "age": p.get("age", 25),
+            "position": _my_ctx_pos, "age": p.get("age", 25),
             "goals": _ctx_sp["goals"], "assists": _ctx_sp["assists"],
             "rating": _ctx_sp["rating"] or season_avg_rating,
             "cs": _ctx_sp["cs"], "matches": _ctx_sp["matches"],
@@ -29634,6 +29662,7 @@ def _generate_offers_impl(count=5, force=False) -> list:
                            O2_CONN, O2_SPECIALTY_GRADES, O2_SPECIALTY_MULT, O2_CONN_CAP,
                            O2_BEST_GUARANTEE_GRADES, get_contract_urgency_mult,
                            O1_VIS_MULT, O1_VIS_RELS, O1_LOWER_LEVEL_STEP_MULT, O1_FULL_BYPASS_ROLES,
+                           O1_FULL_BYPASS_ROLES_UP, O1_UPPER_SEMI_ON,
                            O1_SAME_COUNTRY_LOWER_STEP_MULT)
     from data.prestige_clubs import prestige_level as _prestige_level
     from database import get_world_salt
@@ -29814,6 +29843,12 @@ def _generate_offers_impl(count=5, force=False) -> list:
     _stt.update(_stt_up)
     _stt["adapt_w"] = _adapt_w           # [2026-12-11] 새 리그 노출 적응 비중(1 = 현행)
     _stt["adapt_prev_lid"] = _prev_ctx["lid"] if _prev_ctx else None
+    # [2026-12-25] 거절 기억 — 상황이 달라졌으면(무소속·만료 임박·판매 추진·이적 명단) 쓰지 않는다
+    from constants import O1_MEMORY_FREE_WEEKS
+    _mem = _offer_memory(p, conn) if (has_team and not first_join and _sale_push_mult <= 1.0
+                                      and _wl > O1_MEMORY_FREE_WEEKS) else {}
+    _mem_now = int(_st_o1.get("current_year") or 0) * 52 + int(_st_o1.get("current_week") or 1)
+    _stt["memory_teams"] = len(_mem)
     _agent_g = agent if agent in O2_CONN else AGENT_NONE
     _rate_dom, _rate_for = O2_CONN[_agent_g]
     _agent_cont = (p.get("agent_continent") or "") if _agent_g in O2_SPECIALTY_GRADES else ""
@@ -29822,7 +29857,7 @@ def _generate_offers_impl(count=5, force=False) -> list:
         tid = r["id"]
         if tid in _self_team_ids or tid in _mil_ids or (r["cls"] or "") == "AFFILIATE":
             continue    # 산하(유스)팀은 O-3(입단 형태)에서 모구단 단위로 다룬다
-        pi = _o1_interest(r)
+        pi = _o1_interest(r) * (_offer_memory_mult(_mem, tid, _mem_now) if tid in _mem else 1.0)
         if pi <= 0.0:
             continue
         _dig.update(f"{tid}:{pi:.12g};".encode())
@@ -29840,7 +29875,9 @@ def _generate_offers_impl(count=5, force=False) -> list:
             continue
         # [2026-11-21 C] 만석 팀은 입단 후 역할이 핵심·주전일 때만 자리를 비워 제안(역할 = my_offer_role, 방출 포함).
         _role, _ok = _offer_role_ok(r)
-        if _team_at_capacity(r) and _role not in O1_FULL_BYPASS_ROLES:
+        if _team_at_capacity(r) and _role not in O1_FULL_BYPASS_ROLES and not (
+                O1_UPPER_SEMI_ON and _role in O1_FULL_BYPASS_ROLES_UP and _me_level is not None
+                and _o1_level(r["country"], r["grade"], r["tier"]) < _me_level):   # [2026-12-26] 상위 리그만 준주전까지
             _stt["fail_full"] += 1
             continue
         if not _ok:
@@ -30023,6 +30060,8 @@ def _generate_offers_impl(count=5, force=False) -> list:
     from constants import O1_DISPLAY_CAP
     _O1_LAST_STATS["final_pre_cap"] = len(offers)
     _O1_LAST_STATS["pre_cap_team_avg"] = [round(_team_avg_cache_offers.get(o["team_id"], 0), 1) for o in offers]
+    if has_team and not first_join:
+        offers = _pick_formal_offers(offers, agent, _draw_key)
     offers = offers[:O1_DISPLAY_CAP]
     _O1_LAST_STATS["final_shown"] = len(offers)
     return offers
@@ -30661,6 +30700,99 @@ def joined_this_offer_window():
     finally:
         conn.close()
     return bool(row and row[0] == key)
+
+
+# ── [2026-12-25 신설, constants.O1_MEMORY_*] 오퍼 거절 기억 ─────────────────────────────────────────
+# meta 표 한 줄(스키마 변경 없음): {"who": 내 선수 구분, "t": {구단 id: 마지막으로 거절한 때(연도*52+주)}}. 배율이 다 풀린 기록은 지운다.
+_OFFER_MEMORY_META = "my_offer_memory"
+
+
+def _offer_memory_who(p):
+    return f"{rng_name(p)}:{(p or {}).get('birth_year') or 0}"
+
+
+# [2026-12-25 신설] 자동 오퍼 창을 이미 닫은 오퍼 구간 — "내 선수 구분|연도:구간". 한 이적 시장(1주 / 25~26주 / 45~52주)에 창은 한 번.
+_OFFER_SEEN_META = "my_offer_window_seen"
+
+
+def _offer_seen_value():
+    key = _current_offer_window_key()
+    return f"{_offer_memory_who(get_player())}|{key}" if key else ""
+
+
+def mark_offer_window_seen():
+    v = _offer_seen_value()
+    if v:
+        conn = get_conn()
+        conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)", (_OFFER_SEEN_META, v))
+        conn.commit()
+        conn.close()
+
+
+def offer_window_seen():
+    """지금 오퍼 구간의 자동 오퍼 창을 이미 보고 닫았는가."""
+    v = _offer_seen_value()
+    row = get_conn().execute("SELECT value FROM meta WHERE key=?", (_OFFER_SEEN_META,)).fetchone() if v else None
+    return bool(row and row[0] == v)
+
+
+def _offer_memory(p, conn=None):
+    """{구단 id: 거절한 때} — 스위치가 꺼졌거나 다른 선수의 기록이면 빈 dict."""
+    from constants import O1_MEMORY_ON
+    if not O1_MEMORY_ON:
+        return {}
+    row = (conn or get_conn()).execute("SELECT value FROM meta WHERE key=?", (_OFFER_MEMORY_META,)).fetchone()
+    try:
+        d = json.loads(row[0]) if row and row[0] else {}
+        return {int(k): int(v) for k, v in d["t"].items()} if d.get("who") == _offer_memory_who(p) else {}
+    except Exception:
+        return {}
+
+
+def note_declined_offers(offers, chosen_team_id=None):
+    """자동 오퍼 창이 닫힐 때 호출 — 고르지 않은 구단들을 "거절당한 구단"으로 남긴다."""
+    from constants import O1_MEMORY_ON, O1_MEMORY_MULT
+    p = get_player()
+    st = get_state() or {}
+    ids = {int(o["team_id"]) for o in offers or [] if o.get("team_id")} - {chosen_team_id}
+    if not O1_MEMORY_ON or not p or not ids:
+        return
+    now = int(st.get("current_year") or 0) * 52 + int(st.get("current_week") or 1)
+    keep = O1_MEMORY_MULT[-1][0] * 52
+    mem = {k: v for k, v in _offer_memory(p).items() if 0 <= now - v < keep}
+    mem.update(dict.fromkeys(ids, now))
+    conn = get_conn()
+    conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)",
+                 (_OFFER_MEMORY_META, json.dumps({"who": _offer_memory_who(p), "t": mem})))
+    conn.commit()
+    conn.close()
+
+
+def _offer_memory_mult(mem, team_id, now):
+    """그 구단의 관심 배율 — 거절한 적이 없거나 다 잊었으면 1.0."""
+    from constants import O1_MEMORY_MULT
+    t = mem.get(team_id)
+    if t is None or now < t:
+        return 1.0
+    return next((m for yrs, m in O1_MEMORY_MULT if now - t < yrs * 52), 1.0)
+
+
+def _pick_formal_offers(offers, agent, draw_key):
+    """[2026-12-26 확정, constants.O1_FORMAL_*] 영입하려는 구단 중 이번 창에 실제로 제안하는 구단만 — 원래 순서대로.
+    추첨은 해시 난수(_o1_u)라 전역 random을 쓰지 않고, 같은 창이면 늘 같은 결과다."""
+    from constants import O1_FORMAL_ON, O1_FORMAL_FREE, O1_FORMAL_RATE, O1_FORMAL_TILT
+    n = len(offers)
+    if not O1_FORMAL_ON or n <= O1_FORMAL_FREE:
+        return offers
+    quota = O1_FORMAL_FREE + (n - O1_FORMAL_FREE) * O1_FORMAL_RATE
+    k = int(quota) + (_o1_u(*draw_key, "formal_n") < quota - int(quota))
+    tilt = O1_FORMAL_TILT.get(agent, 0.0)
+    order = sorted(offers, key=lambda o: (o.get("team_avg_ovr") or 0, -o["team_id"]))      # 수준 낮은 구단부터
+    # 가중 비복원 추첨(u^(1/가중치)가 큰 순) — 가중치 = e^(기울기 × 수준 순위 0~1)
+    score = {o["team_id"]: _o1_u(*draw_key, "formal", o["team_id"]) ** math.exp(-tilt * i / (n - 1))
+             for i, o in enumerate(order)}
+    keep = set(sorted(score, key=lambda t: (-score[t], t))[:k])
+    return [o for o in offers if o["team_id"] in keep]
 
 
 def save_pending_offer_state(kind, title, force_select, grid, apply_slots,
@@ -32583,14 +32715,15 @@ def _enforce_foreign_quota_on_join(team_id, team_country, my_nationality):
         year = st.get("current_year") or 0
         week = st.get("current_week") or 1
         mid = SEASON_PHASES["first_half"][1] < week <= SEASON_PHASES["second_half"][1]
-        from ai_lifecycle import _enforce_foreign_quota_worldwide
+        from ai_lifecycle import _enforce_foreign_quota_worldwide, JOIN_QUOTA_LAST
         c = conn.cursor()
         n_swap, n_nat = _enforce_foreign_quota_worldwide(c, year, only_tids={team_id},
                                                           mid_season=int(mid))
+        _jq = dict(JOIN_QUOTA_LAST)   # [2026-12-26] 비주전 외국인 매각·임대 결과(JOIN_SALE_ON)
         conn.commit()
     finally:
         conn.close()
-    if n_swap or n_nat:
+    if n_swap or n_nat or _jq.get("sold") or _jq.get("loaned"):
         try:
             _invalidate_team_ovr_cache()
         except Exception:
@@ -32598,6 +32731,12 @@ def _enforce_foreign_quota_on_join(team_id, team_country, my_nationality):
         _parts = []
         if n_swap:
             _parts.append(f"AI 외국인 {n_swap}명 맞교환")
+        if _jq.get("sold"):
+            _parts.append(f"비주전 외국인 {_jq['sold']}명 매각")
+        if _jq.get("loaned"):
+            _parts.append(f"비주전 외국인 {_jq['loaned']}명 임대")
+        if _jq.get("no_buyer"):
+            _parts.append("비주전 외국인을 받을 구단 없음")
         if n_nat:
             _parts.append(f"{n_nat}명 {team_country} 자국 등록")
         add_log(f"📋 외국인 쿼터 조정(나 포함) — {' · '.join(_parts)}", "event")
@@ -32960,7 +33099,7 @@ def join_team(team_id, salary, transfer_type: str = "입단", offer: dict = None
         _compat = POSITION_COMPAT.get(_primary, [_primary])
         _best_pos, _best_rank = _primary, 0
         _best_found = 999
-        from squad import sub_positions as _subp
+        from subpos import sub_positions as _subp
         _my_sub_j = _subp.my_entry()    # [2026-10 주포·부포] 내 부포 슬롯은 순위 SUB_POS_RANK(부포 = OVR −1) [2026-11-25] 2개면 튜플
         from constants import SUB_POS_RANK as _SPR_j
         for _slot in _slots:

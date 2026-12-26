@@ -68,7 +68,7 @@ def _get_field_pos(p):
         formation = (row["formation"] if row else None) or "4-4-2"
         slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
         # [2026-10 주포·부포] 내 부포 슬롯은 순위 SUB_POS_RANK(부포 = OVR −1, 클럽 대항전 = 클럽 범위)
-        from squad import sub_positions as _subp
+        from subpos import sub_positions as _subp
         _my_sub = _subp.my_entry()      # [2026-11-25 SUB_POS_V2] 2개면 튜플
         if _my_sub:
             return _subp.best_slot(primary, _my_sub, slots)
@@ -1345,7 +1345,8 @@ def _award_cl_awards(t, my_tid, mode="finish"):
         return
     n_games = max(1, my_row["n"])
     p = get_player()
-    my_pos = p.get("position", "ST") if p else "ST"
+    from game_engine import _my_award_position      # [2026-12-25] 심사 포지션 = 그 해 실제로 뛴 자리
+    my_pos = _my_award_position(conn, t["year"], p.get("position", "ST")) if p else "ST"
     my_ovr = p.get("ovr", 60) if p else 60
     my_age = p.get("age", 25) if p else 25
     my_cs = conn.execute(

@@ -136,7 +136,7 @@ from constants import SUB_POS_RANK   # [2026-10] 부포 = OVR −1 (constants.SU
 
 
 def _sub_mult_pen(ovr, main=None, slot=None):
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     return _sp.sub_mult_penalty(ovr, POSITION_MISMATCH_PENALTY[1], main, slot)   # [2026-11-25] main·slot은 B안에서만
 
 
@@ -999,6 +999,8 @@ def _slot_value(pl, slot_pos):
     [2026-10 주포·부포] 부포 슬롯이면 OVR −1에 해당하는 미스매치(주발 배율은 그대로).
     [2026-10 5번 ①] POSITION_TIER_PENALTY_ENABLED면 포지션 거리 단계 감점 + 부포 경로(주포 경로와 부포
     경로 중 높은 값) — constants 주석 참고. 끄면 예전과 100% 같다."""
+    if pl.get("my_skill"):               # [2026-12-25] 내 선수 부포 숙련도(subpos/my_subpos.py) — AI 선수에는 이 키가 없다
+        return _my_slot_value(pl, slot_pos)
     pos = pl.get("position") or "CM"
     _sub = pl.get("sub_pos")
     _sub2 = pl.get("sub_pos2")
@@ -1014,7 +1016,7 @@ def _slot_value(pl, slot_pos):
                     return _ovr * (1.0 - _sub_mult_pen(_ovr, pos, _s)) * _foot
             v = _ovr * (1.0 - _tier_penalty(pos, slot_pos))
             if slot_pos != "GK":
-                from squad import sub_positions as _sp_v
+                from subpos import sub_positions as _sp_v
                 for _s in _subs:
                     if _s != "GK":
                         v = max(v, (_ovr - _sp_v.sub_cost(pos, _s)) * (1.0 - _tier_penalty(_s, slot_pos)))
@@ -1028,13 +1030,33 @@ def _slot_value(pl, slot_pos):
             return _ovr * (1.0 - _sub_mult_pen(_ovr, pos, _sub)) * _foot
         v = _ovr * (1.0 - _tier_penalty(pos, slot_pos))
         if _sub and _sub != "GK" and slot_pos != "GK":
-            from squad import sub_positions as _sp_v
+            from subpos import sub_positions as _sp_v
             v = max(v, (_ovr - _sp_v.sub_cost(pos, _sub)) * (1.0 - _tier_penalty(_sub, slot_pos)))
         return v * _foot
     return (_ovr
             * (1.0 - (_sub_mult_pen(_ovr, pos, _sub) if (_sub and _sub == slot_pos)
                       else _mismatch_penalty(pos, slot_pos)))
             * _foot)
+
+
+def _my_slot_value(pl, slot_pos):
+    """[2026-12-25 신설, 신민용 확정] 내 선수의 그 자리 유효 적합도 — 숙련도 0이면 부포가 없을 때, 100이면 부포일 때(위
+    _slot_value의 부포 규칙)와 같은 값이고 그 사이는 직선이다. 부포(익히는 자리)가 여럿이면 가장 높은 값."""
+    from subpos.my_subpos import effective
+    from subpos import sub_positions as _sp_v
+    pos = pl.get("position") or "CM"
+    _ovr = pl.get("ovr") or 0
+    _pen = _tier_penalty(pos, slot_pos) if _TIER_ON[0] else _mismatch_penalty(pos, slot_pos)
+    main_v = best = _ovr * (1.0 - _pen)
+    for _s, _k in pl["my_skill"]:
+        if _s == slot_pos:
+            full = _ovr * (1.0 - _sub_mult_pen(_ovr, pos, _s))
+        elif _TIER_ON[0] and slot_pos != "GK" and _s != "GK":
+            full = (_ovr - _sp_v.sub_cost(pos, _s)) * (1.0 - _tier_penalty(_s, slot_pos))
+        else:
+            continue
+        best = max(best, effective(main_v, full, _k))
+    return best * foot_fit_mult(slot_pos, pl.get("foot") or "", pl.get("sub_role") or "")
 
 
 # 스위치 값은 모듈 로딩 때 한 번 읽는다(핫루프). 테스트·러너가 constants를 바꾼 뒤엔 refresh_tier_switch().
@@ -1058,6 +1080,9 @@ def slot_value_key(pl):
     """_slot_value(pl, 슬롯)가 선수 dict에서 읽는 값 전부. 이 키가 같은 두 선수는 어느 슬롯에서든 값이 같다."""
     k = (pl.get("position") or "CM", pl.get("sub_pos"), pl.get("ovr") or 0,
          pl.get("foot") or "", pl.get("sub_role") or "", pl.get("sub_pos2"))   # [2026-11-25] 두 번째 부포
+    _ms = pl.get("my_skill")
+    if _ms:
+        k += (_ms,)                      # [2026-12-25] 내 선수만 — 부포 숙련도
     return _SLOT_KEY_INTERN.setdefault(k, k)
 
 
@@ -1078,7 +1103,7 @@ def slot_value_memo():
 def slot_value_by_key(k, slot_pos):
     """선수 키로 _slot_value를 그대로 계산한다(재사용 값이 없을 때만 불린다)."""
     return _slot_value({"position": k[0], "sub_pos": k[1], "ovr": k[2], "foot": k[3], "sub_role": k[4],
-                        "sub_pos2": k[5]}, slot_pos)
+                        "sub_pos2": k[5], "my_skill": (k[6] if len(k) > 6 else None)}, slot_pos)
 
 
 def refresh_tier_switch():

@@ -1301,7 +1301,7 @@ def simulate_tactical_match(home_lineup, away_lineup, home_boost=0.0, away_boost
         compat = POSITION_COMPAT.get(p.get("position"), [p.get("position")])
         if (p.get("sub_pos") and p.get("sub_pos") == slot) or (p.get("sub_pos2") and p.get("sub_pos2") == slot):
             # [2026-10 주포·부포] 부포 슬롯 = OVR −1(로스터에 sub_pos가 붙은 클럽 선수만) — [2026-11-25] 두 번째 부포도
-            from squad import sub_positions as _subp_t
+            from subpos import sub_positions as _subp_t
             return (p.get("ovr") or 50) - _subp_t.sub_abs_penalty(_SLOT_PEN[1], p.get("position"), slot)
         try:
             idx = compat.index(slot)
@@ -2526,6 +2526,7 @@ def _me_summary(sim, me, my_side):
     out["rating"] = float(entry.get("rating") or 0.0)
     out["minutes"] = entry.get("minutes", 0) or 0
     out["started"] = bool(entry.get("started", True))
+    out["slot"] = entry.get("position") or ""      # [2026-12-25] 실제로 선 자리(포메이션 슬롯 이름)
     out["on_min"], out["off_min"] = entry.get("on_min"), entry.get("off_min")
     for k in ("key_passes", "passes", "passes_ok"):
         out[k] = entry.get(k, 0) or 0

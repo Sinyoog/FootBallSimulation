@@ -1482,7 +1482,7 @@ def _player_button_label(pl: dict, hard: bool) -> str:
 # "깎인 OVR" = 경기 엔진이 팀 전력으로 쓰는 바로 그 값 — formation_logic._slot_value(선수, 그 자리).
 #   · AI 선발 전력(team_plan.lineup_strength)과 체인 엔진 팀 전력(chain_engine.slot_fit)이 같은 함수다.
 #   · 포지션 거리 단계 감점(같은 자리 0 / 3·8·15·25%) + 부포 경로(부포 자리 = OVR −1) + 주발(풀백·윙백 반대발).
-#   · 입력도 경기와 같게: 주포·부포(AI는 sub_positions, 나는 team_plan.my_lineup_candidate와 같은 my_sub)·주발·세부역할.
+#   · 입력도 경기와 같게: 주포·부포(AI는 sub_positions, 나는 team_plan.my_lineup_candidate와 같은 subpos/my_subpos)·주발·세부역할.
 # 선발(그 자리에 배치된 선수)만 대상 — 후보는 자리가 없으니 원래 OVR 그대로다.
 def _effective_ovr(pl: dict, slot=None):
     """선수의 그 자리 유효 OVR(float). slot을 안 주면 선발 자리(field_pos). 자리가 없거나 계산할 수 없으면 None."""
@@ -1496,16 +1496,19 @@ def _effective_ovr(pl: dict, slot=None):
     if base <= 0:
         return None
     try:
-        from squad import sub_positions as _subp
+        from subpos import sub_positions as _subp
         from squad import formation_logic as _fl
         _pid = pl.get("id")
         if pl.get("is_me"):
-            _sub = _subp.my_sub()
+            _sub = None
         else:
             _sub = pl.get("sub_pos") or (_subp.get(_pid) if isinstance(_pid, int) and _pid > 0 else None)
         d = {"position": pl.get("main_pos") or pl.get("position") or "CM", "ovr": base,
              "foot": pl.get("foot") or "", "sub_role": pl.get("sub_role") or ""}
-        if _sub:
+        if pl.get("is_me"):
+            from subpos import my_subpos as _mysub      # [2026-12-25] 내 부포·숙련도 — 경기와 같은 값
+            _mysub.apply(d)
+        elif _sub:
             d["sub_pos"] = _sub
         return _fl._slot_value(d, slot)
     except Exception:
@@ -3848,7 +3851,7 @@ class PlayerStatPopup(QDialog):
         # "포지션(부포)"의 값 칸 반반(왼쪽 부포 1·오른쪽 부포 2)으로 — 아래 표 그릴 때 ui.sub_split이 그린다.
         # 부포 2개(SUB_POS_V2) 게임 코드가 없으면 예전처럼 부포 1개(왼쪽만 참).
         try:
-            from squad import sub_positions as _subp
+            from subpos import sub_positions as _subp
             from ui import sub_split as _ssplit
             _pid = pl.get("id")
             _is_me = bool(pl.get("is_me") or _pid == _subp.MY_ID)

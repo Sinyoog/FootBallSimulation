@@ -744,7 +744,8 @@ def _award_cwc_awards(conn, tid, year, my_tid, mode="finish"):
            FROM cwc_matches WHERE tournament_id=? AND my_played=1""", (my_tid, tid)).fetchone()
     n_games = max(1, my_row["n"])
     p = get_player()
-    my_pos = p.get("position", "ST") if p else "ST"
+    from game_engine import _my_award_position      # [2026-12-25] 심사 포지션 = 그 해 실제로 뛴 자리
+    my_pos = _my_award_position(conn, year, p.get("position", "ST")) if p else "ST"
     my_ovr = p.get("ovr", 60) if p else 60
     my_age = p.get("age", 25) if p else 25
     my_cs = conn.execute(

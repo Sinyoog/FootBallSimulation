@@ -26,6 +26,7 @@
 [구단주 팀의 감독 — AI 시장과의 관계]
   · AI 시장은 구단주 팀 감독을 경질하지 않는다(경질·교체는 구단주 몫). 계약이 끝나면
     OWNER_AUTO_RENEW_YEARS년 자동 재계약 — 바꾸고 싶으면 구단주가 새 감독을 선임한다.
+    [2026-12-26] 계약 마지막 해에 "이번 시즌까지만"을 골랐으면 재계약하지 않고 만료로 떠난다(owner_manager [계약 만료]).
   · 은퇴·대표팀 이동·다른 클럽 이직으로 자리가 비면 예전처럼 AI 시장이 채운다(구단주는 이후 교체 가능).
   · [2026-12-22 신민용 확정] 감독 교체는 owner_manager.py — 시즌 중에는 바로, 시즌이 끝난 뒤에는 위약금만 바로 내고
     부임은 연도 전환의 감독 시장이 기존 감독을 평가한 직후(apply_owner_appointments)다. 위약금은 개인 자산에서 낸다.
@@ -77,7 +78,8 @@ DDL = DDL + (
 FEATURED_MAX = 3
 CLUB_NAME_MAX = 30
 RESET_TABLES = ("club_ownership", "club_budget", "club_budget_log", "team_custom_names", "club_owner_featured",
-                "club_manager_orders", "club_staff_contracts", "club_staff_pay", "club_staff_payroll",
+                "club_manager_orders", "club_manager_plans", "club_manager_conds",
+                "club_manager_cond_results", "club_staff_contracts", "club_staff_pay", "club_staff_payroll",
                 "club_staff_talks", "club_staff_codes")
 
 
@@ -92,6 +94,8 @@ def create_tables(c):
     from club import owner_talks
     owner_staff.create_tables(c)
     owner_talks.create_tables(c)
+    from club import owner_conditions
+    owner_conditions.create_tables(c)      # [2026-12-26] 조건부 계약
     from founding import club_founding
     club_founding.create_tables(c)         # [2026-12-23] 구단 창설
     # [2026-12-19] 구단 가격의 부수 평균(_played_tiers)이 구단별 지난 시즌 리그를 빨리 찾게 — 기존 세이브는 처음 불러올 때
@@ -646,6 +650,8 @@ def buy_club(team_id, conn=None):
         n_b = len(b_team_ids(team_id, conn))
         _log(f"🏟️ 구단 구매: {t['name']}" + (f" (B군 {n_b}팀 포함)" if n_b else "")
              + f"  -{_fmt(price)}  (총자산: {_fmt(assets - price)})", year, week)
+        from club import owner_manager
+        owner_manager.notice(conn, year, week, only=team_id)      # [2026-12-26] 올해로 끝나는 감독 계약이 있으면 바로 알린다
         save_soon()
         return {"ok": True, "price": price, "assets": assets - price}
     finally:
@@ -683,6 +689,8 @@ def sell_club(team_id, conn=None):
         left = club_budget(tid, conn)
         if left:
             _budget_add(conn, tid, -left, "withdraw", "매각 정산", year, week)
+        from club import owner_conditions
+        owner_conditions.on_sell(conn, [tid] + list(b_team_ids(tid, conn)))
         debt = owner_staff.on_sell(conn, tid, clk) + owe      # 못 낸 연봉·시즌 결산은 매각 대금에서 뺀다
         conn.execute("UPDATE my_player SET total_assets = total_assets + ? WHERE id=1", (price + left + fund - debt,))
         conn.execute("UPDATE club_ownership SET end_year=?, end_week=?, sale_price=?, "

@@ -92,7 +92,7 @@ def apply_manager_live(manager_id):
             apply_nationality_live(pid, r[0] or "")
     for w in list(_LIVE_WINDOWS):
         try:
-            w._queue_people_redraw()
+            w._queue_people_redraw(run=False)
         except RuntimeError:
             _LIVE_WINDOWS.discard(w)
 
@@ -217,11 +217,22 @@ def block_item(st):
 
 
 def _fill(t, rows):
-    """rows: [[QTableWidgetItem 또는 문자열, ...]]"""
-    t.setRowCount(len(rows))
-    for i, r in enumerate(rows):
-        for j, v in enumerate(r):
-            t.setItem(i, j, v if isinstance(v, QTableWidgetItem) else _item(v))
+    """rows: [[QTableWidgetItem 또는 문자열, ...]]
+    [2026-12-25 신민용 리포트: "게임 모드에서 이름 변경할 때 렉"] 채우는 동안 칸 너비 자동 맞춤을 꺼 둔다 — 켜 두면 칸 하나를 넣을
+    때마다 표 전체 너비를 다시 재서, 26명 명단 한 번 그리는 데 0.6초가 걸렸다(이름 한 번 바꾸면 2~3번 그린다). 다 채운 뒤 한 번만 잰다."""
+    hh = t.horizontalHeader()
+    modes = [hh.sectionResizeMode(c) for c in range(t.columnCount())]
+    t.setUpdatesEnabled(False)
+    hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
+    try:
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            for j, v in enumerate(r):
+                t.setItem(i, j, v if isinstance(v, QTableWidgetItem) else _item(v))
+    finally:
+        for c, m in enumerate(modes):
+            hh.setSectionResizeMode(c, m)
+        t.setUpdatesEnabled(True)
 
 
 class _HWheelScroll(QScrollArea):
@@ -1426,32 +1437,15 @@ class GameModeWindow(QDialog):
         return None
 
     def apply_quick_manager_change(self, manager):
-        """팝업에서 이름·국적을 바꾼 직후 — 명단 감독·코치 줄(캐시)을 고치고 다시 그린다. 같은 사람이 다른 팀(연도)에선
-        감독·수석일 수 있어 줄마다 자기 능력 칸은 그대로, 이름·국적만 바꾼다. 열린 세계 축구 기록실 창에도 반영."""
-        mid = (manager or {}).get("id")
-        if not mid:
+        """팝업에서 이름·국적을 바꾼 직후 — 명단의 감독·코치 줄을 다시 읽어 그린다(_queue_people_redraw — 저장 직후
+        apply_manager_live가 이미 예약했으면 그 한 번으로 끝). 열린 세계 축구 기록실 창에는 그 창으로 돌아갈 때 반영한다.
+        [2026-12-25] 예전엔 여기서 명단을 한 번 더 그리고, 기록실 지도자 검색(해가 쌓일수록 느려진다)까지 그 자리에서 다시 돌렸다."""
+        if not (manager or {}).get("id"):
             return
-        cache = self.__dict__.setdefault("_staff_cache", {})
-        for key, pair in list(cache.items()):
-            new = []
-            for b in pair:
-                if b and b.get("id") == mid:
-                    b = dict(b)
-                    for k in ("display_name", "custom_name", "nationality"):
-                        if k in manager:
-                            b[k] = manager[k]
-                new.append(b)
-            cache[key] = tuple(new)
-        rd = self._roster_dlg
-        if rd is not None and self._alive(rd["dlg"]) and rd["entry"] is not None:
-            self._fill_roster(rd["tbl"], rd["entry"])
+        self._queue_people_redraw(run=False)
         try:
-            from PyQt6.QtWidgets import QApplication
-            from ui.world_browser_window import WorldBrowserWindow
-            for w in QApplication.topLevelWidgets():
-                if isinstance(w, WorldBrowserWindow):
-                    w.apply_quick_manager_change(manager)
-                    w._refresh_manager_views_after_edit(mid)
+            from ui.world_browser_window import queue_manager_edit_for_browser
+            queue_manager_edit_for_browser(manager)
         except Exception as ex:
             print(f"[게임 모드] 기록실 감독 반영 실패(건너뜀): {ex}", flush=True)
 
@@ -1589,28 +1583,32 @@ class GameModeWindow(QDialog):
                     fix(r)
         if hit or any(b and b.get("from_player_id") == player_id      # 은퇴 후 감독·코치가 된 선수
                       for pair in self.__dict__.get("_staff_cache", {}).values() for b in pair):
-            self._queue_people_redraw()
+            self._queue_people_redraw(run=hit)
 
-    def _queue_people_redraw(self):
+    def _queue_people_redraw(self, run=True):
+        """run: 진행 화면(순위표·대진·기록 …)도 다시 그릴지 — 감독·코치만 바뀌었으면 거기엔 안 나오므로 명단만."""
         # [2026-12-12 신민용 리포트: "이름 변경 딜레이"] 일괄변경은 선수마다 이 함수를 부르는데, 예전엔 부를
         # 때마다 명단·진행 화면 전체를 다시 그렸다(78팀 컵 23명 = 11.6초). 데이터만 지금 고치고, 다시 그리기는
         # 저장이 끝난 직후 한 번만(이벤트 루프로 미룸).
+        self._name_redraw_run = run or getattr(self, "_name_redraw_run", False)
         if not getattr(self, "_name_redraw_pending", False):
             self._name_redraw_pending = True
             QTimer.singleShot(0, self._flush_name_redraw)
 
     def _flush_name_redraw(self):
         self._name_redraw_pending = False
+        run, self._name_redraw_run = getattr(self, "_name_redraw_run", True), False
         try:
             self.__dict__.get("_staff_cache", {}).clear()      # 감독·코치 줄은 다음에 그릴 때 다시 조회
             held = [e for lst in self._entries_by_mode.values() for e in lst] + self.maker.held_teams()
             R.refresh_people([{"manager": e["manager"]} for e in held if e.get("manager")])     # 나만의 팀 감독 이름
             self.maker.redraw_people()
-            rd = self._roster_dlg
-            if rd is not None and self._alive(rd["dlg"]) and rd["dlg"].isVisible() and rd["entry"] is not None:
-                self._fill_roster(rd["tbl"], rd["entry"])
-            if self.comp is not None and self.stack.currentIndex() == 1 and not self._running_all:
-                self._refresh_run()
+            if run and self.comp is not None and self.stack.currentIndex() == 1 and not self._running_all:
+                self._refresh_run()                  # 열린 명단 창도 이 안에서 다시 그린다
+            else:
+                rd = self._roster_dlg
+                if rd is not None and self._alive(rd["dlg"]) and rd["dlg"].isVisible() and rd["entry"] is not None:
+                    self._fill_roster(rd["tbl"], rd["entry"])
         except RuntimeError:
             pass
 

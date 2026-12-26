@@ -2,7 +2,7 @@
 """club_invest.py — 구단주 이적 투자. [2026-12-23 신설, 신민용 확정]
 
 구단주가 넣은 투자금으로 감독이 연말에 약한 자리를 추가로 보강한다. 기존 이적시장(ai_lifecycle)은 막지도 바꾸지도 않는다.
-투자 — 45~52주, 내 재산 또는 구단 예산(시즌 흑자)에서. 한 시즌에 구단 비용(선수·감독·코치 연봉 + 운영비, 내 선수 연봉은 뺌 — 방금 끝난 시즌)의
+투자 — 언제나(1~52주) [2026-12-25 신민용 요청, 예전엔 45~52주만], 산 구단·만든 구단 모두. 그해에 넣은 돈은 그해 연말, 다음 시즌 팀을 맞출 때 쓴다. 내 재산 또는 구단 예산(시즌 흑자)에서. 한 시즌에 구단 비용(선수·감독·코치 연봉 + 운영비, 내 선수 연봉은 뺌 — 올해 것, 결산(44주) 전이면 예상)의
   20%까지, 쌓아 두는 돈은 40%까지. 일반 구단 예산과 따로 두어 적자를 메우는 데 쓰이지 않는다. 안 쓴 돈은 다음 시즌으로 넘어가고, 구단을 팔면 돌려받는다.
 영입(run_all) — 연도 전환에서 이적시장·감독 시장·포메이션이 모두 정해진 뒤. 한 시즌에 성사된 것만 2명까지.
   · 선발 가운데 약한 자리부터, 그 선수보다 UP 이상 낫고 OVR이 [영입 전 선발 평균 + CAP] 이하인 같은 포지션 선수. 골키퍼는 대상이 아니다.
@@ -86,7 +86,7 @@ class _Bundle:
 # 투자
 # ════════════════════════════════════════════════════════════════
 def season_cost(conn, team_id, year):
-    """한도의 기준 — 그 시즌 구단 비용(내 선수 연봉 제외). 리그에 참가한 시즌이 없으면 None."""
+    """한도의 기준 — 그 시즌 구단 비용(내 선수 연봉 제외, 결산 전이면 지금 명단 기준 예상). 리그에 참가한 시즌이 없으면 None."""
     from club import club_finance
     d = club_finance.record(conn, int(team_id), int(year))
     return d["cost"] - d["me"] if d and d.get("scale") is not None else None
@@ -95,21 +95,19 @@ def season_cost(conn, team_id, year):
 def limits(team_id, conn):
     """{"ok", "reason", "cost", "season_cap", "used", "total_cap", "balance", "room"(지금 더 넣을 수 있는 돈), "assets", "budget"}."""
     from club import club_owner as CO
-    tid, (year, week) = int(team_id), CO._clock(conn)
+    tid, year = int(team_id), CO._clock(conn)[0]
     out = {"ok": False, "reason": "", "cost": 0, "season_cap": 0, "used": 0, "total_cap": 0, "room": 0, "balance": balance(tid, conn),
            "assets": CO._assets(conn), "budget": CO.club_budget(tid, conn)}
     if not CO.current_ownership(tid, conn):
         return dict(out, reason="소유한 구단이 아님")
     cost = season_cost(conn, tid, year)
     if not cost:
-        return dict(out, reason="리그에 참가해 첫 시즌을 마친 뒤부터 투자 가능")
+        return dict(out, reason="리그에 참가한 시즌부터 투자 가능")
     if ready(conn):
         out["used"] = int(conn.execute("SELECT COALESCE(SUM(amount),0) FROM club_transfer_fund_log WHERE team_id=? AND year=? AND kind='in'",
                                        (tid, year)).fetchone()[0])
     out.update(cost=int(cost), season_cap=int(cost * SEASON_CAP), total_cap=int(cost * TOTAL_CAP))
     out["room"] = max(0, min(out["season_cap"] - out["used"], out["total_cap"] - out["balance"]))
-    if not CO.in_owner_window(week):
-        return dict(out, reason=f"이적 투자는 {CO.OWNER_WINDOW_WEEKS[0]}~{CO.OWNER_WINDOW_WEEKS[1]}주에만 가능")
     if not out["room"]:
         return dict(out, reason="이번 시즌 한도를 다 채움" if out["used"] >= out["season_cap"] else "쌓아 둘 수 있는 한도를 다 채움")
     return dict(out, ok=True)

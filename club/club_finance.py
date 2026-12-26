@@ -5,12 +5,16 @@
 비용
   · 인건비 = 1군·B군·유스 선수 연봉 + 감독·코치 연봉(owner_staff) + 내 선수 연봉(내 구단에서 뛸 때).
     선수 연봉은 재정 화면과 같은 방식: 상반기 명단 연봉의 절반 + 결산 때 명단 연봉의 절반.
-  · 운영비 = 36억 × (그 리그 감독 평균 연봉(2026년 기준값) ÷ 1억)^0.8 × 그해 물가 × 규모 배율
+  · 운영비 = 36억 × (그 리그 감독 평균 연봉(2026년 기준값) ÷ 1억)^0.8 × 운영비 물가 × 규모 배율
+    운영비 물가 [2026-12-25 신민용 확정] = 일반 물가(미국 CPI 흐름, 2026=1)와 선수 연봉 시대 지수 중 큰 값 — 선수 연봉은 시대 지수 그대로.
     규모 배율 = √(우리 인건비 ÷ 리그 인건비 중앙값), 0.6~2.0배. 두 인건비 모두 지금 명단의 선수·감독·코치 연봉이고 내 선수는 뺀다.
 수입 — 비율 = 1부 95% · 2부 75% · 3부 이하 60%(그 리그의 보통 구단이 비용의 몇 %를 버는가). 기준 비용 = 리그 구단 (인건비 + 운영비)의 중앙값
   · 리그 배분금 = 비율 × 30% × 기준 비용(모든 구단 같은 금액)
   · 스폰서·관중 = 비율 × 70% × 우리 비용(내 선수 연봉은 뺀다 — 내 연봉을 올려 구단 수입을 늘리지 못하게)
   · 성적 보정   = 비율 × 기준 비용 × (1위 +10% ~ 꼴찌 −10%, 순위에 따라 고르게)
+  · 운영비 인상분 [2026-12-25 신민용 확정]: 위 세 수입은 운영비를 선수 연봉 시대 지수로 잡았을 때의 값으로 계산하고, 그 구단 운영비가 물가 때문에
+    커진 금액(새 운영비 − 시대 지수 운영비)을 스폰서·관중에 그대로 더한다 — 운영비는 현실 물가로 보이되 구단주 부담은 규모·순위·연도와 상관없이
+    같다(상금 상한·배당 기준·이적 투자 한도는 새 비용을 따른다). 2026년부터는 두 운영비가 같다.
 이적 손익 [2026-12-23 신민용 확정 1단계] — 그 시즌에 확정된 거래의 이적료로 판 돈 − 산 돈을 결산에 넣는다(위 비율·규모 계산과는 무관).
   · 시즌의 범위 = 지난 결산 뒤 ~ 이번 결산 — 직전 연말 이적과 겨울 이적. 이적 기록(ai_transfer_log)과 내 선수 경력(career_entries)의 번호로
     어디까지 셌는지 적어 두므로(club_staff_payroll.tr — 번호는 재사용되지 않는다) 같은 거래를 두 번 세지 않는다.
@@ -38,6 +42,8 @@ OPEX_BASE, OPEX_EXP = 36.0, 0.8            # 억 원(2026년)
 SCALE = (0.6, 2.0)
 RATIO, RATIO_LOW = {1: 0.95, 2: 0.75}, 0.60
 SHARE, COMMERCIAL, MERIT = 0.30, 0.70, 0.10
+# 일반 물가(미국 소비자물가 흐름, 2026=1, 대략값) — 사이 연도는 직선으로, 1986년 앞은 첫 값
+PRICE_POINTS = ((1986, 0.33), (1995, 0.46), (2001, 0.54), (2010, 0.66), (2020, 0.78), (2026, 1.0))
 BUDGET_CAP = 0.50                          # 구단 예산에 쌓아 두는 상한(그 시즌 비용 대비) — 넘으면 배당
 _EOK = 100_000
 COLS = (("merged", "INTEGER DEFAULT 0"), ("fin", "TEXT"), ("fin_due", "INTEGER DEFAULT 0"), ("fin_paid", "INTEGER DEFAULT 0"),
@@ -55,12 +61,34 @@ def ratio(tier):
     return RATIO.get(int(tier), RATIO_LOW)
 
 
+def price_index(year):
+    """운영비에 쓰는 물가 — 일반 물가와 선수 연봉 시대 지수 중 큰 값(2026년 뒤는 시대 지수를 따라 오른다)."""
+    from economy import economy_index
+    y, p = int(year), PRICE_POINTS
+    v = p[0][1] if y <= p[0][0] else p[-1][1]
+    for (a, x), (b, z) in zip(p, p[1:]):
+        if a < y <= b:
+            v = x + (z - x) * (y - a) / (b - a)
+    return max(v, economy_index(y))
+
+
+def _era_share(year):
+    """운영비 가운데 선수 연봉 시대 지수만큼의 몫(0~1) — 수입은 이 몫의 운영비로 계산하고 나머지는 그대로 더한다."""
+    from economy import economy_index
+    return economy_index(year) / price_index(year)
+
+
+def _era_cost(wages, teams, base, med, year):
+    """(시대 지수 운영비, 그때의 기준 비용) — 수입 계산용."""
+    old = base * _era_share(year)
+    return old, statistics.median(wages[t] + old * _scale(wages[t], med) for t in teams)
+
+
 # ════════════════════════════════════════════════════════════════
 # 리그 기준값
 # ════════════════════════════════════════════════════════════════
 def _opex_base(conn, lid, year):
     """규모 배율 1인 구단의 운영비. 감독 연봉 식이 기억해 두는 리그 기준값(_BASE_CACHE)은 건드리지 않는다(owner_staff.salary_quote와 같은 이유)."""
-    from economy import economy_index
     from manager import manager_salary as MS
     tier, country = conn.execute("SELECT l.tier, cn.name FROM leagues l JOIN countries cn ON cn.id=l.country_id WHERE l.id=?", (lid,)).fetchone()
     kept = MS._BASE_CACHE
@@ -69,7 +97,7 @@ def _opex_base(conn, lid, year):
         avg = MS.league_base(conn, lid, tier, country, year, memo={})[1]
     finally:
         MS._BASE_CACHE = kept
-    return OPEX_BASE * float(avg) ** OPEX_EXP * economy_index(year) * _EOK
+    return OPEX_BASE * float(avg) ** OPEX_EXP * price_index(year) * _EOK
 
 
 def _wages(conn, teams, year, staff=None):
@@ -101,8 +129,9 @@ def league(conn, lid, year, teams=None, staff_of=None):
                                        (lid,)).fetchone()
     w = _wages(conn, main, year, staff_of(main) if staff_of else None)
     med, base = statistics.median(w.values()), _opex_base(conn, lid, year)
+    old, old_cost = _era_cost(w, w, base, med, year)
     return {"id": int(lid), "name": name, "country": country, "tier": int(tier), "opex": base, "wage": med, "wages": w,
-            "cost": statistics.median(x + base * _scale(x, med) for x in w.values())}
+            "cost": statistics.median(x + base * _scale(x, med) for x in w.values()), "era_opex": old, "era_cost": old_cost}
 
 
 # ════════════════════════════════════════════════════════════════
@@ -136,9 +165,10 @@ def compute(players, me, staff, lg, wage, place):
     if lg:
         k, r = _scale(wage, lg["wage"]), ratio(lg["tier"])
         d.update(scale=round(k, 4), opex=int(round(lg["opex"] * k)), league=lg["name"], tier=lg["tier"], country=lg["country"], ratio=r)
-        d["share"] = int(round(r * SHARE * lg["cost"]))
-        d["commercial"] = int(round(r * COMMERCIAL * (d["players"] + d["staff"] + d["opex"])))
-        d["merit"] = int(round(r * MERIT * place * lg["cost"]))
+        era = int(round(lg["era_opex"] * k))                # 시대 지수로 잡은 운영비 — 인상분(opex − era)은 수입에 그대로 더한다
+        d["share"] = int(round(r * SHARE * lg["era_cost"]))
+        d["commercial"] = int(round(r * COMMERCIAL * (d["players"] + d["staff"] + era))) + d["opex"] - era
+        d["merit"] = int(round(r * MERIT * place * lg["era_cost"]))
     d["cost"] = d["players"] + d["me"] + d["staff"] + d["opex"]
     d["income"] = d["share"] + d["commercial"] + d["merit"]
     d["net"] = d["cost"] - d["income"]              # + 구단주 부담 / − 흑자
@@ -384,7 +414,7 @@ def league_outlook(league_id, conn):
     from club import owner_manager as OM
     from club import owner_staff as OS
     lg = league(conn, int(league_id), OS.pay_year(OM._now(conn)))
-    return int(round(lg["cost"] * (1.0 - ratio(lg["tier"])))) if lg else None
+    return int(round(lg["era_cost"] * (1.0 - ratio(lg["tier"])))) if lg else None
 
 
 # ════════════════════════════════════════════════════════════════
@@ -493,13 +523,14 @@ def _with_year_transfers(conn, team_id, year, d):
 def _year_pay(conn, teams, year):
     """{팀: (AI 선수 연봉, 내 선수 연봉, 하반기 AI 선수 연봉)} — 그 해 상·하반기 명단 기록의 평균(한쪽만 있으면 그쪽). 기록이 없는 팀은 없다."""
     from world_browser import MY_PLAYER_ID
+    from records import lineup_pack as _lup   # [2026-12-25] 압축본·원문 모두 읽는다
     half = []
     for table in ("team_season_lineup_half", "team_season_lineup"):
         got = {}
         for t, a, b in conn.execute(f"SELECT team_id, slots_json, bench_json FROM hist.{table} WHERE year=? AND team_id IN "
                                     f"({','.join('?' * len(teams))})", (year, *teams)):
             ai = me = 0
-            for x in json.loads(a or "[]") + json.loads(b or "[]"):
+            for x in _lup.loads(a, t, year, "slots_json", table.endswith("_half")) + _lup.loads(b, t, year, "bench_json", table.endswith("_half")):
                 if x.get("id") == MY_PLAYER_ID:
                     me += int(x.get("salary") or 0)
                 elif x.get("id") is not None:
@@ -577,6 +608,7 @@ def past(conn, team_id, year):
                                        (lid,)).fetchone()
     lg = {"name": name, "country": country, "tier": int(tier), "opex": base, "wage": med,
           "cost": statistics.median(wages[t] + base * _scale(wages[t], med) for t in main)}
+    lg["era_opex"], lg["era_cost"] = _era_cost(wages, main, base, med, year)
     rank = ids.index(team_id) + 1
     d = compute(total[team_id][0], total[team_id][1], staff[team_id], lg, wages[team_id], _place(rank, len(ids)))
     d.update(rank=rank, teams=len(ids))

@@ -202,6 +202,32 @@ class OwnerBox(QFrame):
         self.head_r.setText(f"대표 {len(self.rows)} / 소유 {n_owned}" if n_owned > len(self.rows) else
                             (f"소유 {n_owned}" if n_owned else ""))
         self.list.set_rows(self.rows, "구매한 구단이 없습니다")
+        self._mark_expiring(n_owned, conn)
+
+    def _mark_expiring(self, n_owned, conn=None):
+        """[2026-12-26] 올해로 계약이 끝나는데 아직 안 정한 감독 — 머리 줄 오른쪽에 주황색으로. 재계약을 골랐거나 다음 감독이 정해졌으면 없다."""
+        wait = []
+        if n_owned:
+            try:
+                from club import owner_manager as OM
+                wait = [x for x in OM.expiring(conn) if not x["next"] and x["choice"] != "renew"]
+            except Exception as e:
+                print(f"[구단주] 감독 계약 만료 읽기 오류: {e}")
+        fire = []
+        if n_owned:
+            try:
+                from club import owner_conditions as CD
+                fire = CD.rights(conn)               # [2026-12-26] 계약 조건 미달 — 52주까지 위약금 없이 해지할 수 있는 감독
+            except Exception as e:
+                print(f"[구단주] 감독 계약 조건 읽기 오류: {e}")
+        if fire:
+            self.head_r.setText(f"<span style='color:#ff8844'>📜 해지권 {len(fire)}</span> · " + self.head_r.text())
+        if wait:
+            self.head_r.setText(f"<span style='color:#ff8844'>⏳ 감독 계약 {len(wait)}</span> · " + self.head_r.text())
+        self.head_r.setToolTip("\n".join(["올해로 계약이 끝나는 감독"] + [f"{x['team']}: {x['name']}" + (" (다음 감독 미정)" if x["choice"] else "")
+                                                                for x in wait]) if wait else "")
+        if fire:
+            self.head_r.setToolTip("\n".join(["계약 조건 미달 — 52주까지 위약금 없이 해지 가능"] + fire + ([self.head_r.toolTip()] if wait else [])))
 
     # ── 행동 ──────────────────────────────────────────────────────────
     def open_buy_window(self):

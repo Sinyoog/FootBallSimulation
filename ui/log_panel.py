@@ -196,8 +196,33 @@ def _is_match_core_line(stripped: str) -> bool:
     return False
 
 
+# [2026-12-25 신설, 신민용 요청: "필터에 관전을 추가 — 전체는 내가 선수일 때 뜨는 것, 내 구단들 관전은 관전에서만"]
+# 새 로그는 저장할 때부터 log_type이 "spect"다(controlled_matches._save_spectator). 그 전에 "match"로 저장된 로그는
+# 헤더("👀 관전 … [match:")와 바로 뒤의 결과 줄·득점자 줄을 읽을 때 "spect"로 바꿔 본다(DB는 그대로).
+_OLD_SPECT_HEAD = "👀 관전"
+
+
+def _tag_old_spectator(entries):
+    """get_logs 결과 [(text, year, week, log_type)] — 예전 관전 로그의 log_type을 "spect"로 바꾼 목록."""
+    out = []
+    left = 0                  # 헤더 뒤에 남은 관전 줄 수(결과 1 + 득점자 1)
+    for text, year, week, log_type in entries:
+        if log_type == "match":
+            if text.startswith(_OLD_SPECT_HEAD) and "[match:" in text:
+                log_type, left = "spect", 2
+            elif left and text.startswith("   ") and "[match:" not in text:
+                log_type, left = "spect", left - 1
+            else:
+                left = 0
+        else:
+            left = 0
+        out.append((text, year, week, log_type))
+    return out
+
+
 def _passes_filter(text: str, log_type: str, mode: str) -> bool:
-    """mode: "all"(전체) | "core"(핵심) | "match"(경기) | "news"(뉴스).
+    """mode: "all"(전체) | "core"(핵심) | "match"(경기) | "spect"(관전) | "news"(뉴스).
+    "spect" 줄(내 구단·감독 팀 관전)은 관전 탭에서만 보인다.
 
     log_type은 add_log() 호출부가 이미 붙여서 game_log 테이블에 저장해온
     값(event/injury/match/normal/salary/sep/slump/training)을 그대로
@@ -207,6 +232,8 @@ def _passes_filter(text: str, log_type: str, mode: str) -> bool:
     injury(부상 발생 알림)·slump(슬럼프)·normal(구단 목표 변경 등)도
     "핵심"/"경기" 어느 쪽에도 포함하지 않는다 — 화이트리스트 방식이라
     이 목록에 없는 log_type이 새로 생겨도 기본적으로 숨겨진다."""
+    if mode == "spect" or log_type == "spect":
+        return mode == log_type
     if mode == "all":
         return True
     if mode == "news":
@@ -439,7 +466,7 @@ class LogPanel(QWidget):
         header_row.addWidget(self._sort_btn, 1)
 
         self._mode_buttons = {}
-        for mode_key, mode_label in (("all", "전체"), ("core", "핵심"), ("match", "경기"), ("news", "뉴스")):
+        for mode_key, mode_label in (("all", "전체"), ("core", "핵심"), ("match", "경기"), ("spect", "관전"), ("news", "뉴스")):
             btn = QPushButton(mode_label)
             btn.setCheckable(True)
             btn.setAutoExclusive(True)
@@ -448,6 +475,7 @@ class LogPanel(QWidget):
             btn.clicked.connect(lambda _checked, m=mode_key: self._set_filter_mode(m))
             header_row.addWidget(btn, 1)
             self._mode_buttons[mode_key] = btn
+        self._mode_buttons["spect"].setToolTip("메인 화면에 올린 내 구단(최대 3개)과 내가 감독인 팀의 경기 — 누르면 경기 상세")
         self._mode_buttons[self._filter_mode].setChecked(True)
         lay.addWidget(header_w)
 
@@ -578,7 +606,7 @@ class LogPanel(QWidget):
     # 기본값("전체")으로 폴백 — 화면 설정일 뿐이라 실패해도 게임
     # 진행에는 아무 영향이 없어야 한다.
     _MODE_META_KEY = "ui_log_panel_filter_mode"
-    _VALID_MODES = ("all", "core", "match", "news")
+    _VALID_MODES = ("all", "core", "match", "spect", "news")
 
     def _load_saved_filter_mode(self) -> str:
         try:
@@ -734,6 +762,7 @@ class LogPanel(QWidget):
         entries, new_last_id = get_logs(self._last_log_id)
         if not entries:
             return
+        entries = _tag_old_spectator(entries)
 
         # [2026-08 신설] "뉴스"(log_type="news")는 연도 슬라이싱(아래
         # visible_entries) 전에, 이번에 새로 받아온 entries 전체에서

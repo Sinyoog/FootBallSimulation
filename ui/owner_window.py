@@ -542,7 +542,7 @@ class OwnerWindow(QDialog):
     # ── 목록 ──────────────────────────────────────────────────────────
     def refresh(self, select=None):
         """목록 다시 읽기. select가 있으면 그 구단 정보를 띄우고, 없으면 지금 보던 구단을 그대로(처음엔 비어 있음)."""
-        if getattr(self, "_fresh", False):
+        if getattr(self, "_fresh", False) or getattr(self, "_drawn", False):
             return
         from database import get_conn
         conn = get_conn()
@@ -758,6 +758,8 @@ class OwnerWindow(QDialog):
     def refresh_live(self):
         """주간 진행 뒤 가벼운 갱신 — 이번 시즌 순위·가격 줄만(그래프·표는 창을 다시 열거나 구단을 다시 고를 때).
         운영 창이 열려 있으면 그 창도(지금 보는 탭만)."""
+        if getattr(self, "_drawn", False):
+            return
         self._sync_ops()
         from database import get_conn
         conn = get_conn()
@@ -773,7 +775,15 @@ class OwnerWindow(QDialog):
             st = OR.live_standing(self._tid, conn)
         except Exception as e:
             print(f"[구단주] 순위 읽기 오류: {e}")
-        self.live_lbl.setText(self.live_text(st, CF.preparing(self._tid, conn) if not st else None))
+        text = self.live_text(st, CF.preparing(self._tid, conn) if not st else None)
+        try:                 # [2026-12-26] 올해로 계약이 끝나는데 아직 안 정한 감독(1군·B군)
+            from club import owner_manager as OM
+            wait = [x["name"] for x in OM.expiring(conn, self._tid) if not x["next"] and x["choice"] != "renew"]
+            if wait:
+                text += f"<br><b style='color:#ff8844'>⏳ 올해로 계약이 끝나는 감독: {', '.join(wait)}</b> — 🛠 운영 > 감독·코치에서 정하세요"
+        except Exception as e:
+            print(f"[구단주] 감독 계약 만료 읽기 오류: {e}")
+        self.live_lbl.setText(text)
 
     @staticmethod
     def live_text(st, prep=None):
@@ -987,8 +997,12 @@ class OwnerWindow(QDialog):
 
     def _on_ops_changed(self):
         """운영 창에서 감독을 바꾼 뒤 — 이 창의 손익·거래 줄과 메인 화면 재산을 다시 읽는다."""
-        self.refresh(select=self._tid)
-        self.money_changed.emit()
+        self.refresh(select=self._tid)      # 이 창과 운영 창(_sync_ops)을 한 번 갱신
+        self._drawn = True                  # [2026-12-25] 메인 화면 갱신이 방금 그린 두 창을 다시 읽지 않게
+        try:
+            self.money_changed.emit()
+        finally:
+            self._drawn = False
 
     def _sync_ops(self):
         """열려 있는 운영 창을 지금 상태로 — 그 구단을 팔았으면 닫는다."""

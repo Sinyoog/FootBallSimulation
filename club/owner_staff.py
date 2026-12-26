@@ -202,6 +202,14 @@ def manager_salary(conn, team_id, year):
     return salary_quote(conn, team_id, _open_manager(conn, team_id) or 0, year, info["level"]) if info else 0
 
 
+def base_salary(conn, team_id, year):
+    """[2026-12-26] 다른 자리 연봉의 기준으로 쓰는 감독 연봉 — 어려운 계약 조건의 대가는 그 감독 본인의 몫이라 뺀다
+    (수석코치·유스 감독·B군 감독 연봉이 따라 오르지 않는다). 조건이 없으면 manager_salary와 같은 값."""
+    from club import owner_conditions as CD
+    v, m = manager_salary(conn, team_id, year), CD.pay_mult(conn, team_id, year)
+    return v if m == 1.0 else max(1, int(round(v / m)))
+
+
 def ability_mult(gap):
     return max(ABILITY_LO, min(ABILITY_HI, 1.0 + ABILITY_STEP * float(gap)))
 
@@ -242,13 +250,13 @@ def youth_cap(conn, owner, year):
         r = conn.execute("""SELECT COALESCE(salary_log,''), COALESCE(contract_log,'') FROM team_managers WHERE team_id=?
                             AND end_year IS NULL AND COALESCE(job_kind,'club')='club' ORDER BY id DESC LIMIT 1""", (t,)).fetchone()
         if r:
-            v, end, segs = manager_salary(conn, t, year), r[1].split(";")[-1].split(":"), r[0].split(";")[-1].split("|")
+            v, end, segs = base_salary(conn, t, year), r[1].split(";")[-1].split(":"), r[0].split(";")[-1].split("|")
             seg = segs[-1].split(":")
             # 그 시즌까지 새 기준으로 맺은 계약이 있으면 그 연봉, 아니면(재계약 전·아직 안 산 구단) 새 기준과 비교해 높은 쪽
             # (덧붙인 조정은 적힌 해의 다음 해부터 효력 — 아직 효력 전이면 옛 연봉이 아니라 새 기준으로 본다)
             fixed = (len(seg) > 3 and seg[3] in B_FLAG and len(end) > 1 and int(end[1]) >= year
                      and (len(segs) == 1 or int(seg[0]) < year))
-            pay.append(v if fixed else max(v, b_floor(conn, owner, t, i, year)))
+            pay.append(v if fixed else max(v, b_floor(conn, owner, t, i, year, premium=False)))
     return min(pay) if pay else None
 
 
@@ -265,7 +273,7 @@ def coach_salary(conn, owner, s, year, mult=None, base=None, cap=None):
     else:
         rate, base_team = RATE_YOUTH.get(s["title"], RATE_YOUTH["U-18"]), owner
     if base is None:
-        base = manager_salary(conn, base_team, year)
+        base = base_salary(conn, base_team, year)
     v = max(1, int(round(base * rate * mult)))
     if s["seat"] == "assistant":
         return v
@@ -285,14 +293,17 @@ def b_flag(conn, team_id):
     return ":" + B_FLAG[min(CO.b_team_ids(owner, conn).index(int(team_id)), 1)]
 
 
-def b_floor(conn, owner, team_id, idx, year):
-    """B군 감독의 새 기준 연봉 = 1군 감독 연봉 × 25%(두 번째 산하팀부터 12%) × 능력 보정."""
+def b_floor(conn, owner, team_id, idx, year, premium=True):
+    """B군 감독의 새 기준 연봉 = 1군 감독 연봉(조건의 대가 빼고) × 25%(두 번째 산하팀부터 12%) × 능력 보정 × 본인 조건의 대가."""
     r = conn.execute("SELECT COALESCE(manager_ability,0) FROM managers WHERE id=?", (_open_manager(conn, team_id),)).fetchone()
     ability = r[0] if r else 0
     mult = 1.0
     if ability:
         mult = ability_mult(ability - (_team_req(conn, team_id, year) + C.MANAGER_ROOKIE_ABILITY_OFFSET))
-    return max(1, int(round(manager_salary(conn, owner, year) * b_rate(idx) * mult)))
+    from club import owner_conditions as CD
+    if premium:
+        mult *= CD.pay_mult(conn, team_id, year)      # [2026-12-26] 어려운 계약 조건의 대가 — 1군 기준으로 올릴 때도 남는다
+    return max(1, int(round(base_salary(conn, owner, year) * b_rate(idx) * mult)))
 
 
 def estimate(team_id, conn, year=None):
@@ -301,16 +312,17 @@ def estimate(team_id, conn, year=None):
     from club import owner_manager as OM
     clk = OM._now(conn)
     y = pay_year(clk) if year is None else int(year)
-    pay = {}
+    pay, base = {}, {}                                 # base: 코치 연봉의 기준(조건의 대가 빼고)
     if _open_manager(conn, team_id):
-        pay[team_id] = manager_salary(conn, team_id, y)
+        pay[team_id], base[team_id] = manager_salary(conn, team_id, y), base_salary(conn, team_id, y)
     for i, b in enumerate(CO.b_team_ids(team_id, conn)):
         if _open_manager(conn, b):
             pay[b] = max(manager_salary(conn, b, y), b_floor(conn, team_id, b, i, y))
+            base[b] = max(base_salary(conn, b, y), b_floor(conn, team_id, b, i, y, premium=False))
     tot = sum(pay.values())
     for s in coach_seats(conn, team_id):
         if s["manager_id"]:
-            tot += coach_salary(conn, team_id, s, y, base=pay.get(s["team_id"]) if s["seat"] == "assistant" else pay.get(team_id))
+            tot += coach_salary(conn, team_id, s, y, base=base.get(s["team_id"]) if s["seat"] == "assistant" else base.get(team_id))
     return tot
 
 
@@ -343,16 +355,20 @@ def coach_terms(conn, team_id, seat, clk):
     return (int(k["until"]), _salary_in(k["pay_log"], clk[0])) if k else (None, None)
 
 
-def coach_severance(conn, team_id, seat, clk):
-    """코치 한 명을 내보내는 위약금 — 감독과 같은 식(남은 계약 × 연봉). {"manager_id", "until", "salary", "weeks", "seasons", "fee"}"""
+def coach_severance(conn, team_id, seat, clk, with_manager=False):
+    """코치 한 명을 내보내는 위약금 — 감독과 같은 식(남은 계약 × 연봉). {"manager_id", "until", "salary", "weeks", "seasons", "fee"}
+    with_manager: 감독을 바꾸면서 같이 내보내는 수석(조건 미달 해지면 면제). 수석만 바꿀 때는 해지권과 상관없이 위약금이 있다."""
     from club import owner_manager as OM
     k = contract(conn, team_id, seat)
     if not k:
         return {"manager_id": None, "until": None, "salary": 0, "weeks": 0, "seasons": 0, "fee": 0}
     weeks, seasons = OM.remaining_term(k["until"], clk[0], clk[2])
     sal = _salary_in(k["pay_log"], pay_year(clk))
-    return {"manager_id": int(k["manager_id"]), "until": int(k["until"]), "salary": sal, "weeks": weeks, "seasons": seasons,
-            "fee": OM.fee_amount(sal, weeks, seasons)}
+    out = {"manager_id": int(k["manager_id"]), "until": int(k["until"]), "salary": sal, "weeks": weeks, "seasons": seasons,
+           "fee": OM.fee_amount(sal, weeks, seasons)}
+    if with_manager and seat == "assistant":           # [2026-12-26] 감독을 조건 미달로 해지하면 수석코치 위약금도 없다
+        OM.waive(conn, team_id, out)
+    return out
 
 
 def _sign(conn, owner, s, until, year, salary=None):
@@ -443,6 +459,8 @@ def sync(conn, clk, commit=True):
         return
     y, w, _d = clk
     first = pay_year(clk)
+    from club import owner_conditions as CD
+    CD.keep_premium(conn)                              # [2026-12-26] 승강 조정으로 새로 정한 연봉에 조건의 대가를 다시 넣는다
     for o in owners:
         if not conn.execute("SELECT 1 FROM club_staff_payroll WHERE owner_id=? AND year=?", (o, y)).fetchone():
             conn.execute("INSERT INTO club_staff_payroll(owner_id, year, from_week, due, merged) VALUES(?,?,?,?,?)",
@@ -633,9 +651,24 @@ def weekly(year, week):
         from founding import club_founding
         club_founding.weekly(conn, year, week)
         clk = (int(year), int(week), (int(week) - 1) * 7 + 1)
+        from club import owner_conditions as CD
+        if int(week) == 1:
+            CD.apply_renew_pay(conn, int(year))
         sync(conn, clk, commit=False)
         settle(conn, clk, commit=False)
         conn.commit()
+        try:
+            from club import owner_manager
+            owner_manager.notice(conn, int(year), int(week))      # [2026-12-26] 감독 계약 만료 알림(1·44주차)
+        except Exception as e:
+            print(f"[구단주] 감독 계약 만료 알림 실패(무시하고 계속): {e}")
+        if CD.on() and int(week) >= CD.JUDGE_WEEKS[0]:
+            try:
+                CD.judge(conn, clk)                               # [2026-12-26] 조건부 계약 판정(45주 한 번)
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                print(f"[구단주] 감독 계약 조건 판정 실패(다음 주에 다시): {e}")
     except Exception:
         conn.rollback()
         raise
@@ -1095,7 +1128,7 @@ def youth_candidates(owner, vy_id, seat, conn, clk, family=True):
     nat, req = _nation(conn, owner), _youth_req(conn, owner, seat, clk[0])
     cur = next((s for s in youth_seats(conn, owner) if s["team_id"] == int(vy_id) and s["seat"] == seat), None)
     y = pay_year(clk)
-    base = manager_salary(conn, owner, y)
+    base = base_salary(conn, owner, y)
     out, fam_ids, jobless = [], OT.family_ids(conn)[1], {}
     expected = AC.coach_center(req)
     senior = bool(family and cur and cur["title"] != "U-15")

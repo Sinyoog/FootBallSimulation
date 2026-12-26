@@ -3373,6 +3373,23 @@ def _v4_style(country, tournament_id=None):
         return None
 
 
+def intl_size_for(tournament_id=None):
+    """[2026-12-25] 그 대회 연도의 국대 인원(constants.intl_squad_size). 대회가 없으면 현재 연도."""
+    from constants import intl_squad_size
+    year = None
+    if tournament_id:
+        conn = get_conn()
+        try:
+            row = conn.execute("SELECT year FROM intl_tournaments WHERE id=?", (tournament_id,)).fetchone()
+            year = row[0] if row else None
+        finally:
+            conn.close()
+    if not year:
+        from game_engine import get_state
+        year = (get_state() or {}).get("current_year")
+    return intl_squad_size(year)
+
+
 def _v4_build(country, size, me=None, tournament_id=None):
     """v4 26인 — 반환 intl_squad_v4.build_squad 결과. me가 있으면 후보에 넣고 반드시 포함(이미 발탁된 경우)."""
     from squad import intl_squad_v4 as _v4
@@ -3546,13 +3563,16 @@ def _v4_side_balance(res, cands, lock_ids=(), country=None, path="", style=None,
     return out
 
 
-def _v4_squad_for_group_builder(country, quota_by_group, candidates_out):
+def _v4_squad_for_group_builder(country, quota_by_group, candidates_out, size=None, formation_out=None):
     """_build_intl_squad_by_group의 v4 경로 — AI 명단(dict 목록)을 돌려준다. 정원 합계가 26보다 작으면(내가
     발탁돼 한 자리를 비운 경우) 나를 넣어 26명을 짠 뒤 나를 뺀다(나와 AI가 한 기준으로 경쟁)."""
     from constants import INTL_SQUAD_TOTAL
     total = sum((quota_by_group or {}).values()) or INTL_SQUAD_TOTAL
+    size = size or intl_size_for()
+    has_me = total < INTL_SQUAD_TOTAL           # 정원표(26 기준)가 1 줄어 있으면 내 자리가 있다
+    total = size - (1 if has_me else 0)
     me = None
-    if total < INTL_SQUAD_TOTAL:
+    if has_me:
         try:
             from game_engine import get_player
             p = get_player()
@@ -3561,10 +3581,14 @@ def _v4_squad_for_group_builder(country, quota_by_group, candidates_out):
             me = None
     res = _v4_build(country, total + (1 if me is not None else 0), me=me)
     # [2026-11-21 채택] 측면 보정 — 내 선수 발탁 판정과 같은 함수
-    res = _v4_side_balance(res, list(_v4_candidates(country)) + ([me] if me is not None else []),
-                           lock_ids=((me["id"],) if me is not None else ()), country=country, path="ai",
-                           style=_v4_style(country))
+    if size >= INTL_SQUAD_TOTAL:                # [2026-12-25] 22·23명은 포메이션 후보 그대로(측면 규칙 미적용)
+        res = _v4_side_balance(res, list(_v4_candidates(country)) + ([me] if me is not None else []),
+                               lock_ids=((me["id"],) if me is not None else ()), country=country, path="ai",
+                               style=_v4_style(country))
     picked = [c for c in res["squad"] if c["id"] != -1][:total]
+    # [2026-12-25] 22·23명: 명단을 짠 포메이션을 대회에서도 쓰도록 호출부(database)에 넘긴다
+    if formation_out is not None and size < INTL_SQUAD_TOTAL and picked:
+        formation_out.append(res["formation"])
     if candidates_out is not None:
         used = {c["id"] for c in picked}
         by_b = {}
@@ -4083,30 +4107,12 @@ def intl_inherit_side_cards(conn, src_tid, country, players):
     return cards
 
 
-def intl_inherit_trim(picked, side_cards, my_pos, target):
-    """예선 명단 승계 + 본선에 내가 새로 들어옴 — 명단을 target명으로 줄인다. 각 측면 칸 정원(2, 내가 그쪽이면 1)을
-    넘는 쪽에서 OVR 최하위부터, 그래도 많으면 측면 칸이 아닌 선수 중 OVR 최하위부터 뺀다. 순서는 예전과 같이
-    (OVR, −나이) 오름차순. 반환 (남은 명단, 뺀 선수 id 목록)."""
-    keyf = lambda r: ((r["ovr"] or 0), -(r["age"] or 0))
-    picked = sorted(picked, key=keyf)
-    cap = {s: INTL_SIDE_PER_SLOT for s in INTL_SIDE_BUCKETS}
-    if my_pos in cap:
-        cap[my_pos] -= 1
-    drop = []
-    for s in INTL_SIDE_BUCKETS:
-        holders = [r for r in picked if side_cards.get(r["id"]) == s and r["id"] not in drop]
-        while len(picked) - len(drop) > target and len(holders) > cap[s]:
-            drop.append(holders.pop(0)["id"])
-    rest = [r for r in picked if r["id"] not in drop and r["id"] not in side_cards]
-    while len(picked) - len(drop) > target and rest:
-        drop.append(rest.pop(0)["id"])
-    return [r for r in picked if r["id"] not in drop], drop
-
-
 def intl_my_join_drops(result, my_pos, target, my_sub=None):
     """이미 만들어진 이 대회 명단에 내가 나중에 발탁될 때 뺄 AI id 목록 — 명단이 target명(내 자리 1칸을 뺀 인원)이
     될 만큼만 뺀다(보통 1명: AI 26 → 25 + 나 = 26). 이미 이 대회에서 뛴 선수는 빼지 않는다. 순서는 예전과 같이
-    (OVR, −나이) 오름차순.
+    (OVR, −나이) 오름차순. 예선 명단 승계에 내가 새로 들어올 때도 이 함수를 쓴다.
+    [2026-12-25 신민용 확정] GK 정원 유지(내가 GK면 AI 후보 GK, 필드면 필드 후보를 뺀다), 필드는 같은 포지션 우선,
+    주전은 마지막에만. 좌우 최소 인원은 26명(target 25)에만 본다. 아래 11-21 항목의 순서는 그 다음이다.
     [2026-11-21 신민용 확정 ①(가)] 예전 "측면 각 2칸 고정(2:2)" 시절 규칙(내 칸 AI를 1명 남을 때까지 총원과 무관하게
     뺌 → AI 24명이 되던 문제, 내 칸 AI가 모두 뛰었으면 발탁 거절)을 채택된 측면 규칙(최소 2명·상한 없음)에 맞춘다.
       · 측면 분류는 채택 규칙과 같다(v4_side_card — 주포 우선, 아니면 부포, LM·RM·LWB·RWB 포함).
@@ -4138,12 +4144,27 @@ def intl_my_join_drops(result, my_pos, target, my_sub=None):
                 drop.append(r["id"])
                 cnt[card[r["id"]]] -= 1
 
+    from constants import INTL_SQUAD_TOTAL, intl_gk_total
+    side_rule = target >= INTL_SQUAD_TOTAL - 1
+    bench = lambda r: not r.get("starter")
+    field = lambda r: (r.get("position") or "") != "GK"
     if my_pos == "GK":
-        _take(lambda r: (r.get("position") or "") == "GK")
-    elif my_card is not None:
-        _take(lambda r: card[r["id"]] == my_card and cnt[my_card] >= 2)
-    _take(lambda r: card[r["id"]] is None and (r.get("position") or "") != "GK")
-    _take(lambda r: card[r["id"]] is not None and card[r["id"]] != my_card and cnt[card[r["id"]]] > V4_SIDE_MIN)
+        n_gk = sum((r.get("position") or "") == "GK" for r in rows)
+        keep = intl_gk_total(target + 1) - 1          # 내 자리를 뺀 AI GK 수
+        for pred in (bench, lambda r: True):
+            for r in free:
+                if len(drop) < n and n_gk > keep and r["id"] not in drop and not field(r) and pred(r):
+                    drop.append(r["id"])
+                    n_gk -= 1
+    else:
+        _take(lambda r: bench(r) and r.get("position") == my_pos
+              and (not side_rule or card[r["id"]] in (None, my_card) or cnt[card[r["id"]]] > V4_SIDE_MIN))
+        if side_rule and my_card is not None:
+            _take(lambda r: bench(r) and card[r["id"]] == my_card and cnt[my_card] >= 2)
+    _take(lambda r: bench(r) and card[r["id"]] is None and field(r))
+    _take(lambda r: bench(r) and field(r) and card[r["id"]] is not None
+          and (not side_rule or (card[r["id"]] != my_card and cnt[card[r["id"]]] > V4_SIDE_MIN)))
+    _take(lambda r: field(r) and (not side_rule or card[r["id"]] is None))   # 후보만으로 모자랄 때
     return drop
 
 
@@ -4187,7 +4208,7 @@ def intl_inherit_vacancies(picked, side_cards, my_pos):
 
 
 def _build_intl_squad_by_group(country, quota_by_group=None, candidates_out=None, role_out=None,
-                               my_side=None):
+                               my_side=None, size=None, formation_out=None):
     """[2026-09 신설, 신민용+advisor 확정] database.get_country_squad_
     by_group이 하던 "그룹별 SQL ORDER BY(순수 OVR-나이 intl_score) LIMIT"을
     대체 — 그룹별 진짜 국적자 후보 전원을 가져와(database.
@@ -4215,7 +4236,7 @@ def _build_intl_squad_by_group(country, quota_by_group=None, candidates_out=None
 
     quota_by_group = quota_by_group or INTL_SQUAD_GROUP_QUOTA
     if _v4_on():    # [2026-11 v4] 고정 정원 대신 포메이션·자리 적합도 기반(위 v4 섹션)
-        return _v4_squad_for_group_builder(country, quota_by_group, candidates_out)
+        return _v4_squad_for_group_builder(country, quota_by_group, candidates_out, size, formation_out)
 
     # [2026-09 성능] 그룹마다 get_country_nationals_for_positions를 따로 부르면
     # 같은 나라 국적자를 (그룹별 후보 포지션이 겹치므로) 2~3번씩 다시 조회하게
@@ -4810,11 +4831,13 @@ def _check_selection(p, my_grade, country="", continent="", tournament_id=None):
         from squad import intl_squad_v4 as _v4
         from constants import INTL_SQUAD_TOTAL
         _cands_me = list(_v4_candidates(nat)) + [_me]
-        _res = _v4.build_squad(_cands_me, INTL_SQUAD_TOTAL,
+        _size = intl_size_for(tournament_id)
+        _res = _v4.build_squad(_cands_me, _size,
                                style=_v4_style(nat, tournament_id))
         # [2026-11-21 채택] AI 26인과 같은 측면 보정(나도 일반 후보로 경쟁)
-        _res = _v4_side_balance(_res, _cands_me, country=nat, path="my_check",
-                                style=_v4_style(nat, tournament_id))
+        if _size >= INTL_SQUAD_TOTAL:
+            _res = _v4_side_balance(_res, _cands_me, country=nat, path="my_check",
+                                    style=_v4_style(nat, tournament_id))
         return any(c["id"] == -1 for c in _res["squad"])
 
     quota = INTL_SQUAD_GROUP_QUOTA.get(my_grp, 4)
@@ -6752,6 +6775,9 @@ def _v4_first_match_side_fix(tournament_id, country, formation, scored_pool, sta
     (intl_callup_pool)은 뽑힌 선수도 담는 표라 그대로 두면 빠진 선수가 "후보탈락"으로 보인다. 후보 라인
     (intl_callup_role_pool)은 행이 있을 때만 뽑힘 표시를 맞춘다. 난수 미사용.
     반환: {"swaps": 교체 목록, "unmet": 미충족 칸 {칸: 사유}, "stable": 남은 부족 없음}."""
+    from constants import INTL_SQUAD_TOTAL
+    if intl_size_for(tournament_id) < INTL_SQUAD_TOTAL:   # [2026-12-25] 22·23명은 측면 규칙 미적용
+        return {"swaps": [], "unmet": {}, "stable": True}
     squad = [dict(c) for c in scored_pool]
     apps = {c["id"]: int(c.get("appearances") or 0) for c in squad}
     starter_ids = set(starter_ids)

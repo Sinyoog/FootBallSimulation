@@ -15,16 +15,19 @@
   · 같은 사람은 연도가 달라도 한 팀에 한 번만(경기 상세가 실제 선수 id로 기록을 묶는다). 다른 팀끼리는 된다.
   · 포지션은 그 해 포지션(hist.ai_player_position_history), 선발 OVR은 자리 적합도를 반영한 값(경기 전력과 같은 함수).
   · 후보가 한 명도 없으면 베스트 11 팀처럼 경고 누적·출전정지가 없다(competition.Team.no_ban).
+[2026-12-25] 그 해 팀 그대로 붙이기 — paste_options(연도, 팀)로 후보(하반기·상반기 명단 / 그 해 국가대표 대회)를 찾고 from_entry로
+그 해 포메이션·주전 자리·후보·감독·전술을 통째로 담은 새 팀을 만든다.
 게임 DB는 읽기만 한다.
 """
 import copy
-import json
 import re
 
 from constants import FORMATION_SLOTS
 from mode import roster as R
+from records import lineup_pack as _lup   # [2026-12-25] 팀 라인업 기록(압축본·원문 모두) 읽기
 
 MAX_BENCH = 15
+MAX_NAME = 30             # 팀 이름 길이(화면 입력칸과 같은 값)
 STYLE_KEYS = ("style_attack", "style_buildup", "style_press", "manager_type")
 DEFAULT_STYLE = {"style_attack": "BALANCED", "style_buildup": "MIXED", "style_press": "MID_BLOCK",
                  "manager_type": "뚝심형"}
@@ -164,8 +167,8 @@ def _group_ids(conn, g, year):
     for tid, _n, _c in g["teams"]:
         for tbl in ("team_season_lineup", "team_season_lineup_half"):
             r = conn.execute(f"SELECT slots_json, bench_json FROM hist.{tbl} WHERE team_id=? AND year=?", (tid, year)).fetchone()
-            for js in (r or ()):
-                ids += [x.get("id") for x in json.loads(js or "[]")]
+            for col, js in zip(("slots_json", "bench_json"), r or ()):
+                ids += [x.get("id") for x in _lup.loads(js, tid, year, col, tbl.endswith("_half"))]
     if g["country"]:
         ids += [r[0] for r in conn.execute("SELECT s.player_id FROM intl_squad s JOIN intl_tournaments t ON t.id=s.tournament_id "
                                            "WHERE t.year=? AND s.country=?", (year, g["country"]))]
@@ -193,8 +196,8 @@ def _world_ids(conn, year, pos, nat):
         return ids
     # 능력치 저장 기능 이전 연도 — 그 해 팀 명단에서 모은다
     allids = set()
-    for a, b in conn.execute("SELECT slots_json, bench_json FROM hist.team_season_lineup WHERE year=?", (year,)):
-        allids.update(x.get("id") for x in json.loads(a or "[]") + json.loads(b or "[]"))
+    for t, a, b in conn.execute("SELECT team_id, slots_json, bench_json FROM hist.team_season_lineup WHERE year=?", (year,)):
+        allids.update(x.get("id") for x in _lup.loads(a, t, year, "slots_json") + _lup.loads(b, t, year, "bench_json"))
     got = []
     for ch in R._chunks(i for i in allids if isinstance(i, int) and i >= 0):
         ph = ",".join("?" * len(ch))
@@ -366,6 +369,85 @@ def search_managers(text, year, conn=None, team=""):
     finally:
         if own:
             conn.close()
+
+
+# ─────────────────────────── 그 해 팀 그대로 붙이기 ───────────────────────────
+# [2026-12-25 신설, 신민용 요청: "그 연도 팀 검색하고 그대로 붙이기 하면 선수·감독 세팅이 그 당시로"]
+
+def paste_options(year, team, conn=None):
+    """연도 + 팀(또는 국가) 이름 → 붙일 수 있는 선수단 후보 [{"entry": 참가팀 entry, "text": 고르는 칸 문구}].
+    클럽 = 그 해 하반기(시즌 끝)·상반기 명단, 국가 = 그 해 그 나라 명단이 남은 대회 전부. 대회 "팀 추가" 검색과 같은 함수(R.search)라
+    거기서 넣는 팀과 내용이 같다."""
+    team = " ".join((team or "").split())
+    if not team or year is None:
+        return []
+    own = conn is None
+    conn = conn or R._conn()
+    try:
+        items = R.search(team, year, conn)["items"]
+    finally:
+        if own:
+            conn.close()
+    dup = len({(x["kind"], x["country"]) for x in items}) > 1          # 같은 이름의 다른 나라 팀이 섞여 있으면 나라도 적는다
+    return [{"entry": x["entry"], "text": (f"{x['country']} · " if dup and x["country"] else "") + x["tag"]
+             + f" · {x['entry']['formation']}"} for x in items]
+
+
+def _seat(entry, formation, players):
+    """그 해 선발(entry["lineup"])을 포메이션 자리 순서로 — 자리 이름이 같은 칸부터, 남는 선수는 남는 칸에."""
+    sl = list(FORMATION_SLOTS[formation])
+    left = [(p.get("slot"), players[p["src_id"]]) for p in entry["lineup"] if p and p.get("src_id") in players]
+    out = [None] * len(sl)
+    for exact in (True, False):
+        for i, s in enumerate(sl):
+            if out[i] is None:
+                k = next((k for k, (ps, _p) in enumerate(left) if ps == s or not exact), None)
+                if k is not None:
+                    out[i] = dict(left.pop(k)[1], slot=s)
+    return out
+
+
+def from_entry(entry, conn=None):
+    """그 해 선수단(R.club_entry / R.nat_entry) → 나만의 팀(새 팀, 저장 전). 반환 (팀, 후보 정원을 넘어 빠진 선수 목록).
+    포메이션·주전 자리·후보·감독·전술은 그 해 그대로이고, 능력치·나이·포지션도 선수 찾기로 하나씩 넣을 때와 같은 그 해 값이다."""
+    from mode.match import entry_staff_info
+    year = int(entry["year"])
+    raw = [p for p in list(entry["lineup"]) + list(entry["bench"]) if p]
+    own = conn is None
+    conn = conn or R._conn()
+    try:
+        then = {p["src_id"]: p for p in get_players([p["src_id"] for p in raw], year, conn)}
+        m = entry_staff_info(entry).get("manager") or {}
+        style = R._style_for(conn, m.get("id"))          # 화면에 뜨는 그 감독의 성향(감독 찾기로 고를 때와 같은 값)
+    finally:
+        if own:
+            conn.close()
+    players = {}
+    for q in raw:
+        t = then.get(q["src_id"]) or {}
+        p = {k: v for k, v in q.items() if k != "slot"}
+        club = entry.get("kind") == "club"
+        # 클럽 = 붙이는 그 팀 / 국가대표 = 그 해 소속 클럽. 포지션은 클럽 = 그 해 포지션, 국가대표 = 소집 당시 포지션(entry에 이미 있음)
+        p.update(year=year, club_then=entry["name"] if club else (t.get("club_then") or ""))
+        if club and t.get("position"):
+            p["position"] = t["position"]
+        players[p["src_id"]] = p
+    team = new_team()
+    f = entry.get("formation")
+    team["formation"] = f if f in FORMATION_SLOTS else team["formation"]
+    team["name"] = (entry.get("label") or f"{year} {entry['name']}")[:MAX_NAME]
+    team["lineup"] = _seat(entry, team["formation"], players)
+    used = {p["src_id"] for p in team["lineup"] if p}
+    rest = sorted((p for i, p in players.items() if i not in used), key=lambda p: -p["ovr"])
+    # 후보 정원 — 골키퍼 후보 한 명은 꼭 남기고 나머지는 OVR 순
+    gk = next((p for p in rest if p["position"] == "GK"), None)
+    keep = ([gk] if gk else []) + [p for p in rest if p is not gk][:MAX_BENCH - (1 if gk else 0)]
+    kept = {p["src_id"] for p in keep}
+    team["bench"] = sorted(keep, key=lambda p: -p["ovr"])
+    if m.get("id"):
+        team["manager"] = {"kind": "real", "id": m["id"], "year": year, "name": m.get("display_name") or ""}
+        team["style"] = dict(style or DEFAULT_STYLE)
+    return team, [p for p in rest if p["src_id"] not in kept]
 
 
 # ─────────────────────────── 팀 편집 ───────────────────────────

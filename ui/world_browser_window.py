@@ -238,6 +238,7 @@ _FIN_NAME_PID_ROLE = Qt.ItemDataRole.UserRole + 51
 # (dict)에서 만들어졌는지 그대로 보관하는 롤 — 이름만 바뀐 경우
 # 목록 전체를 다시 조회하지 않고 그 줄만 다시 그리기 위해 쓴다.
 _PLAYER_ROW_DATA_ROLE = Qt.ItemDataRole.UserRole + 51
+_MANAGER_ROW_DATA_ROLE = Qt.ItemDataRole.UserRole + 54   # [2026-12-25] 지도자 검색 목록 줄의 원본 dict(이름만 바뀌면 그 줄만)
 
 
 def _enable_plain_copy(tbl):
@@ -2215,6 +2216,21 @@ class _ExpandedYearDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+class _RowSpec:
+    """[2026-12-25 성능] 목록 한 줄의 칸 정보를 감싸는 그릇 — list를 그대로 setData하면 PyQt가 칸마다 Qt 값으로 깊은 복사를
+    해서, 팀 목록(1만 1천 줄)을 다시 그릴 때 시간의 대부분이 거기서 나갔다. 파이썬 객체로 넘기면 복사가 없다."""
+    __slots__ = ("cols",)
+
+    def __init__(self, cols):
+        self.cols = cols
+
+    def __iter__(self):
+        return iter(self.cols or ())
+
+    def __bool__(self):
+        return bool(self.cols)
+
+
 class _GridRowDelegate(QStyledItemDelegate):
     """[2026-08 신설, 신민용 리포트: "세계기록실 여전히 잠깐 멈추는 느낌"]
     리그/팀/컵대회 검색 리스트는 행마다 실제 QWidget(+QHBoxLayout+QLabel
@@ -2397,6 +2413,26 @@ def queue_renames_for_browser(player_ids):
                         list(getattr(w, "_pending_rename_pids", None) or []) + pids))
             except RuntimeError:
                 pass
+
+
+def queue_manager_edit_for_browser(manager):
+    """[2026-12-25 신설, 신민용 리포트: "게임 모드에서 감독·코치 이름 바꿀 때 렉"] 선수(queue_renames_for_browser)와 같은 방식 —
+    게임 모드에서 바꾼 감독·코치(이미 저장됨)를 열린 기록실 창마다 적어 두고 그 창이 다시 활성화될 때(changeEvent) 한 번에 반영한다.
+    지도자 검색 목록·상세는 감독 기록이 쌓일수록 무거워 게임 모드에서 바로 돌리지 않는다. 지금 활성 창이면 바로."""
+    from PyQt6.QtWidgets import QApplication
+    mid = (manager or {}).get("id")
+    if not mid:
+        return
+    for w in QApplication.topLevelWidgets():
+        if not isinstance(w, WorldBrowserWindow):
+            continue
+        try:
+            pend = w.__dict__.setdefault("_pending_manager_edits", {})
+            pend[mid] = dict(manager)
+            if w.isActiveWindow():
+                w._apply_pending_manager_edits()
+        except RuntimeError:
+            pass
 
 
 def refresh_browser_after_renames(w, pids):
@@ -4490,8 +4526,16 @@ class WorldBrowserWindow(QDialog):
                 if pids:
                     self._pending_rename_pids = []
                     refresh_browser_after_renames(self, pids)
+                self._apply_pending_manager_edits()
         except RuntimeError:
             pass
+
+    def _apply_pending_manager_edits(self):
+        """[2026-12-25] 게임 모드에서 바꾼 감독·코치(queue_manager_edit_for_browser)를 이 창의 카드·지도자 검색에 반영."""
+        pend, self._pending_manager_edits = self.__dict__.get("_pending_manager_edits") or {}, {}
+        for mid, manager in pend.items():
+            self.apply_quick_manager_change(manager)
+            self._refresh_manager_views_after_edit(mid)
 
     def keyPressEvent(self, event):
         """[2026-08 신설, 신민용 요청: "포메이션 화면 선수 클릭 시 세계
@@ -4629,7 +4673,7 @@ class WorldBrowserWindow(QDialog):
             f"<span style='color:#ffd27a;font-weight:bold;'>🌐 전체 {f(st['population'])}명</span>"
             f"<span style='{g}'>&nbsp;&nbsp;│&nbsp;&nbsp;</span>"
             f"<span style='color:#88ddaa;font-weight:bold;'>👟 선수 {f(st['players_total'])}명</span>"
-            f"<span style='{g}'> (현역 {f(st['players_active'])} · 은퇴 {f(st['players_retired'])})</span>"
+            f"<span style='{g}'> (현역 {f(st['players_active'])} · 유스 {f(st['players_virtual_youth'])} · 은퇴 {f(st['players_retired'])})</span>"
             f"<span style='{g}'>&nbsp;&nbsp;│&nbsp;&nbsp;</span>"
             # [2026-12-16 신민용 요청: "선수 감독 사이에 코치"] 수석코치 — 예전엔 전체에만 들어 있고 따로 안 보였다.
             f"<span style='color:#7fd3df;font-weight:bold;'>🧢 코치 {f(st['assistants_total'])}명</span>"
@@ -4642,7 +4686,7 @@ class WorldBrowserWindow(QDialog):
         self._population_lbl.setToolTip(
             f"전체 = 선수 {f(st['players_total'])} + 코치 {f(st['assistants_total'])} + 감독 "
             f"{f(st['managers_total'])} − 선수 출신 코치·감독 {f(st['player_managers'])}(같은 사람이라 한 번만 셈)\n"
-            "선수 현역에는 군 복무 중인 선수와 내 선수가 포함됩니다.\n"
+            "선수 현역에는 B·C팀, 군 복무 중인 선수, 내 선수가 포함됩니다. 유스 = U-18·U-21 소속.\n"
             "코치 현역 = 클럽·대표팀 수석코치로 일하는 사람(감독이 되면 감독 쪽으로 옮겨 셉니다)\n"
             "감독 현역 = 클럽·대표팀을 맡고 있는 감독 + 유스 감독"
             f"(유스 감독 현역 {f(st.get('youth_coaches_active', 0))} · 무직 {f(st.get('youth_coaches_free', 0))}"
@@ -5438,7 +5482,7 @@ class WorldBrowserWindow(QDialog):
             # 상단에 있는, 정확히 이 용도(장식 없는 순수 이름 보관)의
             # _CLEAN_TEXT_ROLE(UserRole+50, _SPEC_ROLE과 안 겹침)을 대신 쓴다.
             item.setData(_CLEAN_TEXT_ROLE, lg["name"])
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._league_row_spec(lg))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._league_row_spec(lg)))
             matched_team = lg.get("matched_team")
             if matched_team:
                 item.setToolTip(f"🔎 검색된 팀: {matched_team}")
@@ -6624,7 +6668,7 @@ class WorldBrowserWindow(QDialog):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, tm["id"])
             item.setData(Qt.ItemDataRole.UserRole + 1, tm["name"])
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._team_row_spec(tm))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._team_row_spec(tm)))
             self.team_list.addItem(item)
         _wt_t3 = _time_wt.perf_counter()
         self._ensure_list_fits(self.team_list, self._team_split)
@@ -7994,7 +8038,8 @@ class WorldBrowserWindow(QDialog):
                 team_text += f" → {'수석코치' if d.get('manager_is_coach') else '감독'} 전향 (지금: {d.get('manager_job') or '-'})"
         elif d.get("team_id"):
             country_txt = f"{d.get('flag') or ''} {d.get('country') or ''}".strip()
-            team_text = f"{d['team_name']} ({d['league_name']} {d['tier']}부, {country_txt or '-'})"
+            team_text = (f"{d['team_name']} (유스)" if d.get("is_youth_team")
+                         else f"{d['team_name']} ({d['league_name']} {d['tier']}부, {country_txt or '-'})")
         else:
             team_text = "소속팀 없음"
         ovr_text = "-" if is_hard_mode() else str(d.get("ovr", "-"))
@@ -8475,9 +8520,9 @@ class WorldBrowserWindow(QDialog):
         self.player_youth_btn.setStyleSheet(_STATUS_BTN_STYLE)
         self.player_youth_btn.setToolTip(
             "꺼짐(기본): 필터 없음 — 유스 출신이든 아니든 전부 보임.\n"
-            "켜짐: 유스 출신만 — 경력(지금 소속 + 예전 소속)에 유스팀(B·C 산하팀, U-21 등)이 있는 선수.\n"
-            "팀을 고르면 그 팀 유스 출신만(예: 레알 마드리드 → 카스티야·C·유스 출신).\n"
-            "판정은 '팀 기준: 경력 포함'과 상관없이 늘 경력으로 봅니다(현역·은퇴 모두).")
+            "켜짐: 지금 유스팀(U-18·U-21)에 있는 선수만(은퇴는 마지막 소속이 유스).\n"
+            "'팀 기준: 경력 포함'까지 켜면 유스 기록이 있는 선수 전체.\n"
+            "팀을 고르면 그 구단의 U-18·U-21. B·C팀은 유스가 아닙니다.")
         self.player_youth_btn.toggled.connect(_debounced_refresh)
         club_filter_lay.addWidget(self.player_youth_btn)
 
@@ -9727,10 +9772,33 @@ class WorldBrowserWindow(QDialog):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, m["id"])
             item.setData(Qt.ItemDataRole.UserRole + 1, m["display_name"])   # 최근 검색 매칭용
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._manager_row_spec(m))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._manager_row_spec(m)))
+            item.setData(_MANAGER_ROW_DATA_ROLE, m)
             item.setToolTip(m.get("style_line") or "")
             self.manager_list.addItem(item)
         self._ensure_list_fits(self.manager_list, self._mgr_split)
+
+    def _apply_edit_to_manager_list(self, manager_id) -> bool:
+        """[2026-12-25] 감독·코치 이름을 바꿨을 때 지도자 검색 목록에서 그 줄만 새 이름으로(_apply_rename_to_player_list와 같은
+        규칙). 목록 구성이 바뀔 수 있으면 False — 호출부가 전체를 다시 조회한다: 이름 검색어·"이름 변경만" 필터가 있거나, 국적이
+        바뀌었거나, 목록에 없는 사람인데 국적으로 거르는 필터가 켜져 있을 때."""
+        kw = self._manager_filter_kwargs()
+        if kw["name_query"] or kw["custom_named_only"]:
+            return False
+        for i in range(self.manager_list.count()):
+            item = self.manager_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole) != manager_id:
+                continue
+            m = item.data(_MANAGER_ROW_DATA_ROLE)
+            b = wb.get_manager_brief(manager_id)
+            if not m or not b or (b.get("nationality") or "") != (m.get("nationality") or ""):
+                return False
+            m = dict(m, display_name=b["display_name"])
+            item.setData(Qt.ItemDataRole.UserRole + 1, m["display_name"])
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._manager_row_spec(m)))
+            item.setData(_MANAGER_ROW_DATA_ROLE, m)
+            return True
+        return not (kw["continent"] or kw["nat_country_id"] or kw["foreign"] != "all")
 
     def _manager_row_spec(self, m):
         _st_color = {"club": "#00cc44", "nation": "#ffcc00", "free": "#ff8844", "assistant": "#7fd3df",
@@ -11058,7 +11126,8 @@ class WorldBrowserWindow(QDialog):
         if not hasattr(self, "manager_list"):
             return
         try:
-            self._refresh_manager_list()
+            if not self._apply_edit_to_manager_list(manager_id):
+                self._refresh_manager_list()
             if getattr(self, "_mgr_detail_id", None) == manager_id:
                 self._show_manager_detail(manager_id)
             # 최근 검색 버튼 글자도 새 이름으로(저장값은 id라 그대로)
@@ -11796,7 +11865,7 @@ class WorldBrowserWindow(QDialog):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, pl["player_id"])
             item.setData(Qt.ItemDataRole.UserRole + 1, code)
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._player_row_spec(pl, code))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._player_row_spec(pl, code)))
             item.setData(_PLAYER_ROW_DATA_ROLE, pl)   # [2026-08 신설] 이름만 바뀌었을 때 이 줄만 다시 그리기 위함
             self.player_list.addItem(item)
         self._ensure_list_fits(self.player_list, self._player_split)
@@ -11835,7 +11904,7 @@ class WorldBrowserWindow(QDialog):
             # _refresh_player_list가 목록을 만들 때 쓰는 규칙과 완전히 동일.
             new_code = get_ai_player_custom_name(player_id) or ai_player_code(player_id)
             item.setData(Qt.ItemDataRole.UserRole + 1, new_code)
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._player_row_spec(pl, new_code))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._player_row_spec(pl, new_code)))
             item.setData(_PLAYER_ROW_DATA_ROLE, pl)
             return True
         # 지금 보이는 목록에 없는 선수(다른 필터로 걸러진 상태 등) —
@@ -12351,7 +12420,8 @@ class WorldBrowserWindow(QDialog):
                 team_text = (f"{'🧢 코치' if d.get('manager_is_coach') else '🧑‍💼 감독'} — "
                              f"{d.get('manager_job') or '-'}")
         elif d.get("team_id"):
-            team_text = f"{d['team_name']} ({d['league_name']} {d['tier']}부)"
+            team_text = (f"{d['team_name']} (유스)" if d.get("is_youth_team")
+                         else f"{d['team_name']} ({d['league_name']} {d['tier']}부)")
             team_country_text = f"{d.get('flag') or ''} {d.get('country') or ''}".strip()
         else:
             team_text = "소속팀 없음"
@@ -15504,7 +15574,7 @@ class WorldBrowserWindow(QDialog):
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, c["id"])
             item.setData(Qt.ItemDataRole.UserRole + 1, c["name"])
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._cup_row_spec(c, has_data))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._cup_row_spec(c, has_data)))
             self.cup_country_list.addItem(item)
         _wc_t3 = _time_wc.perf_counter()
         self._ensure_list_fits(self.cup_country_list, self._cup_split)
@@ -15528,8 +15598,8 @@ class WorldBrowserWindow(QDialog):
             item.setData(Qt.ItemDataRole.UserRole, c["id"])
             item.setData(Qt.ItemDataRole.UserRole + 1, c["name"])
             item.setData(_OTHER_CUP_ROLE, oc["key"])
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._cup_row_spec(
-                dict(c, name=f"{oc['name']} ({c['name']})"), bool(oc["history"](c["id"]))))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._cup_row_spec(
+                dict(c, name=f"{oc['name']} ({c['name']})"), bool(oc["history"](c["id"])))))
             self.cup_country_list.addItem(item)
         self._ensure_list_fits(self.cup_country_list, self._cup_split)
 
@@ -19310,10 +19380,10 @@ class WorldBrowserWindow(QDialog):
         for yr in wb.list_friendly_years():
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, yr["year"])
-            item.setData(_GridRowDelegate._SPEC_ROLE, [
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec([
                 {"text": f"{yr['year']}년 평가전", "width": self._NAME_COL_W, "color": "#eee", "bold": True},
                 {"text": f"{yr['count']}개", "width": self._COUNTRY_COL_W, "color": "#aaddff"},
-            ])
+            ]))
             self.friendly_list.addItem(item)
         if self.friendly_list.count() == 0:
             self.friendly_title.setText("아직 완료된 친선전이 없습니다 (랭킹 평가전이 열리는 해가 되어야 기록이 쌓입니다)")
@@ -19668,7 +19738,7 @@ class WorldBrowserWindow(QDialog):
             label = self._region_display_label(region, name_cont)
             item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, name)
-            item.setData(_GridRowDelegate._SPEC_ROLE, self._region_row_spec(name, label))
+            item.setData(_GridRowDelegate._SPEC_ROLE, _RowSpec(self._region_row_spec(name, label)))
             self.region_list.addItem(item)
         self._ensure_list_fits(self.region_list, self._region_split)
         self.region_title.setText("← 왼쪽에서 지역대회를 선택하세요")

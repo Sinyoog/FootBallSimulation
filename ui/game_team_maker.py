@@ -4,38 +4,24 @@
 게임 모드 창(ui/game_mode_window.py) 맨 위 첫 버튼을 누르면 뜬다. 로직은 mode/custom_team.py, 이 파일은 화면만.
   왼쪽: 팀 이름·포메이션·감독 → 선수 찾기(연도 + 이름·당시 팀·포지션·국적 중 아는 것만) → 주전 11자리와 후보
   오른쪽: 저장한 내 팀 목록(열기·복사·삭제)
+[2026-12-25] 연도 + 팀(국가)으로 찾으면 찾기 칸 아래 "그대로 붙이기" 줄이 뜬다 — 그 해 선수단·포메이션·감독·전술을 새 팀으로 한 번에.
 저장한 팀은 대회의 "+ 팀 추가 → 내 팀"에서 넣는다(사본이 들어가므로 나중에 고쳐도 이미 넣은 대회는 그대로).
 """
 import copy
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QIntValidator
-from PyQt6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
+from PyQt6.QtWidgets import (QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
                              QVBoxLayout, QWidget)
 
 from constants import FORMATION_SLOTS, MANAGER_BUILDUP_KO, MANAGER_PRESS_KO, MANAGER_TYPES, TACTIC_TENDENCY_KO
 from mode import custom_team as T
 from mode import store as S
-from ui.game_mode_window import _fill as _fill_cells
-from ui.game_mode_window import _C_DIRECT, _C_GREY, _C_LOSE, _C_PLAYOFF, _item, _table
+from ui.game_mode_window import _C_DIRECT, _C_GREY, _C_LOSE, _C_PLAYOFF, _fill, _item, _table
 
 _LEFT = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
 _STYLES = (("style_attack", "공격 성향", TACTIC_TENDENCY_KO), ("style_buildup", "빌드업", MANAGER_BUILDUP_KO),
            ("style_press", "수비 라인", MANAGER_PRESS_KO), ("manager_type", "관리 성향", {k: k for k in MANAGER_TYPES}))
-
-
-def _fill(t, rows):
-    """표 채우기 — 채우는 동안 칸 너비 자동 맞춤을 꺼 둔다(칸 하나마다 다시 계산해 100줄이면 눈에 띄게 느렸다)."""
-    hh = t.horizontalHeader()
-    modes = [hh.sectionResizeMode(c) for c in range(t.columnCount())]
-    t.setUpdatesEnabled(False)
-    hh.setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
-    try:
-        _fill_cells(t, rows)
-    finally:
-        for c, m in enumerate(modes):
-            hh.setSectionResizeMode(c, m)
-        t.setUpdatesEnabled(True)
 
 
 def _lab(text):
@@ -70,6 +56,7 @@ class TeamMaker(QWidget):
         self.team = T.new_team()          # 지금 만들고 있는 팀
         self._saved = copy.deepcopy(self.team)     # 마지막으로 저장(또는 연)한 모습 — 저장 안 한 변경 확인용
         self._found, self._mgrs = [], []
+        self._paste = []                  # 그대로 붙이기 후보(T.paste_options)
         self._pick = None                 # 자리 바꾸기로 고른 줄 ("L"/"B", 번호)
         self._refs = []
         self._loading = False
@@ -104,7 +91,7 @@ class TeamMaker(QWidget):
         g.setContentsMargins(10, 8, 10, 8)
         self.name_edit = QLineEdit()
         self.name_edit.setPlaceholderText("팀 이름 (예: 나의 드림팀)")
-        self.name_edit.setMaxLength(30)
+        self.name_edit.setMaxLength(T.MAX_NAME)
         self.name_edit.textChanged.connect(self._on_name)
         self.form_cb = QComboBox()
         self.form_cb.addItems(list(FORMATION_SLOTS))
@@ -204,6 +191,19 @@ class TeamMaker(QWidget):
         v.addWidget(self.hint)
         self.suggest_row = QHBoxLayout()          # 비슷한 팀 이름 버튼
         v.addLayout(self.suggest_row)
+        # [2026-12-25 신민용 요청: "그 연도 팀 검색하고 그대로 붙이기 — 선수·감독이 그 당시로"] 연도 + 팀으로 찾았을 때만 보인다
+        self.paste_box = QWidget()
+        r = QHBoxLayout(self.paste_box)
+        r.setContentsMargins(0, 0, 0, 0)
+        self.paste_cb = QComboBox()
+        self.paste_btn = QPushButton()
+        self.paste_btn.setObjectName("primary")
+        self.paste_btn.setToolTip("그 해 주전·후보·포메이션·감독·전술을 그대로 담은 새 팀을 만듭니다(저장은 직접)")
+        self.paste_btn.clicked.connect(self._on_paste)
+        r.addWidget(self.paste_btn)
+        r.addWidget(self.paste_cb, 1)
+        self.paste_box.setVisible(False)
+        v.addWidget(self.paste_box)
         self.found_tbl = _table(["연도", "선수", "당시 팀", "포지션", "OVR", "나이", "국적", "주전", "후보"], stretch_col=1)
         self.found_tbl.setFixedHeight(170)
         self.found_tbl.cellClicked.connect(self._on_found)
@@ -432,6 +432,40 @@ class TeamMaker(QWidget):
         self._found = res["items"]
         self.hint.setText("\n".join(res["hints"]))
         self._fill_found()
+        self._fill_paste(res)
+
+    # ── 그 해 팀 그대로 붙이기 ──
+    def _fill_paste(self, res):
+        """찾은 팀·연도의 선수단 후보(하반기·상반기 / 국가대표는 그 해 대회별)를 고르는 칸에 — 팀으로 찾지 않았으면 숨긴다."""
+        self._paste = []
+        if res["team"] and res["year"] is not None and not res["suggest"]:
+            try:
+                self._paste = T.paste_options(res["year"], res["team"])
+            except Exception as e:
+                print(f"[게임 모드] 그대로 붙이기 후보 조회 실패: {e}", flush=True)
+        self.paste_cb.clear()
+        for x in self._paste:
+            self.paste_cb.addItem(x["text"])
+        self.paste_btn.setText(f"📋 {res['year']} {res['team']} 그대로 붙이기")
+        self.paste_box.setVisible(bool(self._paste))
+
+    def _on_paste(self):
+        i = self.paste_cb.currentIndex()
+        if not (0 <= i < len(self._paste)) or not self.confirm_leave():
+            return
+        try:
+            team, cut = T.from_entry(self._paste[i]["entry"])
+        except Exception as e:
+            self.hint.setText(f"붙이기 실패: {e}")
+            return
+        if any(x["name"] == team["name"] for x in self.teams):
+            team["name"] = T.copy_name(self.teams, team["name"])
+        self._open(team)
+        self._saved = T.new_team()               # 아직 저장 전
+        m = team["manager"]
+        self.hint.setText(f"{team['name']} 붙이기 완료 — 감독 {m['name'] if m else '없음'} · {team['formation']} · "
+                          f"주전 {T.n_starters(team)} · 후보 {len(team['bench'])}. 고친 뒤 '팀 저장'을 누르세요"
+                          + (f"\n후보는 {T.MAX_BENCH}명까지라 빠진 선수: " + ", ".join(p["name"] for p in cut) if cut else ""))
 
     def _on_found(self, row, col):
         if not (0 <= row < len(self._found)) or col not in (7, 8):

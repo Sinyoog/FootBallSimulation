@@ -44,6 +44,14 @@
     새 감독이 앉는다(apply_orders). 새 감독은 그때까지 status='reserved' — 클럽 시장·대표팀·U-23·수석 시장이 데려가지 못한다.
     돈을 이미 냈으므로 예약은 취소하거나 바꿀 수 없다(즉시 교체와 겹치지 않게 그 팀은 부임 때까지 잠긴다).
 
+[계약 만료 — 2026-12-26 신설, 신민용 확정(1단계)] 계약 마지막 해(contract_until = 올해)가 되면 구단주에게 알리고(notice — 1주차·44주차
+로그) 둘 중 하나를 고르게 한다(set_plan, 표 club_manager_plans). 고른 것은 그 감독·그해에만 유효하고, 다음 감독이 정해지기 전까지 바꿀 수 있다.
+  · 재계약("renew")       : 연도 전환에서 OWNER_AUTO_RENEW_YEARS년 연장 — 아무것도 안 고른 경우와 결과가 같다(알림만 멈춘다).
+  · 이번 시즌까지만("leave"): 연도 전환에서 재계약 없이 계약 만료로 떠난다(위약금 없음, end_reason 'contract_end'). 시즌 중에도 다음 감독을
+    미리 정할 수 있다(change_manager(at_end=True)) — 시즌 뒤 교체와 같은 "next" 예약이라 지금 감독이 시즌을 마치고 평가도 받는다.
+    다음 감독을 안 정하면 그 자리는 은퇴·이직으로 빈 자리처럼 감독 시장이 채운다(공백 없음).
+  · 지금 바로 바꾸기(남은 주 위약금)는 예전 그대로 할 수 있다. AI 구단은 이 표를 읽지 않는다.
+
 [신인] 화면에 보인 신인은 아직 사람 행이 없다(같은 날·같은 팀이면 늘 같은 후보 — 고정 난수, 창을 다시 열어도 안 바뀐다). 고른 한 명만 managers에
 들어가므로 감독 인구·통계에 중복되지 않는다. 이름은 맡아 둔 번호의 MG 코드(owner_talks.reserve_id). 능력·잠재력은 감독 시장 신인과 같은 식(manager_ability._rookie_*).
 
@@ -61,6 +69,10 @@ DDL = """CREATE TABLE IF NOT EXISTS club_manager_orders(
     team_id INTEGER, year INTEGER, week INTEGER, mode TEXT, status TEXT,
     old_manager_id INTEGER, end_reason TEXT DEFAULT '',
     new_manager_id INTEGER, source TEXT, years INTEGER, fee INTEGER DEFAULT 0)"""
+# [2026-12-26] 계약 마지막 해의 선택 — 구단마다 한 줄. 감독이 바뀌었거나 해가 지났으면 없는 것으로 본다(plan_of)
+PLAN_DDL = """CREATE TABLE IF NOT EXISTS club_manager_plans(
+    team_id INTEGER PRIMARY KEY, manager_id INTEGER, year INTEGER, week INTEGER, choice TEXT)"""
+PLAN_KO = {"renew": "재계약", "leave": "이번 시즌까지만"}
 # [3-1단계] 떠나는(또는 남는) 수석 · 잔류 허용 · 새 수석 · 수석 위약금. asst_keep NULL = 2단계에 정한 예약(수석은 예전 규칙대로)
 ASST_COLS = (("asst_id", "INTEGER"), ("asst_keep", "INTEGER"), ("new_asst_id", "INTEGER"), ("asst_fee", "INTEGER DEFAULT 0"),
              ("salary", "INTEGER"),                             # 협상한 연봉 — NULL이면 연봉 식 그대로(예전 예약)
@@ -87,6 +99,7 @@ AWAY = ("club", "nation")               # 지금 다른 자리에 있는 후보 
 
 def create_tables(c):
     c.execute(DDL)
+    c.execute(PLAN_DDL)
     have = {r[1] for r in c.execute("PRAGMA table_info(club_manager_orders)")}
     for name, typ in ASST_COLS:
         if name not in have:
@@ -202,11 +215,152 @@ def severance(team_id, conn=None, at_end=False):
             if not salary:            # 연봉 기록이 없는 예전 계약 — 지금 기준으로 계산(명세서엔 0으로 보이는 경우)
                 from club import owner_staff as OS
                 salary = OS.salary_quote(conn, team_id, int(s[1]), year, s[3])
-        return {"manager_id": int(s[1]), "until": int(s[4]) or None, "salary": int(salary or 0), "weeks": weeks,
-                "seasons": seasons, "fee": fee_amount(salary, weeks, seasons), "in_season": in_season}
+        return waive(conn, team_id, {"manager_id": int(s[1]), "until": int(s[4]) or None, "salary": int(salary or 0), "weeks": weeks,
+                                     "seasons": seasons, "fee": fee_amount(salary, weeks, seasons), "in_season": in_season}, s)
     finally:
         if own:
             conn.close()
+
+
+def waive(conn, team_id, sv, seat=None):
+    """[2026-12-26 조건부 계약] 해지권이 있으면 위약금을 0으로 — 원래 금액은 "waived"에 남긴다(owner_conditions.right)."""
+    from club import owner_conditions as CD
+    if sv["fee"] and CD.right(conn, team_id, seat):
+        sv.update(waived=sv["fee"], fee=0)
+    return sv
+
+
+# ════════════════════════════════════════════════════════════════
+# 계약 만료 — 재계약 / 이번 시즌까지만 (머리 주석 [계약 만료])
+# ════════════════════════════════════════════════════════════════
+def plan_of(conn, team_id, manager_id, year):
+    """이 감독에게 올해 고른 것("renew"/"leave") 또는 None."""
+    try:
+        r = conn.execute("SELECT choice FROM club_manager_plans WHERE team_id=? AND manager_id=? AND year=?",
+                         (int(team_id), int(manager_id), int(year))).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return r[0] if r else None
+
+
+def leaving(conn, year):
+    """{team_id: manager_id} — 올해로 계약을 끝내기로 한 감독(연도 전환 연결부). 표가 없거나 고른 것이 없으면 빈 dict."""
+    try:
+        return {int(t): int(m) for t, m in conn.execute(
+            "SELECT team_id, manager_id FROM club_manager_plans WHERE year=? AND choice='leave'", (int(year),))}
+    except sqlite3.OperationalError:
+        return {}
+
+
+def _expires(conn, team_id, year, s=None):
+    """올해로 계약이 끝나는 현직 재임 행(_seat) 또는 None — 사용자 감독과 창설 준비 중 구단은 뺀다."""
+    from founding.club_founding import waiting
+    s = s or _seat(conn, team_id)
+    return s if s and not s[5] and int(s[4]) <= int(year) and int(team_id) not in waiting(conn) else None
+
+
+def expiring(conn=None, owner=None):
+    """소유 구단(1군·B군)에서 올해로 계약이 끝나는 감독 — [{team_id, team, owner, manager_id, name, choice, next(다음 감독이 정해졌나)}].
+    owner를 주면 그 구단과 B군만."""
+    from club import club_owner as CO
+    conn, own = _with_conn(conn)
+    try:
+        year = _now(conn)[0]
+        orders, out = pending_orders(conn), []
+        ids = CO.owned_team_ids(conn)
+        ids = [t for t in ([int(owner)] + list(CO.b_team_ids(owner, conn)) if owner else sorted(ids)) if t in ids]
+        for t in ids:
+            s = _expires(conn, t, year)
+            if s:
+                out.append({"team_id": t, "team": CO.display_team_name(t, CO.original_team_name(t, conn), conn),
+                            "owner": CO.owner_team_of(t, conn), "manager_id": int(s[1]), "name": _name(conn, s[1]),
+                            "choice": plan_of(conn, t, s[1], year), "next": t in orders})
+        return out
+    finally:
+        if own:
+            conn.close()
+
+
+def set_plan(team_id, choice, conn=None):
+    """계약 마지막 해의 선택을 저장한다("renew"/"leave"). 돈은 들지 않고, 다음 감독이 정해지기 전까지 바꿀 수 있다. {"ok", "reason"}"""
+    from club import club_owner as CO
+    if choice not in PLAN_KO:
+        return _fail("알 수 없는 선택")
+    conn, own = _with_conn(conn)
+    try:
+        team_id = int(team_id)
+        why = _block_reason(conn, team_id)
+        if why:
+            return _fail(why)
+        year, week, _d = _now(conn)
+        s = _expires(conn, team_id, year)
+        if not s:
+            return _fail("올해로 계약이 끝나는 감독이 아님")
+        from club import owner_conditions
+        owner_conditions.clear_renew(conn, team_id, year)        # 조건 걸고 재계약했다가 바꾸면 조건도 없어진다
+        if plan_of(conn, team_id, s[1], year) == choice:
+            conn.commit()
+            return {"ok": True, "choice": choice}
+        conn.execute("INSERT OR REPLACE INTO club_manager_plans(team_id, manager_id, year, week, choice) VALUES(?,?,?,?,?)",
+                     (team_id, int(s[1]), year, week, choice))
+        conn.commit()
+        CO._log(f"📝 {_team_name(conn, team_id)} 감독 {_name(conn, s[1])}: "
+                + (f"시즌이 끝나면 {CO.OWNER_AUTO_RENEW_YEARS}년 재계약" if choice == "renew" else
+                   "이번 시즌까지만 — 시즌이 끝나면 위약금 없이 떠납니다"), year, week)
+        CO.save_soon()
+        return {"ok": True, "choice": choice}
+    finally:
+        if own:
+            conn.close()
+
+
+def _team_name(conn, team_id):
+    from club import club_owner as CO
+    return CO.display_team_name(team_id, CO.original_team_name(team_id, conn), conn)
+
+
+def notice(conn, year, week, only=None):
+    """계약 만료 알림(로그) — 1주차: 올해 끝나는 계약과 지난해에 고른 것의 결과, 44주차(리그 종료): 아직 안 정한 것. only: 방금 산 구단
+    (그 주에 바로 알린다). 세계는 바꾸지 않는다."""
+    from club import club_owner as CO
+    n = CO.OWNER_AUTO_RENEW_YEARS
+    if only is None and week == 1:
+        _notice_result(conn, year - 1)
+    if only is None and week not in (1, SEASON_WEEKS + 1):
+        return
+    for x in expiring(conn, only):
+        if x["next"] or x["choice"] == "renew":
+            continue
+        if x["choice"] == "leave":
+            text = f"⏳ {x['team']} 감독 {x['name']}이(가) 시즌을 마치고 떠납니다 — 다음 감독을 정하지 않으면 감독 시장이 새 감독을 뽑습니다"
+        else:
+            text = (f"⏳ {x['team']} 감독 {x['name']}의 계약이 올해로 끝납니다 — 내 구단 > 운영 > 감독·코치에서 재계약 / 이번 시즌까지만을 "
+                    f"고르세요 (고르지 않으면 {n}년 자동 재계약)")
+        CO._log(text, year, week)
+
+
+def _notice_result(conn, last):
+    """지난해(last) 끝난 계약이 어떻게 됐나 — 재계약, 이번 시즌까지만을 골랐고 감독 시장이 후임을 뽑은 경우(직접 정한 후임은 부임 로그가
+    따로 있다), 재계약을 골랐는데 은퇴·이직으로 떠난 경우(감독 시장 규칙은 예전 그대로라 재계약이 이직을 막지는 않는다)."""
+    from club import club_owner as CO
+    gone = leaving(conn, last)
+    keep = {int(t): int(m) for t, m in conn.execute("SELECT team_id, manager_id FROM club_manager_plans WHERE year=? AND choice='renew'", (last,))}
+    why = {"moved": "다른 구단으로 떠남", "retired": "은퇴", "moved_to_nation": "대표팀 감독으로 떠남"}
+    for t in sorted(CO.owned_team_ids(conn)):
+        r = conn.execute("""SELECT manager_id, start_year, COALESCE(contract_log,'') FROM team_managers WHERE team_id=? AND end_year IS NULL
+                            AND COALESCE(job_kind,'club')='club' ORDER BY id DESC LIMIT 1""", (t,)).fetchone()
+        if not r:
+            continue
+        log = [x for x in r[2].split(";") if x]
+        if len(log) > 1 and log[-1].split(":")[0] == str(last):
+            CO._log(f"📝 {_team_name(conn, t)} 감독 {_name(conn, r[0])} 재계약 (~{log[-1].split(':')[1]}년)", last + 1, 1)
+        elif t in gone and int(r[0]) != gone[t] and int(r[1] or 0) == last and not conn.execute(
+                "SELECT 1 FROM club_manager_orders WHERE team_id=? AND year=? AND mode='next'", (t, last)).fetchone():
+            CO._log(f"📝 {_team_name(conn, t)} 감독 {_name(conn, gone[t])} 계약 만료 — 감독 시장에서 {_name(conn, r[0])} 부임", last + 1, 1)
+        elif t in keep and int(r[0]) != keep[t] and int(r[1] or 0) == last:
+            e = conn.execute("SELECT end_reason FROM team_managers WHERE team_id=? AND manager_id=? ORDER BY id DESC LIMIT 1", (t, keep[t])).fetchone()
+            CO._log(f"📝 {_team_name(conn, t)} 감독 {_name(conn, keep[t])} 재계약 무산 — {why.get((e or [''])[0], '팀을 떠남')} · 새 감독 {_name(conn, r[0])}",
+                    last + 1, 1)
 
 
 # ════════════════════════════════════════════════════════════════
@@ -722,13 +876,14 @@ def _founding_pool(conn, team_id, year, info, power, free, skip):
     return out
 
 
-def candidates(team_id, conn=None):
+def candidates(team_id, conn=None, late=False):
     """교체 후보 — 가족 → 다른 구단 현직·국가대표 감독(44~52주) → 무직(능력 순) → 신인 → 감독을 원하는 수석코치 → 은퇴를 앞둔 선수(OVR 순).
     [{source, key, cand, name, nationality, age, ability, style, note, record, new_id, terms, …}]
       · key: 무직·수석·경력 있는 가족은 managers.id, 신인은 후보 번호, 선수는 선수 id, 경력 없는 가족은 −가족 번호.
       · record: 기록실에서 열 곳(("manager"/"player", id) 또는 None) · terms: 희망 조건과 협상 상태(owner_talks.terms).
     구단 전력에 맞는 사람만 나온다(fit_only — 어느 구분이든 같은 기준). 창설 준비 중 구단은 하부 경험 · 상위 경험 · 현직 수석 · 신인
     (_founding_pool — 머리 주석).
+    late: 시즌 중에 연말 부임(at_end)으로 고르는 경우 — 희망 연봉을 첫 시즌인 다음 시즌 기준으로 계산한다. 후보 명단은 같다.
     세계는 바꾸지 않는다 — 신인 MG 코드 번호만 표에 맡아 둔다(커밋은 부른 쪽)."""
     from club import owner_records as OR
     from club import owner_staff as OS
@@ -842,7 +997,14 @@ def candidates(team_id, conn=None):
         lap("이름·추리기")
         recs = OT.manager_records(conn, [x["key"] for x in out if x["cand"].startswith("mgr:")])
         expected = power + ROOKIE_OFFSET
-        ask = _ask_fn(conn, team_id, clk, info, expected)
+        ask = _ask_fn(conn, team_id, end_clock(clk) if late else clk, info, expected)
+        from club import owner_conditions as CD
+        fame, prest = {}, 0
+        if CD.on():                          # [2026-12-26] 어려운 계약 조건을 받아들일 확률(owner_conditions.ease)에 쓰는 명성
+            from data.prestige_clubs import prestige_level
+            prest = prestige_level(info["country"], info["name"]) or 0
+            ids = [int(x["key"]) for x in out if x["cand"].startswith("mgr:")]
+            fame = dict(tuple(r) for r in conn.execute(f"SELECT id, COALESCE(reputation,0) FROM managers WHERE id IN ({_ids(ids)})")) if ids else {}
         for x in out:
             x.setdefault("record", recs.get(x["key"]))
             lv, jobless = career.get(x["key"], (None, 0)) if x["cand"].startswith("mgr:") else (None, 0)
@@ -850,6 +1012,10 @@ def candidates(team_id, conn=None):
             if x["source"] in AWAY:         # 지금 받는 것(다음 시즌 연봉)보다 적게 부르지 않는다
                 want = max(want, x["club"]["salary"] if x["source"] == "nation" else
                            OS.manager_salary(conn, x["club"]["team_id"], OS.pay_year(clk)))
+            if CD.on():
+                x["ease"] = CD.ease(x["source"], x["ability"], expected, info["level"], lv, prest,
+                                    fame.get(int(x["key"])) if x["cand"].startswith("mgr:") else None,
+                                    x["club"]["until"] - year if x["source"] in AWAY else 0, jobless)
             will = OT.willingness(x["ability"], expected, info["level"], lv, jobless)
             if x["source"] == "nation":
                 will *= MANAGER_KIND_SWITCH_MULT
@@ -878,7 +1044,7 @@ def _ask_fn(conn, team_id, clk, info, expected):
     owner = CO.owner_team_of(team_id, conn)
     base = None
     if owner != int(team_id):
-        base = OS.manager_salary(conn, owner, y) * OS.b_rate(CO.b_team_ids(owner, conn).index(int(team_id)))
+        base = OS.base_salary(conn, owner, y) * OS.b_rate(CO.b_team_ids(owner, conn).index(int(team_id)))
 
     def ask(mid, ability):
         v = OS.salary_quote(conn, team_id, mid, y, info["level"], memo)
@@ -911,7 +1077,7 @@ def pay_fee(c, owner, clk, fee, note):
               (owner, clk[0], clk[1], "severance", -fee, note))
 
 
-def staff_plan(team_id, source, key, keep_assistant, conn, clk=None):
+def staff_plan(team_id, source, key, keep_assistant, conn, clk=None, at_end=False):
     """이 후보로 바꾸면 수석은 어떻게 되나 — 확정 전 화면과 실제 교체가 같이 쓴다. 세계는 바꾸지 않는다.
     {"wish": 지금 수석의 뜻(공석이면 None), "keep": 남는가, "fee": 수석 위약금 내역, "new": 새 수석(남으면 None)}"""
     from club import owner_staff as OS
@@ -921,16 +1087,18 @@ def staff_plan(team_id, source, key, keep_assistant, conn, clk=None):
     keep = bool(w and keep_assistant and w["stay"] and not promoted)
     none = {"manager_id": None, "until": None, "salary": 0, "weeks": 0, "seasons": 0, "fee": 0}
     sv = none if (keep or promoted or not w) else OS.coach_severance(conn, team_id, "assistant",
-                                                                     end_clock(clk) if source == "player" else clk)
+                                                                     end_clock(clk) if (source == "player" or at_end) else clk, with_manager=True)
     person = source not in ("rookie", "player") and int(key) > 0        # 이미 감독 행이 있는 사람만 예전 수석이 있을 수 있다
     new = None if keep else OS.next_assistant(conn, team_id, int(key) if person else f"{source}{key}", clk,
                                               exclude=[w["manager_id"] if w else None, key if person else None])
     return {"wish": w, "keep": keep, "fee": sv, "new": new}
 
 
-def change_manager(team_id, source, key, keep_assistant=False, conn=None):
+def change_manager(team_id, source, key, keep_assistant=False, conn=None, at_end=False, cond=None):
     """소유 구단(1군·B군)의 감독을 바꾼다. source/key는 candidates()가 준 값. 계약은 그 후보의 지금 협상 조건(terms)대로.
-    keep_assistant: 잔류를 원하는 수석을 남긴다.
+    keep_assistant: 잔류를 원하는 수석을 남긴다. at_end: 시즌 중에 다음 감독만 미리 정한다 — "이번 시즌까지만"을 고른 감독만
+    (지금 감독이 시즌을 마치고 위약금 없이 떠난 뒤 부임). 시즌이 끝난 뒤에는 at_end와 상관없이 연말 부임이다.
+    cond: 새 감독과의 계약 조건(owner_conditions — {"league", "cup"}). 어려운 조건이면 연봉이 오르거나 거절한다.
     반환 {"ok", "reason", "fee"(감독 + 수석), "asst_fee", "mode", "manager_id"(은퇴를 앞둔 선수면 부임 전이라 None), …}.
     위약금 지불·기존 재임 정리·새 감독 부임(또는 예약)이 한 번에 저장된다 — 중간에 실패하면 아무것도 바뀌지 않는다."""
     from club import club_owner as CO
@@ -947,7 +1115,11 @@ def change_manager(team_id, source, key, keep_assistant=False, conn=None):
         info = _team_info(conn, team_id)
         if not info:
             return _fail("리그에 없는 팀")
-        x = next((c for c in candidates(team_id, conn) if c["source"] == source and c["key"] == int(key)), None)
+        if at_end:
+            s0 = _expires(conn, team_id, year)
+            if not s0 or plan_of(conn, team_id, s0[1], year) != "leave":
+                return _fail("먼저 지금 감독의 계약을 '이번 시즌까지만'으로 정해야 함")
+        x = next((c for c in candidates(team_id, conn, late=at_end) if c["source"] == source and c["key"] == int(key)), None)
         if not x:
             return _fail("지금은 선임할 수 없는 후보")
         t = x["terms"]
@@ -955,17 +1127,25 @@ def change_manager(team_id, source, key, keep_assistant=False, conn=None):
             return _fail("협상이 결렬된 후보 — 올해는 데려올 수 없음")
         years, salary = int(t["years"]), int(t["salary"])
         player = source == "player"
+        from club import owner_conditions as CD
+        cq = None
+        if CD.on() and not CD.empty(cond):
+            cq = CD.quote(conn, team_id, cond, years, t["willing"], x["ease"], x["cand"], player or at_end or not severance(team_id, conn)["in_season"])
+            if not cq["ok"]:
+                return _fail(cq["reason"])
+            salary = int(round(salary * cq["mult"]))
         asst = _own_assistant(conn, team_id, year) if source == "assistant" else None
-        sv = severance(team_id, conn, at_end=player)
-        sp = staff_plan(team_id, source, key, keep_assistant, conn, clk)
+        sv = severance(team_id, conn, at_end=player or at_end)
+        sp = staff_plan(team_id, source, key, keep_assistant, conn, clk, at_end)
         a_fee = sp["fee"]["fee"]
         comp = x["comp"]["fee"] if source in AWAY else 0            # 원소속 구단·대표팀 보상금
         assets = CO._assets(conn)
         if assets < sv["fee"] + a_fee + comp:
             return _fail("자산 부족", fee=sv["fee"] + a_fee + comp, assets=assets)
         seat = _seat(conn, team_id)
-        now = sv["in_season"]                       # 은퇴를 앞둔 선수는 at_end라 늘 False — 연말 부임
-        reason = "" if not seat else ("sacked" if (sv["weeks"] or sv["seasons"]) else "contract_end")
+        now = sv["in_season"]                       # 은퇴를 앞둔 선수와 at_end는 늘 False — 연말 부임
+        fired = CD.right(conn, team_id, seat, clk)      # 조건 미달 해지권을 쓴다(위약금은 severance·staff_plan이 이미 0으로)
+        reason = "" if not seat else "cond_fail" if fired else ("sacked" if (sv["weeks"] or sv["seasons"]) else "contract_end")
         c = conn.cursor()
         w = sp["wish"]
         old_nm = _name(conn, seat[1]) if seat else "공석"
@@ -1013,13 +1193,17 @@ def change_manager(team_id, source, key, keep_assistant=False, conn=None):
                     c.execute("UPDATE managers SET status=? WHERE id=?", (RESERVED, new_id))
                 if not sp["keep"]:
                     new_asst = OS.hold_assistant(c, sp["new"])
-            c.execute("""INSERT INTO club_manager_orders(team_id, year, week, mode, status, old_manager_id, end_reason,
+            cur = c.execute("""INSERT INTO club_manager_orders(team_id, year, week, mode, status, old_manager_id, end_reason,
                                                          new_manager_id, source, years, fee, asst_id, asst_keep, new_asst_id,
                                                          asst_fee, salary, player_id, spec) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (team_id, year, week, "now" if now else "next", "done" if now else "pending",
                        seat[1] if seat else None, reason, new_id, source, years, sv["fee"],
                        w["manager_id"] if w else None, int(sp["keep"]), new_asst, a_fee, salary,
                        int(key) if player else None, OT.dump_spec(x["spec"]) if player else None))
+            if fired:
+                CD.use(c, team_id, year, seat[1])
+            if cq:
+                CD.save(c, team_id, cond, cq, "hire", year, manager_id=new_id if now else None, order_id=None if now else cur.lastrowid)
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1028,7 +1212,9 @@ def change_manager(team_id, source, key, keep_assistant=False, conn=None):
                 + (f"  위약금 -{CO._fmt(sv['fee'] + a_fee)}" if sv["fee"] + a_fee else "")
                 + (f" (수석 {CO._fmt(a_fee)} 포함)" if a_fee else "")
                 + (f"  {x['club']['team']} 보상금 -{CO._fmt(comp)}" if comp else "")
-                + ("" if now else " — 이번 시즌 뒤 은퇴하고 부임" if player else " — 다음 시즌부터"), year, week)
+                + ("" if now else " — 이번 시즌 뒤 은퇴하고 부임" if player else " — 다음 시즌부터")
+                + (" · 조건 미달 해지(위약금 없음)" if fired else "")
+                + (f" · 계약 조건: {CD.text(cond, CD.reference(conn, team_id)['league'])}" if cq else ""), year, week)
         if now:
             _after_now(conn, team_id, new_id)
             OS.sync(conn, clk)         # 새 감독·수석 계약(연봉 기록이 생긴 뒤)

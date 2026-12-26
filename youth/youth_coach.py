@@ -234,6 +234,8 @@ def _explayer_pool(conn, year):
     lo, hi = C.YOUTH_EXPLAYER_AGE
     gap = C.MANAGER_EXPLAYER_MIN_GAP_YEARS
     used = {int(r[0]) for r in conn.execute("SELECT from_player_id FROM managers WHERE from_player_id IS NOT NULL")}
+    from youth.virtual_youth import youth_only_retired
+    used |= youth_only_retired(conn)[0]   # [2026-12-25] 유스만 하고 끝난 선수는 지도자가 되지 않는다
     rows = conn.execute(
         """SELECT id, nationality, age, retirement_year, COALESCE(peak_ovr, ovr, 0), last_team_id
            FROM ai_players_retired WHERE retirement_year BETWEEN ? AND ? ORDER BY id""",

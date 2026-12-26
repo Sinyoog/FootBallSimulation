@@ -8,6 +8,7 @@ from data.countries import COUNTRY_DATA
 from data.leagues import LEAGUE_DATA
 from military_service import military_migrations, invalidate_military_cache, military_enabled   # [2026-10] 병역 시스템 1단계(컬럼 정의·군팀 판정 캐시)
 from data.names import NAME_DATA
+from records import lineup_pack as _lineup_pack   # [2026-12-25] 팀 라인업 기록 압축
 # [버그수정 2026-07] OVR_RANGES가 database.py와 constants.py에 각각 따로
 # 정의돼 있었고 값도 서로 어긋나 있었다(예: S등급 tier1이 database=88~95,
 # constants=85~96로 서로 다름). 게다가 둘 다 SS/S의 5부·6부가 빠져 있어서,
@@ -2535,6 +2536,8 @@ def load_from_disk() -> bool:
         # 자체를 바꿔야 해서 더 큰 작업이므로, 이번엔 로드 시점 자가 복구로
         # 대응한다.
         _repair_future_hist_data(dst_pooled, paired)
+        from records import past_records as _past
+        _past.on_load(dst_pooled)      # [2026-12-25] 기록 DB로 옮긴 지난 기록도 본 DB 시점에 맞춘다
         return True
     finally:
         src.close()
@@ -3245,7 +3248,9 @@ def _history_worker_loop():
                         continue   # 뒤쪽 작업 깨우기 신호(아래 history_enqueue_background) — 할 일 없음
                     sql = _HISTORY_TASK_SQL[task.kind]
                     if task.rows:
-                        _history_exec_rows(conn, task.kind, sql, task.rows)
+                        # [2026-12-25] 팀 라인업 두 표는 여기서 압축해 넣는다 — 게임 스레드는 기다리지 않는다(records/lineup_pack.py)
+                        _rows = _lineup_pack.pack_rows(task.rows) if task.kind in _lineup_pack.TABLES else task.rows
+                        _history_exec_rows(conn, task.kind, sql, _rows)
                     conn.commit()
                     with _history_metrics_lock:
                         _history_last_completed_seq = task.seq
@@ -3525,16 +3530,19 @@ def init_db(load=True):
     # 옮겨 담아 "화면에 필요한 최소 정보"는 영구 보존하면서 DB 용량
     # 증가는 억제한다(단순 무한 보존은 신민용이 실측한 "50시즌에 152만
     # 행" 문제를 다시 불러온다).
-    c.execute("""CREATE TABLE IF NOT EXISTS ai_transfer_log_archive(
-        id INTEGER PRIMARY KEY,
-        season INTEGER, year INTEGER, player_id INTEGER,
-        from_team_id INTEGER, to_team_id INTEGER,
-        player_position TEXT DEFAULT '', player_role TEXT DEFAULT '',
-        is_mid_season INTEGER DEFAULT 0)""")
-    c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_player
-        ON ai_transfer_log_archive(player_id)""")
-    c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_teams
-        ON ai_transfer_log_archive(from_team_id, to_team_id)""")
+    # [2026-12-25] 기록 DB로 옮긴 세이브에서는 만들지 않는다 — 본 DB에 빈 표가 생기면 옛 이적 기록이 가려진다(records/past_records.py)
+    from records import past_records as _past
+    if not _past.is_split(c):
+        c.execute("""CREATE TABLE IF NOT EXISTS ai_transfer_log_archive(
+            id INTEGER PRIMARY KEY,
+            season INTEGER, year INTEGER, player_id INTEGER,
+            from_team_id INTEGER, to_team_id INTEGER,
+            player_position TEXT DEFAULT '', player_role TEXT DEFAULT '',
+            is_mid_season INTEGER DEFAULT 0)""")
+        c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_player
+            ON ai_transfer_log_archive(player_id)""")
+        c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_teams
+            ON ai_transfer_log_archive(from_team_id, to_team_id)""")
 
     # [2026-08 신설, 신민용 요청: "선수 검색에서 OVR이 이적 순간에만
     # 찍히던데, 1년 단위로 그 해 OVR이 다 찍혀있어야 한다"] 매 시즌
@@ -6574,6 +6582,7 @@ def init_db(load=True):
     _migrate_debut_contract_v1()  # [2026-10] 첫 계약 만료연도 — 기존 세이브 정리 (1회성, 아래 참고)
     _migrate_foot_distribution_v2()  # [2026-10] 주발 분포 개정(포지션별 표) — AI 주발 1회 재추첨
     _backfill_affiliate_callup_logs_v1()  # [2026-10] 산하팀→모팀 1군 콜업 누락 이적기록 1회 보정
+    _past.migrate(get_conn())  # [2026-12-25] 5시즌 지난 이적·지난 해 상반기 추정 → 기록 DB(1회) — 이 표들을 고치는 위 보정 뒤
     # [2026-11-22] 기록 화면 통산 장부 — 무효(장부 없는 세이브·불러오기 복구로 시즌 기록이 지워짐)면 다시 만든다.
     try:
         from records import record_ledger as _rl_init
@@ -6920,7 +6929,6 @@ def _backfill_affiliate_callup_logs_v1():
                     AND b.team_id = t.parent_team_id
                    WHERE t.parent_team_id IS NOT NULL""").fetchall()
         if cands:
-            import json as _json_bf
             _half_cache = {}
 
             def _in_half(team_id, year):
@@ -6930,7 +6938,8 @@ def _backfill_affiliate_callup_logs_v1():
                                   "WHERE team_id=? AND year=?", k).fetchone()
                     ids = set()
                     if r:
-                        for x in _json_bf.loads(r[0] or "[]") + _json_bf.loads(r[1] or "[]"):
+                        for x in (_lineup_pack.loads(r[0], team_id, year, "slots_json", half=True)
+                                  + _lineup_pack.loads(r[1], team_id, year, "bench_json", half=True)):
                             if x.get("id") is not None:
                                 ids.add(x["id"])
                     _half_cache[k] = ids
@@ -7138,6 +7147,11 @@ def _prune_ai_transfer_log(conn, current_season) -> float:
     _t0 = time.perf_counter()
     c = conn.cursor()
     _cutoff = current_season - AI_TRANSFER_LOG_RETENTION_SEASONS
+    from records import past_records as _past
+    if _past.is_split(c):      # [2026-12-25] 보관표가 기록 DB에 있다 — 디스크에 확정·대조한 뒤에만 본 DB에서 지운다
+        _past.archive_transfers(conn, _cutoff, "id, season, year, player_id, from_team_id, to_team_id, player_position, player_role, "
+                                "is_mid_season, is_loan, salary, transfer_type, fee, contract_end_year, loan_return_year")
+        return time.perf_counter() - _t0
     if _cutoff > 0:
         c.execute(
             """INSERT OR IGNORE INTO ai_transfer_log_archive(
@@ -9372,7 +9386,8 @@ def reset_game_data(progress_cb=None, skip_ai_regen=False, start_year=None):
                # 계산하지 않고 그대로 쓴다). player_id·연도가 새 판에서 재사용되므로 안 비우면 새 게임 국대 선발이
                # 이전 판 선수 기록을 읽는다(실측: 10시즌 판 → 새 게임 후 92만 행·2010년까지 그대로 남음). 처음 쓸 때
                # 만들어지는 표라 없을 수 있다.
-               "intl_half_stats"):
+               "intl_half_stats",
+               "intl_half_stats_past", "ai_transfer_log_archive_undo"):   # [2026-12-25] 기록 DB 쪽(records/past_records.py)
         try:
             c.execute(f"DELETE FROM {_t}")
         except sqlite3.OperationalError:
@@ -12241,6 +12256,47 @@ def _apply_intl_breakout_potential(country, grade, picked, step_probs, max_count
                               cur_age, int(old_pot), int(new_pot)])
 
 
+def _intl_inherit_source(conn, trow, country):
+    """[2026-12-25] 그 본선이 명단을 이어받을 예선 — 그 나라 명단이 있는 intl_squad 행(없으면 None).
+    월드컵 = 같은 해 월드컵 예선, 유로 = 같은 해 유로 예선, 네이션스컵 = **전년도** 같은 대륙 네이션스 예선.
+    지역컵·평가전 등 그 밖의 대회는 예전 그대로(같은 해의 월드컵·대륙컵 예선)."""
+    from constants import EURO_NAME, is_nations_finals_year
+    kind, year, cont = trow["kind"], trow["year"], trow["continent"] or ""
+    kinds, qyear, extra, args = ("wc_qual", "cont_qual"), year, "", []
+    if kind == "world":
+        kinds = ("wc_qual",)
+    elif kind == "continent":
+        kinds = ("cont_qual",)
+        if trow["name"] == EURO_NAME:
+            extra, args = " AND t.name LIKE ?", [f"%{EURO_NAME}%"]
+        else:
+            if is_nations_finals_year(year):
+                qyear = year - 1
+            extra, args = " AND t.name NOT LIKE ?", [f"%{EURO_NAME}%"]
+        if cont:
+            extra += " AND COALESCE(t.continent,'') IN (?, '')"
+            args.append(cont)
+    return conn.execute(
+        f"""SELECT s.tournament_id FROM intl_squad s
+            JOIN intl_tournaments t ON t.id = s.tournament_id
+            WHERE t.year=? AND t.kind IN ({",".join("?" * len(kinds))}) AND s.country=?{extra}
+            ORDER BY t.id DESC LIMIT 1""",
+        (qyear, *kinds, country, *args)).fetchone()
+
+
+def _intl_ineligible(conn, ids, country):
+    """[2026-12-25] ids 중 지금 국대에 뽑을 수 없는 선수(병역 복무 중·국가대표 은퇴) — 새 선발과 같은 규칙."""
+    if not ids:
+        return set()
+    from military_service import drop_military_countries
+    rows = conn.execute(
+        f"""SELECT ap.id, cn.name AS club_country FROM ai_players ap JOIN teams t ON ap.team_id=t.id
+            {_VY_nt_join()}
+            WHERE ap.id IN ({",".join("?" * len(ids))})""", list(ids)).fetchall()
+    ok = drop_nt_retired(drop_military_countries(rows, "club_country"), conn, country)
+    return {r["id"] for r in rows} - {r["id"] for r in ok}
+
+
 def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
     """[2026-08 신설, 신민용 요청: "예선전 때 뽑은 애들 그대로 본선까지
     가는거야 — 지금은 경기할 때마다 국대 26명이 매번 새로 뽑힌다, 이러면
@@ -12313,7 +12369,11 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
         _my_pos = _my_player_intl_slot(tournament_id, country)
         if _my_pos:
             from constants import INTL_SQUAD_TOTAL
-            _target = INTL_SQUAD_TOTAL - 1
+            from intl_engine import intl_size_for
+            _size = intl_size_for(tournament_id)
+            if len(result) > _size:     # 인원 규칙 전에 저장된 명단은 그대로(내 자리 1칸만)
+                _size = INTL_SQUAD_TOTAL
+            _target = _size - 1
             # [2026-11-21 신민용 확정 ①(가)] 명단이 25명(+나)이 될 만큼만, 아직 안 뛴 선수 중에서 뺀다 — 내 측면 칸 AI가
             # 2명 이상이면 그 칸 최저, 아니면 비측면 최저(채택된 측면 분류, intl_engine.intl_my_join_drops).
             from intl_engine import intl_my_join_drops, intl_side_recheck_after_join
@@ -12342,7 +12402,7 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
         return result
 
     trow = conn.execute(
-        "SELECT year, kind FROM intl_tournaments WHERE id=?", (tournament_id,)).fetchone()
+        "SELECT year, kind, name, continent FROM intl_tournaments WHERE id=?", (tournament_id,)).fetchone()
     conn.close()
     # [2026-10] U-23 올림픽 명단은 olympics가 대회 생성·발탁 때 미리 저장한다. 행이 없는 극단적인
     # 경우에도 성인 26인 선발(예선 명단 승계·국대 브레이크아웃)로 새지 않고 올림픽 규칙으로 다시 짠다.
@@ -12360,14 +12420,11 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
     _callup_src_tid = None      # [2026-10] 예선 명단을 물려받으면 그 예선의 후보군도 물려받는다
     _callup_cands = None        # [2026-10] 이번에 새로 뽑으면 그때의 후보군
     _callup_roles = None        # [2026-11-15] 이번에 새로 뽑으면 그때의 선발 그룹별 후보 라인
+    _formation = None           # [2026-12-25] 22·23명 대회에 고정할 포메이션(명단을 짠 값·예선 값)
+    _inh_out = set()            # [2026-12-25] 승계 때 뺀 복무 중·대표팀 은퇴 선수
     if trow and trow["kind"] not in ("wc_qual", "cont_qual"):
         conn_s = get_conn()
-        srow = conn_s.execute(
-            """SELECT s.tournament_id FROM intl_squad s
-               JOIN intl_tournaments t ON t.id = s.tournament_id
-               WHERE t.year=? AND t.kind IN ('wc_qual','cont_qual') AND s.country=?
-               LIMIT 1""",
-            (trow["year"], country)).fetchone()
+        srow = _intl_inherit_source(conn_s, trow, country)
         source_ids = None
         if srow:
             source_ids = [r["player_id"] for r in conn_s.execute(
@@ -12385,6 +12442,11 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                     FROM ai_players ap JOIN teams t ON ap.team_id=t.id
                     {_VY_nt_join()}
                     WHERE ap.id IN ({placeholders})""", source_ids).fetchall()
+            _pool_ids = [r[0] for r in conn2.execute(
+                "SELECT player_id FROM intl_callup_pool WHERE tournament_id=? AND country=?",
+                (_callup_src_tid, country)).fetchall()]
+            _inh_out = _intl_ineligible(conn2, set(source_ids) | set(_pool_ids), country)
+            prows = [r for r in prows if r["id"] not in _inh_out]
             conn2.close()
             if len(prows) >= 8:
                 picked = [dict(r) for r in prows]
@@ -12395,22 +12457,37 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                 # 아직 이 대회 출전 기록(appearances)이 없으므로 그것만
                 # 기준으로 삼는다.
                 _my_pos_inh = _my_player_intl_slot(tournament_id, country)
-                from constants import INTL_SQUAD_TOTAL
+                from constants import INTL_SQUAD_TOTAL, intl_gk_total
+                from intl_engine import intl_size_for
+                _size_inh = intl_size_for(tournament_id)
+                if len(source_ids) > _size_inh:     # 인원 규칙 전에 만든 예선 명단은 본선에도 그대로
+                    _size_inh = INTL_SQUAD_TOTAL
+                if _size_inh < INTL_SQUAD_TOTAL:     # [2026-12-25] 22·23명 본선은 예선 포메이션 그대로
+                    _cq = get_conn()
+                    _fr = _cq.execute("SELECT formation FROM intl_formations WHERE tournament_id=? AND country=?",
+                                      (_callup_src_tid, country)).fetchone()
+                    _cq.close()
+                    _formation = _fr[0] if _fr else None
                 # [2026-11-16 신설, 국대 측면 2:2 고정] 승계 명단의 측면 칸(원 예선 후보 라인 기준) — 줄이거나
                 # 채울 때 좌우 칸 정원(LB·RB·LW·RW 각 2, 내가 그쪽이면 1)을 깨지 않는다.
-                from intl_engine import (intl_inherit_side_cards, intl_inherit_trim, intl_inherit_vacancies,
+                from intl_engine import (intl_inherit_side_cards, intl_my_join_drops, intl_inherit_vacancies,
                                          intl_pick_refill)
                 _cs = get_conn()
                 _side_cards_inh = intl_inherit_side_cards(_cs, _callup_src_tid, country, picked)
                 _cs.close()
                 _inh_drop, _inh_add = [], []      # 후보 라인 보정용(뺀 선수, (넣은 선수, 칸))
-                if _my_pos_inh and len(picked) > INTL_SQUAD_TOTAL - 1:
-                    picked, _inh_drop = intl_inherit_trim(picked, _side_cards_inh, _my_pos_inh,
-                                                          INTL_SQUAD_TOTAL - 1)
+                if _my_pos_inh and len(picked) > _size_inh - 1:
+                    try:
+                        from squad import sub_positions as _sp_inh
+                        _my_sub_inh = _sp_inh.my_sub()
+                    except Exception:
+                        _my_sub_inh = None
+                    _inh_drop = intl_my_join_drops(picked, _my_pos_inh, _size_inh - 1, _my_sub_inh)
+                    picked = [r for r in picked if r["id"] not in set(_inh_drop)]
                 # [2026-10 신설, 국대 부상 소집 규칙] 예선 명단에 내가 있어서(AI 25명) 본선엔
                 # 내가 없으면(부상 소집 해제·본선 미선발 등) 물려받은 명단이 25명으로 남았다 —
                 # 예선 때 저장한 후보군(intl_callup_pool)에서 내 포지션 그룹 우선으로 채운다.
-                _target_inh = INTL_SQUAD_TOTAL - (1 if _my_pos_inh else 0)
+                _target_inh = _size_inh - (1 if _my_pos_inh else 0)
                 if len(picked) < _target_inh:
                     from intl_engine import _INTL_CALLUP_BUCKET_OF
                     conn_f = get_conn()
@@ -12423,10 +12500,17 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                            WHERE cp.tournament_id=? AND cp.country=?
                            ORDER BY (cp.bucket = ?) DESC, cp.rank ASC, cp.score DESC""",
                         (_callup_src_tid, country, _my_bucket)).fetchall()
-                        if r["player_id"] not in _have]
+                        if r["player_id"] not in _have and r["player_id"] not in _inh_out]
                     # [2026-11-16] 빈 측면 칸부터(같은 쪽 전문 → 없을 때만 대체), 나머지는 측면 버킷을 뺀 예전 순서.
                     _pool = []
-                    for _slot in intl_inherit_vacancies(picked, _side_cards_inh, _my_pos_inh):
+                    # [2026-12-25] GK가 정원보다 모자라면 GK부터 채운다
+                    _gk_need = (intl_gk_total(_size_inh) - (1 if _my_pos_inh == "GK" else 0)
+                                - sum((r.get("position") or "") == "GK" for r in picked))
+                    if _gk_need > 0:
+                        _pool += [r["player_id"] for r in _cp_rows if r["bucket"] == "GK"][
+                            :min(_gk_need, _target_inh - len(picked))]
+                    for _slot in (intl_inherit_vacancies(picked, _side_cards_inh, _my_pos_inh)
+                                  if _size_inh >= INTL_SQUAD_TOTAL else []):
                         if len(picked) + len(_pool) >= _target_inh:
                             break
                         _got = intl_pick_refill([r for r in _cp_rows if r["player_id"] not in _pool], _slot)
@@ -12435,8 +12519,12 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                             _inh_add.append((_got[0], _slot))
                     _need = _target_inh - len(picked) - len(_pool)
                     if _need > 0:
-                        _pool += intl_pick_refill([r for r in _cp_rows if r["player_id"] not in _pool], None,
-                                                  my_bucket=_my_bucket, n=_need)
+                        _rest = [r for r in _cp_rows if r["player_id"] not in _pool and r["bucket"] != "GK"]
+                        if _size_inh >= INTL_SQUAD_TOTAL:
+                            _pool += intl_pick_refill(_rest, None, my_bucket=_my_bucket, n=_need)
+                        else:       # 22·23명: 측면 버킷도 그대로 — 내 포지션 우선, 순위·점수순
+                            _pool += [r["player_id"] for r in sorted(_rest, key=lambda r: (
+                                r["bucket"] != _my_bucket, r["rank"], -(r["score"] or 0)))[:_need]]
                     if _pool:
                         _ph_f = ",".join("?" * len(_pool))
                         _add = {r["id"]: dict(r) for r in conn_f.execute(
@@ -12447,7 +12535,7 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                                 WHERE ap.id IN ({_ph_f})""", _pool).fetchall()}
                         picked += [_add[i] for i in _pool if i in _add]
                     conn_f.close()
-                _inh_drop_all, _inh_add_all = list(_inh_drop), [(pid, sl) for pid, sl in _inh_add
+                _inh_drop_all, _inh_add_all = list(_inh_drop) + [i for i in source_ids if i in _inh_out], [(pid, sl) for pid, sl in _inh_add
                                                                  if any(r["id"] == pid for r in picked)]
 
     if picked is None:
@@ -12468,7 +12556,7 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
         # 목표 인원을 1 줄인다(그룹 자체가 이미 0이면 — 있을 수 없는
         # 조합이지만 방어적으로 — 가장 인원이 많은 그룹에서 하나 뺀다).
         from constants import INTL_SQUAD_GROUP_QUOTA, INTL_POSITION_TO_GROUP
-        from intl_engine import _build_intl_squad_by_group
+        from intl_engine import _build_intl_squad_by_group, intl_size_for
         _my_pos = _my_player_intl_slot(tournament_id, country)
         _quota = dict(INTL_SQUAD_GROUP_QUOTA)
         if _my_pos:
@@ -12481,10 +12569,14 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
         _callup_cands = []
         _callup_roles = []
         _callup_src_tid = None
+        _formation_out = []
         picked = _build_intl_squad_by_group(country, quota_by_group=_quota,
                                             candidates_out=_callup_cands,
                                             role_out=_callup_roles,
-                                            my_side=(_my_pos if _my_pos in ("LB", "RB", "LW", "RW") else None))
+                                            my_side=(_my_pos if _my_pos in ("LB", "RB", "LW", "RW") else None),
+                                            size=intl_size_for(tournament_id),
+                                            formation_out=_formation_out)
+        _formation = _formation_out[0] if _formation_out else None
         # [2026-11-15 신민용 리포트] 내가 뽑힌 대회면 후보 라인(선발 그룹 카드)에도 내 줄을 넣고, 그 카드 순위를
         # 점수순으로 다시 매긴다(표시 전용 — AI 명단·순서는 그대로).
         if _my_pos:
@@ -12531,6 +12623,12 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
             "INSERT OR IGNORE INTO intl_squad(tournament_id, country, player_id, appearances, position) "
             "VALUES (?,?,?,0,?)",
             [(tournament_id, country, r["id"], r.get("position") or "") for r in picked])
+        # [2026-12-25] 22·23명: 명단과 같은 포메이션으로 대회를 치른다(이미 저장된 값은 덮어쓰지 않음).
+        if _formation:
+            from intl_engine import _intl_manager_style
+            conn3.execute("INSERT OR IGNORE INTO intl_formations(tournament_id, country, formation, "
+                          "manager_id) VALUES(?,?,?,?)", (tournament_id, country, _formation,
+                          _intl_manager_style(conn3, tournament_id, country)[0] or 0))
         # [2026-10 신설] 대표팀 후보군 저장(관찰용 — 선발 결과에는 영향 없음).
         _picked_ids = {r["id"] for r in picked}
         if _callup_cands:
@@ -12546,6 +12644,10 @@ def get_or_create_intl_squad(tournament_id, country, avg_ovr, positions):
                 "player_id, score, position) SELECT ?, country, bucket, rank, player_id, score, "
                 "position FROM intl_callup_pool WHERE tournament_id=? AND country=?",
                 (tournament_id, _callup_src_tid, country))
+        # [2026-12-25] 물려받은 후보군에서도 뺀다(부상 대체 소집이 다시 고르지 않게)
+        if _inh_out and _callup_src_tid is not None:
+            conn3.executemany("DELETE FROM intl_callup_pool WHERE tournament_id=? AND country=? AND player_id=?",
+                              [(tournament_id, country, i) for i in _inh_out])
         # [2026-11-15] 선발 그룹별 후보 라인(표시 전용) — 새로 뽑았으면 그때 값, 예선 명단을 물려받았으면
         # 그 예선의 후보 라인을 그대로 물려받는다(후보군 표와 같은 규칙). 표가 없는 구세이브는 건너뛴다.
         try:

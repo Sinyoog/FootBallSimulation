@@ -8,6 +8,10 @@
   · 🧾 재정      : 구단 가격 구성·구단 예산 + 명세서(예전 내 구단 창의 명세서 탭을 옮겨 옴 — 감독·코치 줄 추가)
 [2026-12-22 2단계] 감독·코치 탭의 감독 줄(1군·B군)에 "감독 교체" — ManagerChangeDialog에서 후보(무직 → 신인 → 수석 승격)와
 계약 기간을 고른다. 위약금·부임 규칙은 owner_manager.py. 나머지는 보기 전용.
+[2026-12-26 계약 만료] 올해로 계약이 끝나는 감독이 있으면 감독·코치 탭 맨 위에 재계약 / 이번 시즌까지만을 고르는 칸이 나온다. "이번 시즌까지만"이면
+시즌 중에도 다음 감독을 미리 정한다(ManagerChangeDialog at_end=True — 위약금 없음, 연말 부임).
+[2026-12-26 조건부 계약] 감독을 뽑거나 재계약할 때 리그·컵 조건을 걸 수 있다(_CondRow, RenewCondDialog). 걸린 조건과 45주 판정·해지권은 감독·코치 탭에.
+규칙은 전부 owner_conditions.py. constants.OWNER_CONTRACT_COND_ON을 끄면 이 칸들이 모두 사라진다.
 [2026-12-22 3-1단계] 유스 감독 줄에도 교체 버튼(YouthChangeDialog). 감독 교체 창은 수석코치의 뜻(동행·잔류·감독 희망)과 새 수석을
 같이 보여준다. 후보의 희망 연봉·기간 협상과 가족·은퇴를 앞둔 선수 후보는 owner_talks.py. '유스·B군' 탭은 없앴다 — B군 표는 현황, 유스 감독은 감독·코치 탭. 연봉·계약 규칙은 owner_staff.py.
 탭은 볼 때 만든다 — 창을 열거나 주가 넘어가면 지금 보는 탭만 다시 읽고 나머지는 열 때 읽는다.
@@ -21,6 +25,7 @@ from founding import club_founding as CF
 from club import club_finance as FIN
 from club import club_invest as CI
 from club import club_owner as CO
+from club import owner_conditions as CD
 from club import owner_manager as OM
 from club import owner_records as OR
 from club import owner_staff as OS
@@ -229,6 +234,58 @@ def _hard():
     """어려움 난이도 — OVR·능력을 숨긴다(세계 축구 기록실과 같은 기준)."""
     from game_engine import is_hard_mode
     return is_hard_mode()
+
+
+class _CondRow(QWidget):
+    """[2026-12-26] 계약 조건 고르기 — 리그 하나와 컵 하나까지. 둘 다 걸면 하나만 지켜도 달성(OR)."""
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        h = QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(QLabel("계약 조건"))
+        self.league, self.cup = QComboBox(), QComboBox()
+        for cb in (self.league, self.cup):
+            cb.currentIndexChanged.connect(lambda *_a: self.changed.emit())
+        h.addWidget(self.league)
+        h.addWidget(QLabel("또는"))
+        h.addWidget(self.cup)
+        self.info = _rich("")
+        h.addWidget(self.info, 1)
+        self.ref = None
+
+    def fill(self, ref):
+        """ref: owner_conditions.reference — 없으면(창설 준비 중) 숨긴다. 이미 고른 것은 남긴다."""
+        self.ref = ref
+        self.setVisible(ref is not None)
+        old = self.value()
+        for cb, first, items, key in ((self.league, "리그 조건 없음", CD.league_options(ref) if ref else [], old["league"]),
+                                      (self.cup, "컵 조건 없음", CD.cup_options() if ref else [], old["cup"])):
+            cb.blockSignals(True)
+            cb.clear()
+            cb.addItem(first, None)
+            for v, name in items:
+                cb.addItem(name, v)
+            cb.setCurrentIndex(next((i for i in range(cb.count()) if cb.itemData(i) == key), 0) if key is not None else 0)
+            cb.blockSignals(False)
+
+    def value(self):
+        cup = self.cup.currentData()
+        return {"league": self.league.currentData(), "cup": tuple(cup) if cup else None}
+
+    def show_quote(self, q):
+        """대가·판정 시즌 한 줄. q가 없으면 비운다."""
+        if not q:
+            self.info.setText("<span style='color:#999'>걸지 않으면 조건 없는 계약입니다</span>")
+        elif not q["ok"]:
+            self.info.setText(f"<b style='color:#ff7b7b'>{q['reason']}</b>")
+        else:
+            y = q["judged"]
+            self.info.setText((f"<b style='color:#ff9f7b'>연봉 +{q['mult'] * 100 - 100:.0f}%</b> · " if q["mult"] > 1 else "추가 연봉 없음 · ")
+                              + f"판정 {y[0]}" + (f"~{y[-1]}" if len(y) > 1 else "") + "시즌 · 못 지키면 45~52주에 위약금 없이 해지 가능")
+            self.setToolTip("추가 연봉은 이 감독에게만, 계약이 끝날 때까지 적용됩니다(승격·강등해도 유지).\n컵에 나가지 못한 시즌은 리그 조건으로, "
+                            "리그 조건이 없으면 그 시즌 구단 목표로 판정합니다.")
 
 
 class _HireDialog(QDialog):
@@ -608,19 +665,28 @@ class ManagerChangeDialog(_HireDialog):
     HINT_NEW = " · 하부 경험 7 · 상위 경험 5 · 현직 수석 5 · 신인 3명까지(이 리그 평균에 맞는 사람만)"
     HINT = " · 다른 구단·대표팀 감독은 44~52주에 연락할 수 있습니다(대표팀은 그 나라의 대회가 끝난 뒤). 51~52주에 후보가 가장 많습니다."
 
-    def __init__(self, parent, team_id, team_name):
+    def __init__(self, parent, team_id, team_name, at_end=False):
         self._tid, self._team, self.wish, self._asst_line = int(team_id), team_name, None, ""
-        super().__init__(parent, f"감독 교체 — {team_name}")
+        self._at_end = bool(at_end)              # 시즌 중에 다음 감독만 미리 정한다("이번 시즌까지만"을 고른 감독)
+        super().__init__(parent, f"{'다음 감독 선임' if at_end else '감독 교체'} — {team_name}")
+        if at_end:
+            self.ok_btn.setText("선임하기")
         self.keep = QCheckBox("수석코치 잔류를 허용합니다 (수석 위약금 없음)")
         self.keep.setVisible(False)
         self.keep.toggled.connect(lambda *_a: self._sync(keep_years=True))
         self._lay.insertWidget(1, self.keep)
+        self.cond, self._cq = None, None
+        if CD.on():
+            self.cond = _CondRow(self)
+            self.cond.setVisible(False)
+            self.cond.changed.connect(lambda *_a: self._sync(keep_years=True))
+            self._lay.insertWidget(self._lay.count() - 1, self.cond)
 
     def _talk_key(self):
         return self._tid, "manager"
 
     def _read(self, conn):
-        self.cands = OM.candidates(self._tid, conn)
+        self.cands = OM.candidates(self._tid, conn, late=self._at_end)
         self.notes = OM.family_notes(self._tid, conn, self._clk, self.cands, self._hard)
         self._prep = CF.preparing(self._tid, conn)          # 창설 준비 중
         if self._prep:
@@ -629,14 +695,19 @@ class ManagerChangeDialog(_HireDialog):
         self.sv = OM.severance(self._tid, conn)
         self.sv_end = OM.severance(self._tid, conn, at_end=True)        # 은퇴를 앞둔 선수 — 지금 감독이 시즌을 마친다
         self.wish = OS.assistant_wish(conn, self._tid, self._clk)
-        self.asv = OS.coach_severance(conn, self._tid, "assistant", self._clk)
-        self.asv_end = OS.coach_severance(conn, self._tid, "assistant", end)
+        self.asv = OS.coach_severance(conn, self._tid, "assistant", self._clk, with_manager=True)
+        self.asv_end = OS.coach_severance(conn, self._tid, "assistant", end, with_manager=True)
         self._old = OM._name(conn, self.sv["manager_id"]) if self.sv["manager_id"] else None
+        self._plan = OM.plan_of(conn, self._tid, self.sv["manager_id"], self._clk[0]) if self.sv["manager_id"] else None
         self._asst = OM._name(conn, self.wish["manager_id"]) if self.wish else None
         self.keep.setVisible(bool(self.wish and self.wish["stay"]))
+        if self.cond is not None:
+            self.cond.fill(CD.reference(conn, self._tid))
 
     def _late(self):
-        """고른 후보가 연말에 부임하나(은퇴를 앞둔 선수)."""
+        """고른 후보가 연말에 부임하나(은퇴를 앞둔 선수 · 다음 감독을 미리 정하는 창)."""
+        if self._at_end:
+            return True
         c = self._picked()
         return bool(c and c["source"] == "player")
 
@@ -652,10 +723,10 @@ class ManagerChangeDialog(_HireDialog):
 
     def _cost_text(self, c):
         if c["source"] not in OM.AWAY:
-            return super()._cost_text(c)
-        t, m, comp = c["terms"], c["club"], self._comp()
+            return self._cond_line(c) + super()._cost_text(c)
+        t, m, comp = dict(c["terms"], salary=self._pay(c)), c["club"], self._comp()
         old = self.sv["fee"]
-        return (f"  · {m['team']} 보상금: {_fmt(comp) if comp else '없음 (올해 계약 만료)'}\n"
+        return self._cond_line(c) + (f"  · {m['team']} 보상금: {_fmt(comp) if comp else '없음 (올해 계약 만료)'}\n"
                 f"  · 지금 감독 위약금: {_fmt(old) if old else '없음'}\n"
                 f"  · 지금 수석코치 위약금: {_fmt(self._asst_fee()) if self._asst_fee() else '없음'}\n"
                 f"  · 오늘 내 재산에서 빠지는 돈: {_fmt(self._total_fee())}\n"
@@ -671,13 +742,19 @@ class ManagerChangeDialog(_HireDialog):
         if not self._old:
             out.append(f"지금 감독이 없습니다 · 새 감독은 {when}" + (f" · <b style='color:#ffdd44'>{self._prep['year']}시즌부터 리그 참가</b>"
                                                                   if self._prep else ""))
+        elif s.get("waived"):
+            out.append(f"지금 감독 <b>{self._old}</b> · 계약 ~{s['until']}년 · <b style='color:#6fcf8b'>조건 미달 해지 — 위약금 없음</b> "
+                       f"<span style='color:#999'>(원래 {_fmt(s['waived'])}, 수석코치도 없음)</span> · 새 감독은 {when}")
         elif s["fee"]:
             out += [f"지금 감독 <b>{self._old}</b> · 계약 ~{s['until']}년 · 새 감독은 {when}",
                     f"감독 위약금 {_fmt(s['fee'])} = 연봉 {_fmt(s['salary'])} × ({_fee_parts(s)})"]
+        elif self._at_end:
+            out.append(f"지금 감독 <b>{self._old}</b> · 이번 시즌까지만 맡고 <b style='color:#6fcf8b'>위약금 없이</b> 떠납니다 · 새 감독은 다음 시즌부터 부임")
         else:
             out.append(f"지금 감독 <b>{self._old}</b> · 이번 시즌으로 계약이 끝나 <b style='color:#6fcf8b'>위약금 없음</b> · 새 감독은 {when}"
                        + ("" if self.sv["in_season"] else
-                          "<br><span style='color:#ff8844'>올해 안에 바꾸지 않으면 2년 자동 재계약됩니다.</span>"))
+                          "<br><span style='color:#ff8844'>" + ("다음 감독을 정하지 않으면 감독 시장이 새 감독을 뽑습니다." if self._plan == "leave" else
+                                                                f"올해 안에 바꾸지 않으면 {CO.OWNER_AUTO_RENEW_YEARS}년 자동 재계약됩니다.") + "</span>"))
         w = self.wish
         if not w:
             return out + ["수석코치 공석"]
@@ -690,12 +767,22 @@ class ManagerChangeDialog(_HireDialog):
         c = self._picked()
         if self.sv is not None:
             self.keep.setEnabled(not (c and c["source"] == "assistant"))
+        self._cq = None
+        if self.cond is not None and self.cond.ref is not None:
+            v = self.cond.value()
+            if c and not c["terms"]["broken"] and not CD.empty(v):
+                from database import get_conn
+                self._cq = CD.quote(get_conn(), self._tid, v, c["terms"]["years"], c["terms"]["willing"], c["ease"], c["cand"],
+                                    self._late() or not self.sv["in_season"], self.cond.ref)
+            self.cond.show_quote(self._cq)
         super()._sync(keep_years=keep_years)
+        if self._cq and not self._cq["ok"]:
+            self.ok_btn.setEnabled(False)
 
     def _detail(self, c):
         from database import get_conn
         conn = get_conn()
-        sp = OM.staff_plan(self._tid, c["source"], c["key"], self.keep.isChecked(), conn, self._clk)
+        sp = OM.staff_plan(self._tid, c["source"], c["key"], self.keep.isChecked(), conn, self._clk, self._at_end)
         conn.commit()
         n = sp["new"]
         self._asst_line = (f"수석코치는 {self._asst} 그대로" if sp["keep"] else
@@ -704,9 +791,25 @@ class ManagerChangeDialog(_HireDialog):
         out = super()._detail(c)
         if c["source"] in OM.AWAY:
             out += self._comp_line(c)
+        if self._cq and self._cq["ok"] and self._cq["mult"] > 1:
+            out += f"<br>조건을 받는 대신 연봉 <b style='color:#ff9f7b'>{_fmt(self._pay(c))}</b>"
         return out + f"<br>{self._asst_line}"
 
+    def _pay(self, c):
+        """조건의 대가까지 넣은 연봉."""
+        return int(round(c["terms"]["salary"] * (self._cq["mult"] if self._cq and self._cq["ok"] else 1.0)))
+
+    def _cond_line(self, c):
+        if not (self._cq and self._cq["ok"]):
+            return ""
+        return (f"계약 조건: {CD.text(self.cond.value(), self.cond.ref['league'])}"
+                + (f" · 연봉은 {_fmt(self._pay(c))}으로 오릅니다" if self._cq["mult"] > 1 else "") + "\n")
+
     def _confirm_text(self, c):
+        if self._at_end and self.sv["in_season"]:
+            return (f"{self._team}의 다음 감독으로 {c['name']}({OM.SOURCE_KO[c['source']]})을(를) 정합니다.\n{self._asst_line}"
+                    + f"\n{self._old} 감독은 이번 시즌을 마치고 떠나며, 새 감독은 다음 시즌부터 부임합니다. 정한 뒤에는 바꿀 수 없습니다."
+                    + ("\n이 선수는 이번 시즌 뒤 반드시 은퇴합니다." if c["source"] == "player" else ""))
         return (f"{self._team} 감독을 {c['name']}({OM.SOURCE_KO[c['source']]})(으)로 바꿉니다.\n{self._asst_line}"
                 + (f"\n합의하면 올해 12월까지는 지금 {'구단' if c['source'] == 'club' else '대표팀'}에 남고 다음 해 1주차에 부임하며, 취소하거나 바꿀 수 "
                    "없습니다." if c["source"] in OM.AWAY else
@@ -715,7 +818,52 @@ class ManagerChangeDialog(_HireDialog):
                    if c["source"] == "coach" else "\n새 감독은 다음 시즌부터 부임하며, 정한 뒤에는 바꿀 수 없습니다."))
 
     def _apply(self, c):
-        return OM.change_manager(self._tid, c["source"], c["key"], keep_assistant=self.keep.isChecked())
+        return OM.change_manager(self._tid, c["source"], c["key"], keep_assistant=self.keep.isChecked(), at_end=self._at_end,
+                                 cond=self.cond.value() if self._cq else None)
+
+
+class RenewCondDialog(QDialog):
+    """[2026-12-26] 조건을 걸고 재계약 — 1단계의 재계약(2년)에 조건만 붙인다."""
+
+    def __init__(self, parent, team_id, team_name, name):
+        super().__init__(parent)
+        from database import get_conn
+        self._tid, n = int(team_id), CO.OWNER_AUTO_RENEW_YEARS
+        self.setWindowTitle(f"조건 걸고 재계약 — {team_name}")
+        self.setStyleSheet(_QSS + _COMBO_QSS)
+        self.resize(820, 190)
+        v = QVBoxLayout(self)
+        v.addWidget(_rich(f"<b>{team_name}</b> 감독 <b>{name}</b> · 시즌이 끝나면 {n}년 재계약<br><span style='color:#999'>둘 다 걸면 하나만 지켜도 "
+                          "달성입니다. 계약 마지막 해는 원래 위약금이 없어 판정하지 않습니다.</span>"))
+        self.cond = _CondRow(self)
+        self.cond.fill(CD.reference(get_conn(), self._tid))
+        self.cond.changed.connect(self._sync)
+        v.addWidget(self.cond)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        no = QPushButton("닫기")
+        no.clicked.connect(self.reject)
+        self.ok_btn = QPushButton("재계약하기")
+        self.ok_btn.setObjectName("saveBtn")
+        self.ok_btn.clicked.connect(self._on_ok)
+        row.addWidget(no)
+        row.addWidget(self.ok_btn)
+        v.addLayout(row)
+        self._sync()
+
+    def _sync(self, *_a):
+        from database import get_conn
+        c = self.cond.value()
+        q = None if CD.empty(c) else CD.renew_quote(get_conn(), self._tid, c, self.cond.ref)
+        self.cond.show_quote(q)
+        self.ok_btn.setEnabled(bool(q and q["ok"]))
+
+    def _on_ok(self):
+        r = CD.sign_renew(self._tid, self.cond.value())
+        if not r["ok"]:
+            QMessageBox.information(self, "재계약", r["reason"])
+            return
+        self.accept()
 
 
 # 최근 이적 '구분' 색 — owner_records.transfer_label
@@ -728,7 +876,7 @@ class InvestDialog(QDialog):
     def __init__(self, parent, team_id, team_name):
         super().__init__(parent)
         from database import get_conn
-        self._tid, self.lim = int(team_id), CI.limits(team_id, get_conn())
+        self._tid, self.lim, y = int(team_id), CI.limits(team_id, get_conn()), CO._clock(get_conn())[0]
         self.setWindowTitle(f"이적 투자 — {team_name}")
         self.setStyleSheet(_QSS + _COMBO_QSS + "QRadioButton{color:#e0e0e0;font-size:12px;} QRadioButton:disabled{color:#777777;}"
                            "QSpinBox{background:#2a2a2a;color:#e0e0e0;border:1px solid #444;border-radius:3px;padding:4px 6px;font-size:13px;}")
@@ -758,8 +906,9 @@ class InvestDialog(QDialog):
         v.addLayout(row)
         self.info = _rich()
         v.addWidget(self.info)
-        v.addWidget(_note("※ 연말에 AI 이적이 모두 끝난 뒤 감독이 이 돈으로 약한 자리를 최대 2명까지 보강합니다. 골키퍼는 사지 않고, 선발 평균보다 OVR이 "
-                          "3 넘게 높은 선수도 사지 않습니다.\n※ 못 쓴 돈은 다음 시즌으로 넘어가고, 구단을 팔면 돌려받습니다. 적자를 메우는 데는 쓰이지 않습니다."))
+        v.addWidget(_note(f"※ 언제든 넣을 수 있고, {y}년에 넣은 돈은 {y}년 연말에 {y + 1}년 팀을 맞출 때 씁니다 — AI 이적이 모두 끝난 뒤 감독이 약한 자리를 최대 2명까지 보강합니다. 골키퍼는 사지 않고, 선발 평균보다 OVR이 "
+                          "3 넘게 높은 선수도 사지 않습니다.\n※ 못 쓴 돈은 다음 시즌으로 넘어가고, 구단을 팔면 돌려받습니다. 적자를 메우는 데는 쓰이지 않습니다(44주차 "
+                          "시즌 결산이 적자면 구단 예산·내 재산에서 따로 나가니 남겨 두세요)."))
         v.addStretch(1)
         foot = QHBoxLayout()
         foot.addStretch(1)
@@ -892,6 +1041,10 @@ class OwnerOpsWindow(QDialog):
                                           f"계약 ~{mgr['until']}년" if mgr["until"] else "",
                                           f"연봉 {_fmt(mgr['salary'])}" if mgr["salary"] else "") if x)
             lines.append(f"감독 <b>{mgr['name']}</b>" + (f" ({more})" if more else ""))
+            ends = [x for x in OM.expiring(conn, self._tid) if not x["next"]] if self._tid in CO.owned_team_ids(conn, with_b=False) else []
+            wait = [x["name"] for x in ends if x["choice"] != "renew"]
+            if wait:
+                lines.append(f"<b style='color:#ff8844'>⏳ 올해로 계약이 끝나는 감독: {', '.join(wait)}</b> — 감독·코치 탭에서 정하세요")
         else:
             lines.append("감독 <b style='color:#ff6644'>공석</b>")
         if sq:
@@ -971,6 +1124,9 @@ class OwnerOpsWindow(QDialog):
                  f"💰 {pv['year']}년 감독·코치 연봉 예상 <b style='color:#ff7b7b'>{_fmt(pv['total'])}</b> · 리그가 끝나면 내 재산에서 한 번 "
                  "나갑니다" + (f" ({pv['from_week']}주차부터 계산)" if pv["from_week"] > 1 else ""))
                 + debt))
+        if pv:
+            self._draw_conditions(bl, conn)
+            self._draw_expiring(bl, conn)
         first = rows[0]["team"] if rows else ""
         own = [r for r in rows if r["team"] == first]
         b = [r for r in rows if r["job"] in ("감독", "수석코치") and r["team"] != first]
@@ -982,9 +1138,99 @@ class OwnerOpsWindow(QDialog):
         bl.addWidget(_note("※ 감독과 유스 감독은 언제든 바꿀 수 있습니다. 위약금 = 남은 계약 기간 × 연봉(내 재산에서). 감독은 시즌 중에는 바로, "
                            "시즌이 끝난 뒤에는 다음 시즌부터 부임합니다. 수석코치는 감독과 함께 떠나며, 남기를 원하면 교체할 때 남길 수 있습니다."))
 
+    def _draw_conditions(self, bl, conn):
+        """[2026-12-26 신민용 확정] 걸려 있는 계약 조건과 올해 판정 — 미달이면 45~52주에 위약금 없이 해지하는 버튼. 규칙은 owner_conditions."""
+        rows = CD.overview(conn, self._tid)
+        if not rows:
+            return
+        bl.addWidget(_section("📜 감독 계약 조건"))
+        for x in rows:
+            box = QFrame()
+            box.setObjectName("card")
+            h = QHBoxLayout(box)
+            h.setContentsMargins(10, 6, 10, 6)
+            r = x["result"]
+            if r and r["league_ok"] is None and r["cup_ok"] is None:
+                st = f"<span style='color:#999'>올해는 판정하지 않았습니다 ({r['detail']})</span>"
+            elif r and r["met"]:
+                st = f"<span style='color:#6fcf8b'>올해 달성 ({r['detail']})</span>"
+            elif r:
+                st = (f"<b style='color:#ff8844'>올해 미달</b> <span style='color:#bbb'>({r['detail']})</span>"
+                      + ("<br>52주까지 위약금 없이 해지할 수 있습니다. 그대로 두면 계약이 이어집니다." if x["right"] else ""))
+            elif x["judged"]:
+                st = "<span style='color:#999'>45주에 판정합니다</span>"
+            else:
+                st = "<span style='color:#999'>올해는 판정하지 않습니다(" + (f"{x['first']}시즌부터" if x["first"] > self._year(conn) else "계약 마지막 해") + ")</span>"
+            nx = CD.next_text(conn, x["team_id"], self._year(conn))
+            if nx:
+                st += f"<br><span style='color:#6fcf8b'>다음 감독의 계약 조건: {nx}</span>"
+            h.addWidget(_rich(f"<b>{x['team']}</b> 감독 <b>{x['name']}</b> · 계약 ~{x['until']}년 · <b>{x['text']}</b><br>{st}"), 1)
+            if x["right"]:
+                b = QPushButton("위약금 없이 해지")
+                b.setAutoDefault(False)
+                b.clicked.connect(lambda _=False, y=x: self._open_hire(ManagerChangeDialog(self, y["team_id"], y["team"])))
+                h.addWidget(b)
+            bl.addWidget(box)
+
+    @staticmethod
+    def _year(conn):
+        return OM._now(conn)[0]
+
+    def _draw_expiring(self, bl, conn):
+        """[2026-12-26 신민용 확정] 올해로 계약이 끝나는 감독 — 재계약 / 이번 시즌까지만 / 다음 감독 선임. 규칙은 owner_manager."""
+        rows, n = OM.expiring(conn, self._tid), CO.OWNER_AUTO_RENEW_YEARS
+        if not rows:
+            return
+        bl.addWidget(_section("⏳ 올해로 계약이 끝나는 감독"))
+        for x in rows:
+            box = QFrame()
+            box.setObjectName("card")
+            h = QHBoxLayout(box)
+            h.setContentsMargins(10, 6, 10, 6)
+            who = f"<b>{x['team']}</b> 감독 <b>{x['name']}</b> · "
+            btns = []
+            nx = CD.next_text(conn, x["team_id"], self._year(conn))
+            nx = f"<br><span style='color:#bbb'>계약 조건: {nx}</span>" if nx else ""
+            if x["next"]:
+                text = "<span style='color:#6fcf8b'>다음 감독이 정해졌습니다 — 이번 시즌을 마치고 떠납니다</span>" + nx
+            elif x["choice"] == "renew":
+                text = f"<span style='color:#6fcf8b'>시즌이 끝나면 {n}년 재계약합니다</span>" + nx
+                btns = [("이번 시즌까지만으로 변경", "leave")]
+            elif x["choice"] == "leave":
+                text = ("<span style='color:#ffdd44'>이번 시즌까지만 — 위약금 없이 떠납니다</span><br><span style='color:#999'>다음 감독을 정하지 않으면 "
+                        "감독 시장이 새 감독을 뽑습니다</span>")
+                btns = [("다음 감독 선임", "next"), ("재계약으로 변경", "renew")]
+            else:
+                text = f"<span style='color:#ff8844'>아직 정하지 않았습니다</span><br><span style='color:#999'>그대로 두면 시즌이 끝날 때 {n}년 자동 재계약됩니다</span>"
+                btns = [(f"재계약 ({n}년)", "renew")] + ([("조건 걸고 재계약", "cond")] if CD.on() else []) + [("이번 시즌까지만", "leave")]
+            h.addWidget(_rich(who + text), 1)
+            for name, act in btns:
+                b = QPushButton(name)
+                b.setAutoDefault(False)
+                b.clicked.connect(lambda _=False, a=act, r=x: self._on_expiring(r, a))
+                h.addWidget(b)
+            bl.addWidget(box)
+
+    def _on_expiring(self, x, act):
+        if act == "next":
+            self._open_hire(ManagerChangeDialog(self, x["team_id"], x["team"], at_end=True))
+            return
+        if act == "cond":
+            if RenewCondDialog(self, x["team_id"], x["team"], x["name"]).exec() == QDialog.DialogCode.Accepted.value:
+                self.changed.emit()
+            return
+        r = OM.set_plan(x["team_id"], act)
+        if not r["ok"]:
+            QMessageBox.information(self, "감독 계약", r["reason"])
+            self.refresh()
+            return
+        self.changed.emit()             # 이 창·내 구단 창·메인 상자의 알림을 한 번에 다시 읽는다
+
     def _on_change_manager(self, row):
-        dlg = (YouthChangeDialog(self, row["team_id"], row["seat"], f"{row['team']} {row['job']}") if row.get("seat") else
-               ManagerChangeDialog(self, row["team_id"], row["team"]))
+        self._open_hire(YouthChangeDialog(self, row["team_id"], row["seat"], f"{row['team']} {row['job']}") if row.get("seat") else
+                        ManagerChangeDialog(self, row["team_id"], row["team"]))
+
+    def _open_hire(self, dlg):
         self._close_hire()
         self._hire = dlg
         dlg.open_record.connect(self.open_record)
@@ -1001,8 +1247,7 @@ class OwnerOpsWindow(QDialog):
             self._hire = None
         dlg.deleteLater()
         if code == QDialog.DialogCode.Accepted.value:
-            self.refresh()
-            self.changed.emit()
+            self.changed.emit()     # [2026-12-25] 화면 갱신은 받는 쪽(내 구단 창 → 이 창)이 한 번만 한다
 
     # ── 선수단(보기 전용) ─────────────────────────────────────────────
     def _build_squad(self):
@@ -1208,8 +1453,7 @@ class OwnerOpsWindow(QDialog):
     def _on_invest(self):
         dlg = InvestDialog(self, self._tid, self.name_lbl.text())
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.refresh()
-            self.changed.emit()
+            self.changed.emit()     # [2026-12-25] 화면 갱신은 받는 쪽(내 구단 창 → 이 창)이 한 번만 한다
 
     def _draw_signings(self, bl, conn):
         """투자로 산 선수 — 한 번이라도 있으면."""

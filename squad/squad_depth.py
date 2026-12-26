@@ -167,7 +167,7 @@ def repair(c, year, mid=False, new_only=False):
     from squad import team_plan as TP
     from youth import virtual_youth as VY
     from constants import get_country_league_grade, COUNTRY_LEAGUE_OVR_OVERRIDE
-    from database import get_foreign_quota_range, is_roster_foreign
+    from database import get_foreign_quota_range, is_roster_foreign, my_roster_foreign_team
     from economy import estimate_transfer_fee
     STATS.clear()
     skip = set(MS.get_military_team_ids(c)) | set(VY.vids(c)) | set(TP.user_team_ids())
@@ -194,10 +194,13 @@ def repair(c, year, mid=False, new_only=False):
     if mine:
         P[-1] = {"pos": me[1], "sub": None, "ovr": 99, "age": 25, "fix": True, "moved": True, "nat": T[mine]["cn"], "cend": 0, "name": ""}
         R[mine][-1] = accepts(me[1])
+    # [2026-12-26 버그수정, 신민용 확정] 내 선수도 외국인 한 자리로 센다(다른 쿼터 경로와 같은 기준). 빠져 있어서 내가 외국인인
+    # 팀이 시즌말 정리로 상한을 맞춘 뒤 여기서 외국인을 한 명 더 받아 새 시즌에도 상한 +1이 됐다.
+    _my_f = my_roster_foreign_team(c)
     Q = {}
     for t, m in T.items():
         m["qhi"] = get_foreign_quota_range(m["cn"], m["cont"], tier=m["tier"])[1]
-        m["fct"] = sum(1 for i in R[t] if i > 0 and is_roster_foreign(P[i]["nat"], m["cn"]))
+        m["fct"] = sum(1 for i in R[t] if i > 0 and is_roster_foreign(P[i]["nat"], m["cn"])) + (1 if t == _my_f else 0)
         Q[t] = solve(R[t], demand(m["f"]))
     STATS["before"] = sum(1 for t in T if Q[t][0])
     STATS["before_cells"] = sum(len(Q[t][0]) for t in T)

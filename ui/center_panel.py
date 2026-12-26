@@ -6,9 +6,9 @@ import json
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QComboBox, QFrame, QMessageBox,
-    QGraphicsDropShadowEffect, QMenu, QProgressBar, QGridLayout
+    QGraphicsDropShadowEffect, QMenu, QProgressBar, QGridLayout, QSizePolicy
 )
-from PyQt6.QtCore import Qt, QTimer, QPropertyAnimation, QEasingCurve, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QEvent, QTimer, QPropertyAnimation, QEasingCurve, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QAction
 
 from game_engine import (
@@ -272,9 +272,10 @@ class _ProcessingOverlay(QWidget):
         self._sub_label.setText(f"{done} / {total}{unit}")
         self._reposition_and_show()
 
-TRAIN_OPTS_KO = ["고강도","중강도","강점훈련","약점훈련","저강도","휴식","유스 경기"]
+TRAIN_OPTS_KO = ["고강도","중강도","강점훈련","약점훈련","저강도","포지션 훈련","휴식","유스 경기"]
 TRAIN_MAP_KO  = {"고강도":"고강도","중강도":"중강도",
                   "강점훈련":"강점훈련","약점훈련":"약점훈련","저강도":"저강도","휴식":"휴식",
+                  "포지션 훈련":"포지션훈련",      # [2026-12-25] 익힐 자리 숙련도(subpos/my_subpos.py)
                   "유스 경기":"유스경기"}
 # [2026-12-07 MYG, 신민용 확정] 유스 경기 — 가상 유스 소속 중, 시즌(전·후반기) 주에만, 7일 묶음에 1번,
 # 그 묶음에 실제 경기(국대·올림픽 포함)가 하나라도 있으면 불가, 다음 날은 강제 휴식. 부상·복무 중 불가.
@@ -355,6 +356,8 @@ _MIL_DUTY_STYLE = {
 }
 # [일 단위 전환] 진행 묶음 크기 = 7일(1주). 기존엔 4주(월 단위) 묶음이었다.
 DAY_BUNDLE_SIZE = 7
+# [2026-12-25] 주간 일정 카드가 처음부터 비워 두는 글자 줄 수(대회명·단계·상대가 이 줄 수 안이면 칸 높이가 안 변한다)
+SCHED_RESERVE_LINES = 4
 
 CENTER_STYLE = """
 QWidget { background-color: #1e1e1e; color: #cccccc; font-size: 12px; }
@@ -519,6 +522,9 @@ class CenterPanel(QWidget):
         # 창도 추가해달라"] 몇 년을 반복할지 — 메뉴의 "1년 넘기기"는 1,
         # "원하는 연도 입력"으로 고르면 그 값(예: 10)이 들어간다.
         self._year_target_years = 1
+        # [2026-12-25 신설, 신민용 요청: "정확한 날짜 — 1년 50주차처럼 세부적으로"] 0이 아니면 '정확한 날짜' 모드의 총 진행 주 수
+        # (52×년 + 주). 0이면 예전 그대로 _year_target_years년.
+        self._year_exact_weeks = 0
         self._restoring    = False   # 복원 중 콤보 시그널이 저장을 되부르는 것 방지
         # [2026-07 추가] 경기 전날 강제휴식이 원래 선택을 덮어쓴 뒤, 그 경기가
         # 없어졌을 때(일정 재생성 등) 원래 선택으로 되돌리기 위한 저장소.
@@ -661,6 +667,13 @@ class CenterPanel(QWidget):
             ymb.hide()
             self.week_ym_btns.append(ymb)
 
+            # [2026-12-25] 남는 높이는 경기 카드(ml)가 다 받는다 — 요일·스트레스 줄은 제 높이 그대로.
+            for _lb in (wl, hl):
+                _lb.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+            _mp = QSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+            _mp.setHeightForWidth(True)          # 줄바꿈 라벨: 폭에 따라 필요한 높이를 계속 계산하게
+            ml.setSizePolicy(_mp)
+
             fl.addWidget(wl); fl.addWidget(cb); fl.addWidget(ml); fl.addWidget(hl); fl.addWidget(ymb)
 
             # "진행할 날" 강조용 형광 발광 효과 (평소엔 꺼둠)
@@ -686,6 +699,7 @@ class CenterPanel(QWidget):
             sched_row.addWidget(f, 1)
 
         self.lay.addLayout(sched_row)
+        self._sched_row = sched_row
 
         # 진행 버튼 + 모드 토글
         adv_row = QHBoxLayout(); adv_row.setSpacing(8)
@@ -829,11 +843,13 @@ class CenterPanel(QWidget):
         # 거절했을 때만 켜진다(그 오퍼 1건에 1번, 같은 오퍼 창 안). 누르면 구단이 그 오퍼를 다시 판정한다
         # (game_engine.request_transfer — 감독 관계 −25, 최소 요구액 비핵심 ×0.95 / 핵심 ×0.98).
         self.btn_transfer_req = QPushButton("📣 이적 요청"); self.btn_transfer_req.setObjectName("actBtn")
+        # [2026-12-25 신설, 신민용 확정] 내 포지션 — 익힐 자리·숙련도·부포 교체·기용 희망(ui/my_position_window.py)
+        self.btn_position = QPushButton("🎯 포지션"); self.btn_position.setObjectName("actBtn")
         self.btn_standing = QPushButton("📊 순위표");       self.btn_standing.setObjectName("actBtn")
         self.btn_schedule = QPushButton("📅 경기일정");     self.btn_schedule.setObjectName("actBtn")
         # [2026-12 신설, 신민용 요청] 우리팀 — 선수단 이번 시즌 리그 기록(출전·골·어시·선방률)
         self.btn_my_team = QPushButton("👥 우리팀");        self.btn_my_team.setObjectName("actBtn")
-        for b in [self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_standing, self.btn_schedule,
+        for b in [self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_position, self.btn_standing, self.btn_schedule,
                   self.btn_my_team]:
             row1.addWidget(b)
         self.lay.addLayout(row1)
@@ -899,6 +915,7 @@ class CenterPanel(QWidget):
         self.btn_join.clicked.connect(self._do_join)
         self.btn_loan.clicked.connect(self._do_loan)
         self.btn_transfer_req.clicked.connect(self._do_transfer_request)
+        self.btn_position.clicked.connect(self._do_position)
         self.btn_standing.clicked.connect(self._do_standings)
         self.btn_schedule.clicked.connect(self._do_schedule)
         self.btn_my_team.clicked.connect(self._do_my_team)
@@ -912,6 +929,66 @@ class CenterPanel(QWidget):
         self.btn_pro_retire.clicked.connect(self._do_pro_retire)
         self.btn_world.clicked.connect(self._do_world_browser)
         self.btn_game_mode.clicked.connect(self._do_game_mode)
+
+    # ── 높이 고정(일정 칸 글자가 늘어도 아래 상자가 안 눌리게) ──────────
+
+    def _sync_box_heights(self):
+        """[2026-12-25 신설, 신민용 요청: "위에 글자가 늘어나면 아래가 잘린다 — 상자 형태는 유지한 채 아래로
+        내려가거나, 처음부터 3~4줄을 대비해 일정 칸을 늘려라"] 둘 다 한다.
+          1) 일정 7칸은 카드 글자 SCHED_RESERVE_LINES줄 높이를 처음부터 비워 둔다.
+          2) 그보다 길어지거나 '다음 일정' 안내 줄이 생기면, 포메이션이 줄어드는 대신 제 높이를 지키고 아래로
+             밀린다(모자란 만큼 세로 스크롤). 포메이션 높이 = 보이는 화면 높이 − 평소 위쪽 높이."""
+        ml = self.week_frames[0].findChild(QLabel, "matchLabel")
+        wl = self.week_frames[0].findChild(QLabel, "weekTitle")
+        hl = self.week_hints[0]
+        for w in (ml, wl, hl):
+            w.ensurePolished()
+        fl = self.week_frames[0].layout()
+        m = fl.contentsMargins()
+        reserve = (m.top() + m.bottom() + 2 * fl.spacing()
+                   + wl.fontMetrics().height() + hl.fontMetrics().height()
+                   + ml.fontMetrics().lineSpacing() * SCHED_RESERVE_LINES + 14)    # 카드 안쪽 여백 8 + 아이콘(이모지) 줄이 글자 줄보다 높은 만큼 6
+        for f in self.week_frames:
+            if f.minimumHeight() != reserve:
+                f.setMinimumHeight(reserve)
+
+        vp = self.parentWidget()
+        if vp is None or not self.isVisible():
+            return
+        m = self.lay.contentsMargins()
+        base = m.top() + m.bottom()
+        for i in range(self.lay.count()):
+            it = self.lay.itemAt(i)
+            w = it.widget()
+            if w is self.formation or w is self.lbl_next_intl or w is self.lbl_next_po:
+                continue                         # 안내 줄은 생겼다 없어졌다 하므로 평소 높이에서 뺀다
+            if it.layout() is self._sched_row:
+                h = reserve
+            elif w is self.lbl_no_match:
+                h = w.sizeHint().height()        # 경기 없는 주 기준(숨겨져 있어도 센다)
+            elif it.isEmpty():
+                continue
+            elif w is not None and w.hasHeightForWidth():
+                h = w.heightForWidth(w.width())
+            else:
+                h = it.sizeHint().height()
+            base += h + self.lay.spacing()
+        need = max(self.formation.minimumSizeHint().height(), vp.height() - base)
+        if self.formation.minimumHeight() != need:
+            self.formation.setMinimumHeight(need)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        vp = self.parentWidget()                 # 스크롤 영역의 보이는 부분 — 창 크기가 바뀌면 다시 맞춘다
+        if vp is not None and getattr(self, "_height_vp", None) is not vp:
+            self._height_vp = vp
+            vp.installEventFilter(self)
+        self._sync_box_heights()
+
+    def eventFilter(self, obj, ev):
+        if ev.type() == QEvent.Type.Resize and obj is getattr(self, "_height_vp", None):
+            self._sync_box_heights()
+        return super().eventFilter(obj, ev)
 
     # ── 갱신 ─────────────────────────────────────
 
@@ -1087,6 +1164,7 @@ class CenterPanel(QWidget):
             self._year_weeks_done  = 0
             self._year_weeks_total = 0
             self._year_target_years = 1
+            self._year_exact_weeks = 0
             self.btn_mode.setText("📅 1주")
             self.adv_btn.setText("▶▶  이번 주 진행")
             show_toast(self, "⚠  입단으로 1년 넘기기가 해제되어 1주씩 모드로 전환합니다",
@@ -1127,10 +1205,9 @@ class CenterPanel(QWidget):
             # _set_mode_year/_pause_year_mode가 이미 "N년 넘기기 (이어하기)"
             # 형태로 맞춰뒀다 — 여기서 "이번 주 진행"으로 되돌리면 안 된다.
             # 날짜 표시줄만 갱신하고 버튼 텍스트는 건드리지 않는다.
-            _yrs = getattr(self, "_year_target_years", 1)
             self.lbl_phase.setText(
                 f"{phase}  |  {season}시즌  "
-                f"{day_to_full_date_str(year, day)} ({week}주차)  (🗓 {_yrs}년 넘기기 모드)")
+                f"{day_to_full_date_str(year, day)} ({week}주차)  (🗓 {self._year_span_label()} 넘기기 모드)")
         else:
             self.lbl_phase.setText(
                 f"{phase}  |  {season}시즌  "
@@ -1717,6 +1794,11 @@ class CenterPanel(QWidget):
             self.btn_transfer_req.setText(transfer_button_label(p))
         except Exception as _tre:
             print("이적 요청 버튼 갱신 오류:", _tre)
+        try:
+            from ui.my_position_window import position_button_label
+            self.btn_position.setText(position_button_label())
+        except Exception as _pbe:
+            print("포지션 버튼 갱신 오류:", _pbe)
 
         # [오퍼 토글] 시즌 구간과 무관하게 언제든 켜고 끌 수 있다.
         #   [2026-11-21] 이적 요청 재설계로 "이적 요청 중이면 OFF여도 오퍼가 옴" 예외는 폐기.
@@ -1826,7 +1908,7 @@ class CenterPanel(QWidget):
             self.btn_pro_retire.setEnabled(False)
             self.btn_pro_retire.setText("🚪 은퇴함")
             self.btn_pro_retire.setToolTip(f"{p.get('pro_retired_year')}년에 프로 선수 생활을 마쳤습니다(되돌릴 수 없음).")
-            for _b in (self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_agent, self.btn_offer_toggle,
+            for _b in (self.btn_join, self.btn_loan, self.btn_transfer_req, self.btn_position, self.btn_agent, self.btn_offer_toggle,
                        self.btn_sale_push_toggle, self.btn_loan_push_toggle, self.btn_nat_auto_decline,
                        self.btn_nat_retire):
                 _b.setEnabled(False)
@@ -1870,6 +1952,7 @@ class CenterPanel(QWidget):
                 year=p.get("current_year"))
 
         self._update_preview()
+        self._sync_box_heights()      # [2026-12-25] 일정 칸·포메이션 높이
 
     def _get_formation_context_options(self, week, p):
         """이번 주 내가 걸쳐 있는 모든 대회를 [(label, context), ...]로
@@ -2303,6 +2386,10 @@ class CenterPanel(QWidget):
         menu.addSeparator()
         menu.addAction(act_year)
         menu.addAction(act_custom)
+        # [2026-12-25 신설, 신민용 요청] 정확한 날짜 — 년 + 주 단위로 넘기기(도착 시점을 입력창에서 미리 보여준다). 가드는 위 둘과 같다.
+        act_exact = QAction("🎯 정확한 날짜... (팀 없을 때만)", self)
+        act_exact.setEnabled(not has_team)
+        menu.addAction(act_exact)
 
         act_day.triggered.connect(self._set_mode_day)
         act_week.triggered.connect(self._set_mode_week)
@@ -2319,6 +2406,7 @@ class CenterPanel(QWidget):
         # 그 bool을 버리고 years=1을 명시적으로 넘기도록 수정.
         act_year.triggered.connect(lambda _checked=False: self._set_mode_year(years=1))
         act_custom.triggered.connect(self._prompt_custom_years)
+        act_exact.triggered.connect(lambda _checked=False: self._prompt_exact_date())
 
         # [2026-08] 커서 위치가 아니라 버튼 바로 아래에 뜨도록 — 다른 앱
         # 메뉴/콤보박스와 동일한 위치 관례를 따른다(임의 커서 위치보다
@@ -2333,6 +2421,7 @@ class CenterPanel(QWidget):
         self._year_weeks_done  = 0
         self._year_weeks_total = 0
         self._year_target_years = 1
+        self._year_exact_weeks = 0
         self._step_mode = True
         self.btn_mode.setText("📆 하루씩")
         self.adv_btn.setText("▶▶  이번 주 진행")
@@ -2348,6 +2437,7 @@ class CenterPanel(QWidget):
         self._year_weeks_done  = 0
         self._year_weeks_total = 0
         self._year_target_years = 1
+        self._year_exact_weeks = 0
         self._step_mode    = False
         self._locked_sched = None
         self._step_idx     = 0
@@ -2411,6 +2501,109 @@ class CenterPanel(QWidget):
         if _yr_result == QDialog.DialogCode.Accepted:
             self._set_mode_year(years=spin.value())
 
+    # ── 정확한 날짜(년 + 주) 넘기기 ── [2026-12-25 신설, 신민용 요청]
+    def _year_span_label(self):
+        """넘기기 길이 문구 — "3년" / 정확한 날짜 모드는 "1년 50주"."""
+        n = self._year_exact_weeks
+        if not n:
+            return f"{getattr(self, '_year_target_years', 1) or 1}년"
+        return " ".join(t for t in (f"{n // 52}년" if n >= 52 else "", f"{n % 52}주" if n % 52 else "") if t)
+
+    @staticmethod
+    def _date_after_weeks(year, week, n):
+        """year년 week주차 시작에서 n주가 지난 시점 → (연도, 주차). 1년 = 52주(시즌 전환은 52주차 끝)."""
+        k = int(week) - 1 + int(n)
+        return int(year) + k // 52, k % 52 + 1
+
+    def _prompt_exact_date(self):
+        """'정확한 날짜' 입력창 — 년·주를 넣으면 도착 시점(연도·주차·날짜·나이)을 바로 보여준다.
+        뜻: 지금부터 그만큼 '지난 뒤'. 1주차에 1년 50주 → 내년 50주차까지 지나고 51주차가 시작되는 시점."""
+        p, st = get_player(), get_state()
+        if not p or not st:
+            return
+        if p.get("current_team_id"):
+            show_toast(self, "⚠  팀이 있으면 정확한 날짜 넘기기를 쓸 수 없습니다", "#cc6600", 1600)
+            return
+        from PyQt6.QtWidgets import QDialog, QSpinBox
+        from constants import week_to_day, day_to_full_date_str
+        year, week, age = st["current_year"], st["current_week"], p.get("age", 0)
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("🎯 정확한 날짜")
+        dlg.setMinimumWidth(360)
+        dlg.setStyleSheet(_DIALOG_STYLE)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(12)
+        hdr = QLabel("🎯 지금부터 얼마나 진행할까요?"); hdr.setObjectName("dlgHeader")
+        lay.addWidget(hdr)
+
+        prev = self._year_exact_weeks or 52
+        spin_y = QSpinBox(); spin_y.setObjectName("dlgSpin"); spin_y.setRange(0, 99); spin_y.setSuffix("년")
+        spin_w = QSpinBox(); spin_w.setObjectName("dlgSpin"); spin_w.setRange(0, 52); spin_w.setSuffix("주")
+        spin_y.setValue(prev // 52); spin_w.setValue(prev % 52)
+        row = QHBoxLayout(); row.setSpacing(8)
+        row.addWidget(spin_y, 1); row.addWidget(spin_w, 1)
+        lay.addLayout(row)
+
+        now_lbl = QLabel(f"현재:  {year}년 {week}주차 ({day_to_full_date_str(year, week_to_day(week))}) · {age}세")
+        now_lbl.setStyleSheet("color:#999999;")
+        lay.addWidget(now_lbl)
+        to_lbl = QLabel(""); to_lbl.setWordWrap(True)
+        to_lbl.setMinimumHeight(to_lbl.fontMetrics().lineSpacing() * 3 + 16)
+        to_lbl.setStyleSheet("color:#ffdd88;font-weight:bold;background:#252525;border-radius:4px;padding:6px 8px;")
+        lay.addWidget(to_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_cancel = QPushButton("취소"); btn_cancel.setAutoDefault(False)
+        btn_ok = QPushButton("확인"); btn_ok.setObjectName("dlgOk")
+        btn_ok.setDefault(True); btn_ok.setAutoDefault(True)      # Enter = 확인
+        btn_row.addWidget(btn_cancel); btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+        def _preview(*_a):
+            n = spin_y.value() * 52 + spin_w.value()
+            btn_ok.setEnabled(n > 0)
+            if n <= 0:
+                to_lbl.setText("1주 이상 입력하세요")
+                return
+            ty, tw = self._date_after_weeks(year, week, n)
+            to_lbl.setText(f"도착:  {ty}년 {tw}주차 시작\n"
+                           f"{day_to_full_date_str(ty, week_to_day(tw))} · {age + ty - year}세 · 총 {n}주 진행")
+
+        spin_y.valueChanged.connect(_preview)
+        spin_w.valueChanged.connect(_preview)
+        _preview()
+        btn_cancel.clicked.connect(dlg.reject)
+        btn_ok.clicked.connect(dlg.accept)
+        spin_y.setFocus(); spin_y.selectAll()
+        ok = dlg.exec() == QDialog.DialogCode.Accepted
+        n = spin_y.value() * 52 + spin_w.value()
+        dlg.deleteLater()
+        if ok and n > 0:
+            self._set_mode_exact(n)
+
+    def _set_mode_exact(self, weeks):
+        """정확한 날짜 모드 선택 — '1년 넘기기'와 같은 반복 진행(_advance_year_start)을 쓰고 총 주 수만 다르다.
+        실제 진행은 진행 버튼을 눌러야 시작된다. 입력창이 '지금부터'로 보여줬으므로 중단해 둔 넘기기는 버리고 새로 센다."""
+        p, st = get_player(), get_state()
+        if not p or not st or p.get("current_team_id"):
+            return
+        self._year_mode    = True
+        self._step_mode    = False
+        self._locked_sched = None
+        self._step_idx     = 0
+        self._year_paused      = False
+        self._year_pattern     = None
+        self._year_weeks_done  = 0
+        self._year_weeks_total = 0
+        self._year_exact_weeks = int(weeks)
+        ty, tw = self._date_after_weeks(st["current_year"], st["current_week"], weeks)
+        self.btn_mode.setText(f"🎯 {self._year_span_label()}")
+        self.adv_btn.setText(f"▶▶  {ty}년 {tw}주차로 넘기기 (지금 일정 반복)")
+        show_toast(self, f"🎯 {ty}년 {tw}주차까지 {weeks}주  —  진행 버튼을 누르면 지금 짜둔 일정이 반복됩니다",
+                   "#664400", 2200)
+        self.refresh()
+
     def _set_mode_year(self, years=1):
         """[2026-08 신설] 1년(또는 원하는 연도) 넘기기 모드 선택. 지금
         화면에 짜여 있는 7일 패턴을 그대로 52×years주 반복할 준비만 여기서
@@ -2431,6 +2624,12 @@ class CenterPanel(QWidget):
         self._locked_sched = None
         self._step_idx     = 0
         self._year_target_years = years
+        if self._year_exact_weeks:               # 정확한 날짜 모드에서 바꿔 옴 — 그쪽의 중단된 진행은 이어받지 않는다
+            self._year_exact_weeks = 0
+            self._year_paused      = False
+            self._year_pattern     = None
+            self._year_weeks_done  = 0
+            self._year_weeks_total = 0
         label = f"🗓 {years}년"
         self.btn_mode.setText(label)
         if self._year_paused and self._year_weeks_total:
@@ -2834,8 +3033,9 @@ class CenterPanel(QWidget):
             return None
 
         in_zone  = _which_zone(new_week)
-        # zone 판정: 묶음 완료면 한 달 전, 진행 중이면 직전 주 기준
-        prev_week = (new_week - 4) if bundle_done else (new_week - 1)
+        # [2026-12-25 버그수정, 신민용 리포트: "25주차 오퍼를 닫았는데 26·27주차에 똑같은 게 또 온다"] 직전 주와 비교한다. 예전엔 한 번에
+        # 4주씩 진행하던 때의 값(new_week - 4)이 남아 있어, 1주 진행에서는 26주·46~48주도 "새 구간"으로 보고 같은 오퍼 창을 매주 다시 띄웠다.
+        prev_week = new_week - 1
         if prev_week < 1:
             prev_week += 52
         prev_zone = _which_zone(prev_week)
@@ -3126,7 +3326,8 @@ class CenterPanel(QWidget):
             # [2026-08 신설] 1년 고정 대신 사용자가 고른 연도 수(N)만큼
             # 52주씩 반복 — 메뉴에서 "1년 넘기기"를 골랐으면 N=1(기존과
             # 동일 동작), "원하는 연도 입력"을 골랐으면 그 값.
-            self._year_weeks_total = 52 * max(1, getattr(self, "_year_target_years", 1) or 1)
+            # [2026-12-25] '정확한 날짜'로 골랐으면 그 주 수 그대로.
+            self._year_weeks_total = self._year_exact_weeks or 52 * max(1, getattr(self, "_year_target_years", 1) or 1)
             self._year_weeks_done  = 0
 
         # 올해 남은 기간 동안 입단 강제/자동 오퍼를 막는다 — "모든 오퍼
@@ -3151,10 +3352,10 @@ class CenterPanel(QWidget):
         if self._pt_begin(_st_pt.get("current_week") or 1, _st_pt.get("current_year") or 0,
                           self._year_weeks_total - self._year_weeks_done, _pl_pt):
             self._pt_first = self._year_weeks_done          # 이어하기면 0이 아니다
-            self._proc_overlay.show_timed(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._pt_meter,
+            self._proc_overlay.show_timed(f"🗓 {self._year_span_label()} 진행 중...", self._pt_meter,
                                           f"{self._year_weeks_done} / {self._year_weeks_total}주")
         else:
-            self._proc_overlay.show_progress(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._year_weeks_done, self._year_weeks_total)
+            self._proc_overlay.show_progress(f"🗓 {self._year_span_label()} 진행 중...", self._year_weeks_done, self._year_weeks_total)
 
         self._advance_year_step()
 
@@ -3199,7 +3400,7 @@ class CenterPanel(QWidget):
                 _pt_call(self._pt_meter, "commit")
             self._proc_overlay.set_note(self._proc_overlay._label.text(), f"{self._year_weeks_done} / {self._year_weeks_total}주")
         elif self._proc_overlay is not None:
-            self._proc_overlay.show_progress(f"🗓 {getattr(self, '_year_target_years', 1) or 1}년 진행 중...", self._year_weeks_done, self._year_weeks_total)
+            self._proc_overlay.show_progress(f"🗓 {self._year_span_label()} 진행 중...", self._year_weeks_done, self._year_weeks_total)
 
         # ── 중단 조건 확인 ──
         p2 = get_player()
@@ -3244,15 +3445,19 @@ class CenterPanel(QWidget):
                        "#006622", 2000)
 
         if self._year_weeks_done >= self._year_weeks_total:
-            self._finalize_year_mode(refresh=True, revert_mode=False)
+            # [2026-12-25] 정확한 날짜는 '그 시점에 도착'이 목적이라 끝나면 1주씩으로 돌아간다(한 번 더 눌러 또 넘어가지 않게).
+            _exact = bool(self._year_exact_weeks)
+            self._finalize_year_mode(refresh=True, revert_mode=_exact)
             if _terr:
                 self._show_offseason_error(_terr)
-            show_toast(self, "🗓 연도 넘기기 완료!", "#006622", 2000)
+            show_toast(self, f"🎯 {st2.get('current_year')}년 {new_week}주차 도착!" if _exact and st2
+                       else "🗓 연도 넘기기 완료!", "#006622", 2000)
             # [2026-12-04 유스 흐름 A] 넘기기가 프리시즌 1주차에서 끝났고 유스 소속이면 그 주의 자동 오퍼 창을 띄운다.
             # [2026-12-11 버그수정, 신민용 리포트: "1년씩 돌리면 유스팀 1주차에 오퍼가 안 뜬다"] "이번 구간 자동 오퍼를 이미 띄움"
             # 표시(_auto_offer_shown)는 1주씩·하루씩 진행(_on_advance_finished)에서만 새 구간 진입 때 풀렸다 — 1년 넘기기는 이 표시를
             # 그대로 들고 52주를 지나, 작년 1주차에 유스 오퍼 창을 한 번 봤으면 올해 1주차 창이 "이미 띄움"으로 건너뛰어졌다(입대 카드만).
-            # 1년 넘기기는 언제나 52주 단위라 끝난 주는 늘 새 구간 — 여기서 푼다.
+            # 1년 넘기기는 언제나 52주 단위라 끝난 주는 늘 새 구간 — 여기서 푼다. (정확한 날짜로 시즌 중간에 끝나도 유스 창은
+            # 프리시즌 1주차가 아니면 _show_youth_offer가 스스로 안 띄운다.)
             self._auto_offer_shown = False
             self._show_youth_offer(new_week)
             # [2026-08 변경] 새해 국적 강제확정이 걸려 있어도 팝업으로
@@ -3283,7 +3488,7 @@ class CenterPanel(QWidget):
         self._pause_year_mode(refresh=False)
         QMessageBox.critical(
             self, "진행 중 오류",
-            f"1년 넘기기 진행 중 오류가 발생했습니다 "
+            f"{self._year_span_label()} 넘기기 진행 중 오류가 발생했습니다 "
             f"({self._year_weeks_done}/{self._year_weeks_total}주까지 완료):\n{msg}\n\n"
             "진행 버튼을 다시 누르면 이어서 시도합니다.")
 
@@ -3299,9 +3504,8 @@ class CenterPanel(QWidget):
             self._hide_processing_overlay()
         self._year_active = False
         self._year_paused = True
-        _yrs = getattr(self, "_year_target_years", 1) or 1
         self.adv_btn.setText(
-            f"▶▶  {_yrs}년 넘기기 이어하기 ({self._year_weeks_done}/{self._year_weeks_total}주)")
+            f"▶▶  {self._year_span_label()} 넘기기 이어하기 ({self._year_weeks_done}/{self._year_weeks_total}주)")
         self.adv_btn.setEnabled(True)
         self.btn_mode.setEnabled(True)
         if self.main_win:
@@ -3336,12 +3540,13 @@ class CenterPanel(QWidget):
         if revert_mode:
             self._year_mode = False
             self._year_target_years = 1
+            self._year_exact_weeks = 0
             self.btn_mode.setText("📅 1주씩")
             self.adv_btn.setText("▶▶  이번 주 진행")
         else:
             # 모드 유지 — "1년 넘기기" 선택 상태 그대로, 바로 다음 1년을
             # 다시 시작할 수 있는 문구로 되돌린다(진행률 문구만 초기화).
-            self.adv_btn.setText("▶▶  1년 넘기기 (지금 일정 반복)")
+            self.adv_btn.setText(f"▶▶  {self._year_span_label()} 넘기기 (지금 일정 반복)")
         self.adv_btn.setEnabled(True)
         self.btn_mode.setEnabled(True)
         if self.main_win:
@@ -4221,6 +4426,15 @@ class CenterPanel(QWidget):
         if self.main_win:
             self.main_win.refresh_all()
 
+    def _do_position(self):
+        """[2026-12-25 신설] 내 포지션 창 — 익힐 자리·숙련도·기용 희망. 규칙은 엔진(subpos/my_subpos.py) 그대로."""
+        from ui.my_position_window import MyPositionDialog
+        dlg = MyPositionDialog(self, _DIALOG_STYLE)
+        dlg.exec()
+        dlg.deleteLater()
+        if self.main_win:
+            self.main_win.refresh_all()
+
     def _do_loan(self):
         """[2026-10 신설] 임대 버튼 — 임대 희망 제출, 구단 제안·오퍼·예약 상태 확인."""
         from ui.loan_window import LoanDialog
@@ -5032,7 +5246,9 @@ class CenterPanel(QWidget):
         from game_engine import load_pending_offer_state
         p = get_player()
         if not p or not p.get("current_team_id"): return
-        if self._auto_offer_shown:
+        # [2026-12-25] 이미 봤는지는 세이브에도 남는다(offer_window_seen) — 하루씩 진행하거나 껐다 켜도 같은 이적 시장엔 한 번만.
+        from game_engine import offer_window_seen
+        if self._auto_offer_shown or offer_window_seen():
             self._show_military_only()   # [2026-10] 오퍼 창은 이미 봤어도 1·52주 입대 카드는 뜬다
             return
         # [2026-11-01 신민용 승인 — 프리시즌 오퍼 1주차 제한] 무소속으로 입단한 이적 기간엔 다른 팀 오퍼를 띄우지 않는다(입대 카드는 그대로).
@@ -5085,6 +5301,8 @@ class CenterPanel(QWidget):
                 _hv = pick_high_value_sale(offers)
                 if _hv is not None and self._show_high_value_sale(_hv):
                     self._auto_offer_shown = True
+                    from game_engine import mark_offer_window_seen
+                    mark_offer_window_seen()
                     self._show_military_only()
                     if self.main_win:
                         self.main_win.refresh_all()
@@ -5102,6 +5320,10 @@ class CenterPanel(QWidget):
         self._on_auto_offer_done(dlg)
 
     def _on_auto_offer_done(self, dlg):
+        # [2026-12-25] 고르지 않은 구단은 거절당한 것 — 한동안 관심이 줄어 다음 창에 같은 팀이 또 줄줄이 뜨지 않게(constants.O1_MEMORY_*)
+        from game_engine import mark_offer_window_seen, note_declined_offers
+        mark_offer_window_seen()
+        note_declined_offers(dlg.offers, dlg.chosen.get("team_id") if dlg.chosen else None)
         if dlg.chosen:
             # [2026-08 수정, 신민용 요청: "클럽월드컵 도중 소속이 바뀌면
             # 오류날 수 있다"] join_team() 즉시 실행 대신 예약만 해두고,

@@ -203,7 +203,7 @@ def _set_team_formation(conn, team_id, formation):
     """포메이션 + 그 포메이션 기준 스쿼드 적합도를 같이 갱신하고 엔진 캐시를 그 팀만 비운다."""
     from constants import FORMATION_SLOTS
     from squad import formation_logic as _fl
-    from squad import sub_positions as _subp
+    from subpos import sub_positions as _subp
     if _subp.active():          # [2026-10 주포·부포] 부포 보유자가 있을 때만 id까지 읽어 부포를 붙인다
         roster = _subp.attach([{"position": r[0], "ovr": r[1], "id": r[2]} for r in conn.execute(
             "SELECT position, ovr, id FROM ai_players WHERE team_id=?", (team_id,)).fetchall()])
@@ -786,11 +786,8 @@ def my_lineup_candidate(p, base=None):
     d["sub_role"] = p.get("sub_role") or ""
     d.pop("sub_pos", None)
     try:
-        from squad import sub_positions as _subp
-        _sp = _subp.my_sub()
-        if _sp:
-            d["sub_pos"] = _sp
-            _subp.set_my_sub2(d)        # [2026-11-25 SUB_POS_V2] 내 부포 2개면 두 번째도
+        from subpos import my_subpos as _mysub
+        _mysub.apply(d, with_pref=True)     # [2026-12-25] 부포·숙련도·기용 희망(내 선수 전용)
     except Exception:
         pass
     return d
@@ -857,10 +854,22 @@ def club_lineup_with_me(ai_roster, slots, me=None, status="out"):
       · status != "start"(벤치·결장) 또는 me 없음: AI 선수만 최적 배치(예전 경기 선발과 같다).
       · "start"이고 최적 배치(나 포함)가 나를 고르면: 그 배치 그대로(forced=False). 단 MY_LINEUP_MAIN_POS_FIRST면
         내 주포 이름의 자리로 옮긴다(_relocate_me_to_main_pos — 주포 자리가 없으면 그대로, forced는 여전히 False).
-      · "start"인데 최적 배치에서 빠지면: 나를 주포 자리에 고정하고 나머지 10자리를 AI 선수로 다시 최적 배치(forced=True)."""
+      · "start"인데 최적 배치에서 빠지면: 나를 주포 자리에 고정하고 나머지 10자리를 AI 선수로 다시 최적 배치(forced=True).
+      · [2026-12-25] 기용 희망(부포도 가능·부포 우선)이 있으면 위 결과와 부포 자리에 세운 배치의 전력을 비교해 감독이
+        정한다(my_subpos.choose_slot). "주포만"이면 위 결과 그대로."""
     ai = [q for q in (ai_roster or []) if q]
     if me is None or status != "start":
         return club_fill_slots(ai, slots), None, False
+    cur = _club_lineup_main_rule(ai, slots, me)
+    if me.get("my_pref"):
+        from subpos.my_subpos import choose_slot
+        from squad import formation_logic as _fl
+        cur = choose_slot(ai, slots, me, cur, club_fill_slots, _fl._slot_value)
+    return cur
+
+
+def _club_lineup_main_rule(ai, slots, me):
+    """club_lineup_with_me의 기본 규칙(주포 우선) — 기용 희망을 보기 전의 배치."""
     placed = club_fill_slots(ai + [me], slots)
     for i, q in enumerate(placed):
         if q is me:
@@ -942,7 +951,7 @@ def quick_strength(c, team_id, formation):
     except sqlite3.OperationalError:
         roster = [dict(r) for r in c.execute(
             "SELECT * FROM ai_players WHERE team_id=?", (team_id,)).fetchall()]
-    from squad import sub_positions as _subp
+    from subpos import sub_positions as _subp
     _subp.attach(roster)        # [2026-10 주포·부포] 부포 슬롯은 미스매치 0 — 부포가 없으면 무동작
     return lineup_strength(optimal_lineup(roster, formation), formation)
 

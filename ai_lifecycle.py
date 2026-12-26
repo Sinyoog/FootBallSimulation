@@ -48,9 +48,7 @@ from squad.formation_logic import (_SLOT_TARGET_MAP,
                              position_sell_weight as _fl_position_sell_weight,
                              position_demand_weight as _fl_position_demand_weight)
 # [2026-10 주포·부포] 부포 공용 모듈(sub_positions.py) — 스위치 OFF·부포 0명이면 전부 무동작.
-from squad.sub_positions import (attach as _subp_attach, my_sub as _subp_my_sub,
-                           active as _subp_active, acquire as _subp_acquire)
-from squad.sub_positions import set_my_sub2 as _set_my_sub2   # [2026-11-25 SUB_POS_V2]
+from subpos.sub_positions import attach as _subp_attach, active as _subp_active, acquire as _subp_acquire
 
 try:
     import numpy as np
@@ -10569,7 +10567,7 @@ def _side_topup_pick(have, formation, n_goal, alts=None):
 
 def _side_assign_roster(roster, formation):
     """roster [(id, 등록 포지션, ovr)] → {id: 목표 칸} — 그 팀 포메이션 목표표에 대한 held_assign 배정("포지션(당시)")."""
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     from squad.squad_targets import held_assign, position_targets, _formation
     on = _sp.active()
     ent = [(p, (_sp.entry(pid) if on else None)) for pid, p, _o in roster]
@@ -10613,7 +10611,7 @@ def _side_market_offsets(c, team_players):
     """[2026-11-18] 이적시장 시작 때 한 번 — 팀별 측면 칸 (당시 − 등록) 인원 차 [LB, RB, LW, RW].
     시장 인원표(pos_count_by_tid)는 등록 포지션으로 세므로, 부포로 측면을 맡는 선수 몫을 여기서 더한다.
     부포 보유자가 있는 팀만 계산하고(없으면 차이 0), 시장 도중에는 다시 계산하지 않는다(근사)."""
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     out = {}
     if not _sp.active():
         return out
@@ -10702,7 +10700,7 @@ def _gen_topup_rows(c, tid, tier, cname, continent, tname, grade, need,
     # (가장 심한 단계 → 부족량 큰 칸, 예외 확률은 기존 SQUAD_TARGET_EXCEPTION_PROB)으로 고른다. force_cell이 있으면 그 칸.
     _lg_book = None
     if _CL.full() and force_cell is None:
-        from squad import sub_positions as _sp_l
+        from subpos import sub_positions as _sp_l
         _lg_book = _CL.TeamBook(tid, formation, _CL.target_size(grade, tier, tid in _youth_aff(c)))
         _sp_on = _sp_l.active()
         for _pid_l, _p_l, _o_l in roster_by_team.get(tid, []):
@@ -10951,7 +10949,7 @@ def _youth_exact26(c, year):
     import collections as _col
     from constants import get_country_league_grade, COUNTRY_LEAGUE_OVR_OVERRIDE, SQUAD_TARGET_EXCEPTION_PROB
     from database import is_roster_foreign
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     aff = _youth_aff(c)
     if not aff:
         return 0, 0
@@ -11097,7 +11095,7 @@ def _ledger_excess_picks(roster, formation, grade, tier, youth, k, protected, t_
     켜져 있으면 장부 목표 인원 = min(원래 목표 인원, t_after) — 빈자리 추첨·내 자리 예약으로 26명 → 25명으로 줄이는
     팀을 26명 목표표로 보면 초과 칸이 없어 아무나(OVR 최저) 빠지던 문제. 25명 목표표로 보면 26번째 자리 칸의 선수가
     초과 칸이 된다. 꺼져 있으면 기존 그대로."""
-    from squad import sub_positions as _sp_x
+    from subpos import sub_positions as _sp_x
     _T_book = _CL.target_size(grade, tier, youth)
     if t_after is not None and getattr(_C_youth_age, "LEDGER_EXCESS_T_FIX", False):
         _T_book = min(_T_book, int(t_after))
@@ -11541,7 +11539,7 @@ def _squad_target_inputs(c, with_roster=False):
     if with_roster:
         roster_by_team: dict = {}
         if _subp_active():
-            from squad.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
+            from subpos.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
             for r in c.execute("""SELECT team_id, COALESCE(on_loan_from_team_id, 0), position, id, ovr
                                   FROM ai_players"""):
                 roster_by_team.setdefault(r[0], []).append((r[3], r[2], r[4]))
@@ -11555,7 +11553,7 @@ def _squad_target_inputs(c, with_roster=False):
     if _subp_active():
         # [2026-10 주포·부포] 부포 보유자가 있을 때만 (등록 포지션, 부포) 쌍 — _gen_topup_rows가
         # squad_targets.held_assign으로 선수 1명을 정확히 1칸에 배정한다. 부포가 없으면 아래 예전 경로.
-        from squad.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
+        from subpos.sub_positions import entry as _subp_get   # [2026-11-25 SUB_POS_V2] 2개면 튜플(1개면 예전 값)
         for r in c.execute("""SELECT team_id, COALESCE(on_loan_from_team_id, 0), position, id
                               FROM ai_players"""):
             owner = r[1] or r[0]
@@ -11887,7 +11885,7 @@ def _sq_alt_map(c, formation_by_team):
     from squad import formation_logic as _fl
     import constants as _cc
     import zlib as _zl
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     try:
         style_by_team = {
             r["team_id"]: {"style_attack": r["style_attack"], "style_buildup": r["style_buildup"],
@@ -11925,7 +11923,7 @@ def _sq_alt_map(c, formation_by_team):
 
 
 def _sq2_entries(roster):
-    from squad import sub_positions as _sp
+    from subpos import sub_positions as _sp
     on = _sp.active()
     return [(p, (_sp.entry(pid) if on else None)) for pid, p, _o in roster]
 
@@ -13083,9 +13081,11 @@ def _snapshot_season_positions(c, year, only_missing=False, rows=None,
         # 대상 팀만 골라 오되, 팀 id를 SQL 문자열에 몇천 개씩 나열하면
         # (IN (...)) 그 구문을 만들고 파싱하는 것만으로도 느려진다 —
         # 임시표에 넣고 JOIN으로 좁힌다. 임시표는 이 연결에서만 보이며
-        # 끝나고 바로 지운다.
-        c.execute("DROP TABLE IF EXISTS temp._snap_target_teams")
-        c.execute("CREATE TEMP TABLE _snap_target_teams(team_id INTEGER PRIMARY KEY)")
+        # 끝나고 바로 비운다.
+        # [2026-12-25 버그수정, 신민용 리포트: 1990년 연도 전환 중 "database table is locked"] 임시표를 지우지(DROP) 않고 비워서 다시 쓴다.
+        # DROP은 같은 연결에 덜 읽은 조회가 하나라도 남아 있으면(예: 화면이 읽던 중) 바로 실패해, 뒤쪽 연도 전환 처리가 통째로 빠졌다.
+        c.execute("CREATE TEMP TABLE IF NOT EXISTS _snap_target_teams(team_id INTEGER PRIMARY KEY)")
+        c.execute("DELETE FROM temp._snap_target_teams")
         c.executemany("INSERT OR IGNORE INTO temp._snap_target_teams(team_id) VALUES(?)",
                       [(r[1],) for r in _missing])
         rows = c.execute(
@@ -13096,7 +13096,7 @@ def _snapshot_season_positions(c, year, only_missing=False, rows=None,
                FROM ai_players ap
                JOIN temp._snap_target_teams st ON st.team_id = ap.team_id
                JOIN teams t ON ap.team_id = t.id""").fetchall()
-        c.execute("DROP TABLE IF EXISTS temp._snap_target_teams")
+        c.execute("DELETE FROM temp._snap_target_teams")
     elif rows is None:
         # [2026-09 성능, 신민용 리포트: "28·43·52주차 딜레이"] NOT INDEXED에
         # 대한 설명은 _snapshot_season_ratings의 같은 쿼리 주석 참고
@@ -14999,53 +14999,126 @@ def my_role_in_team(c, team_id, me, exclude_ids=()):
     """[2026-11-16 신설 — C] 내 선수가 team_id 로스터에 있을 때의 (역할, 자리). me = position·ovr·age·foot·sub_role을
     가진 행/딕셔너리. exclude_ids = 계산에서 뺄 AI(입단 때 정원 초과로 방출될 선수). snapshot_my_player_position과
     오퍼 역할(game_engine.my_offer_role)이 이 함수 하나를 같이 쓴다 — 오퍼 표시 역할 = 입단 직후 역할."""
+    roles, my_position = _team_roles_with(c, team_id, me, exclude_ids)
+    return roles.get("__ME__", ""), my_position
+
+
+def _team_roles_with(c, team_id, me=None, exclude_ids=(), extra_ids=()):
+    """[2026-12-26 분리] my_role_in_team의 계산 본체 — 팀 전원의 역할({id: 역할}, 내 자리)을 돌려준다.
+    me=None이면 AI만. extra_ids = 다른 팀 소속이지만 이 팀에 있다고 치고 넣을 AI(맞교환 미리보기). 읽기 전용·난수 없음."""
     from squad.formation_logic import compute_squad_roles
     from squad.team_plan import club_fill_slots as _club_fill
     from constants import FORMATION_SLOTS
     team_row = c.execute("SELECT formation FROM teams WHERE id=?", (team_id,)).fetchone()
     if not team_row:
-        return "", ""
+        return {}, ""
     formation = team_row["formation"] or "4-4-2"
     _ex = set(exclude_ids or ())
     teammates = [r for r in c.execute(
         "SELECT id, position, ovr, age, foot, sub_role FROM ai_players WHERE team_id=?",
         (team_id,)).fetchall() if r["id"] not in _ex]
+    for _xid in extra_ids:
+        _xr = c.execute("SELECT id, position, ovr, age, foot, sub_role FROM ai_players WHERE id=?", (_xid,)).fetchone()
+        if _xr:
+            teammates.append(_xr)
 
     ME = "__ME__"
     candidates = [{"id": r["id"], "position": r["position"], "ovr": r["ovr"] or 0,
                    "role_age": r["age"]}
                   for r in teammates]
-    candidates.append({"id": ME, "position": me["position"], "ovr": me["ovr"] or 0,
-                       "role_age": me["age"]})
+    if me is not None:
+        candidates.append({"id": ME, "position": me["position"], "ovr": me["ovr"] or 0,
+                           "role_age": me["age"]})
     # [⑦-c] 통일 스위치가 켜졌을 때만 주발을 싣는다 — 경기 전력 최적 배치(유효 적합도)와 같은
     # 입력. 꺼져 있으면 예전처럼 주발 없이(그리디의 주발 교환 패스도 예전과 같이 무동작).
     from constants import LINEUP_UNIFY_ENABLED as _lu_on
     if _lu_on:
-        for _cd, _src in zip(candidates, list(teammates) + [me]):
+        for _cd, _src in zip(candidates, list(teammates) + ([me] if me is not None else [])):
             _cd["foot"] = _src["foot"] or ""
             _cd["sub_role"] = _src["sub_role"] or ""
     pool = [(r["id"], r["position"], r["ovr"], r["age"]) for r in teammates]
-    pool.append((ME, me["position"], me["ovr"], me["age"]))
+    if me is not None:
+        pool.append((ME, me["position"], me["ovr"], me["age"]))
 
     slots = FORMATION_SLOTS.get(formation, FORMATION_SLOTS["4-4-2"])
     # [2026-10 주포·부포] AI 동료는 id로, 나("__ME__")는 player_id -1의 부포를 붙인다.
-    _subp_attach(candidates[:-1])
-    _my_sub_now = _subp_my_sub() if _subp_active() else None
-    if _my_sub_now:
-        candidates[-1]["sub_pos"] = _my_sub_now
-        _set_my_sub2(candidates[-1])   # [2026-11-25 SUB_POS_V2] 내 부포 2개면 두 번째도
+    _subp_attach(candidates[:-1] if me is not None else candidates)
+    if me is not None:
+        from subpos.my_subpos import apply as _my_subpos_apply
+        _my_subpos_apply(candidates[-1])   # [2026-12-25] 내 부포·숙련도(내 선수 전용)
     placed = _club_fill(candidates, slots)
     started_ids = {pl["id"] for pl in placed if pl is not None}
     # [2026-09 재설계] roles는 이제 실제 슬롯 배정(started_ids)을 그대로
     # "주전" 판정에 쓴다 — formation_logic.compute_squad_roles 주석 참고.
     roles = compute_squad_roles(pool, started_ids)
 
-    my_position = me["position"] or ""
+    my_position = (me["position"] if me is not None else "") or ""
     for slot_idx, pl in enumerate(placed):
         if pl is not None and pl["id"] == ME:
             my_position = slots[slot_idx]
             break
-    return roles.get(ME, ""), my_position
+    return roles, my_position
+
+
+_JQ_STARTER = ("핵심", "주전")
+_JQ_STEP = {"핵심": 0, "주전": 0, "준주전": 1, "로테이션": 2, "대기": 3, "유망주": 4, "전력외": 4}
+
+
+class _JoinSwapFit:
+    """[2026-12-26 신설, 신민용 확정] 내 입단으로 쿼터를 넘긴 팀(tid)에서 내보낼 외국인과 비슷한 자국 선수를 고른다.
+    조건: 같은 포지션 · OVR 차이 JOIN_SWAP_OVR_GAP 이내 · 역할 JOIN_SWAP_ROLE_STEP 단계 이내 · 양 팀의 기존 주전(핵심
+    포함)과 내 역할이 교환 전후로 그대로. OVR이 가장 가까운 선수부터 본다(동률: 해외파 → id). 읽기 전용·난수 없음.
+    한 팀에서 여러 명을 바꿀 때는 앞선 교환을 반영해 계산한다(gone·came)."""
+
+    def __init__(self, c, tid):
+        from constants import JOIN_SWAP_OVR_GAP, JOIN_SWAP_ROLE_STEP
+        self.c, self.tid, self.gap, self.step = c, tid, JOIN_SWAP_OVR_GAP, JOIN_SWAP_ROLE_STEP
+        self.gone, self.came = set(), []
+        r = c.execute("SELECT position, ovr, age, foot, sub_role FROM my_player WHERE id=1 AND current_team_id=?",
+                      (tid,)).fetchone()
+        self.me = None if r is None else {"position": r["position"] or "CM", "ovr": r["ovr"] or 40, "age": r["age"] or 17,
+                                          "foot": r["foot"] or "", "sub_role": r["sub_role"] or ""}
+        self.roles = self._mine()
+        self._other = {}
+
+    def _mine(self, out=(), inn=()):
+        return _team_roles_with(self.c, self.tid, self.me, self.gone | set(out), list(self.came) + list(inn))[0]
+
+    def is_starter(self, pid):
+        return self.roles.get(pid) in _JQ_STARTER
+
+    @staticmethod
+    def _keeps(before, after, moved):
+        return all(after.get(p) in _JQ_STARTER for p, r in before.items() if r in _JQ_STARTER and p not in moved)
+
+    def pick(self, out_p, pools, ok):
+        """pools = [(우선순위, 후보목록)], ok(ovr, 상대 팀, 우선순위) = 기존 쿼터·수준 가드. 반환 (id, 상대 팀, 우선순위) 또는 None."""
+        o_ovr, oid = out_p["ovr"] or 0, out_p["id"]
+        cand = sorted((abs(e[0] - o_ovr), pr, e[1], e[0], e[2]) for pr, pool in pools for e in (pool or ())
+                      if e[3] == out_p["position"] and abs(e[0] - o_ovr) <= self.gap and e[2] != self.tid)
+        my_before = self.roles.get("__ME__")
+        for _d, pr, pid, ovr, ptid in cand:
+            if not ok(pid, ovr, ptid, pr):
+                continue
+            if ptid not in self._other:
+                self._other[ptid] = _team_roles_with(self.c, ptid)[0]
+            theirs = self._other[ptid]
+            if theirs.get(pid) in _JQ_STARTER:
+                continue                      # 상대 구단의 주전은 데려오지 않는다
+            mine = self._mine((oid,), (pid,))
+            if mine.get("__ME__") != my_before or not self._keeps(self.roles, mine, {oid}):
+                continue
+            if mine.get(pid) in _JQ_STARTER or abs(
+                    _JQ_STEP.get(mine.get(pid), 4) - _JQ_STEP.get(self.roles.get(oid), 4)) > self.step:
+                continue
+            after = _team_roles_with(self.c, ptid, None, (pid,), (oid,))[0]
+            if after.get(oid) in _JQ_STARTER or not self._keeps(theirs, after, {pid}):
+                continue
+            self.gone.add(oid)
+            self.came.append(pid)
+            self.roles = mine
+            return pid, ptid, pr
+        return None
 
 
 def snapshot_my_player_position(year):
@@ -15085,13 +15158,28 @@ def snapshot_my_player_position(year):
         me = c.execute(
             "SELECT current_team_id, position, ovr, age, foot, sub_role FROM my_player WHERE id=1"
         ).fetchone()
-        if not me or not me["current_team_id"]:
+        if not me:
+            return
+        # [2026-12-25 신민용 확정] 연도별 포지션 = 그 해 실제로 가장 오래 뛴 자리(my_subpos.season_position). 주포·부포와는
+        # 별개이고 이 해(year) 줄만 쓴다 — 지난 해 기록은 건드리지 않는다.
+        from subpos.my_subpos import season_position as _season_pos
+        _actual_pos = _season_pos(c, year, me["position"])
+        if not me["current_team_id"]:
+            if _actual_pos:      # 그 해를 무소속으로 마쳤어도 이미 있는 줄(입단 때 예상 자리)은 실제 자리로 맞춘다
+                c.execute("UPDATE my_player_position_history SET position=? WHERE year=?", (_actual_pos, year))
+                conn.commit()
             return
         team_id = me["current_team_id"]
         if not c.execute("SELECT 1 FROM teams WHERE id=?", (team_id,)).fetchone():
             return
         # [2026-11-16 C] 계산은 my_role_in_team 하나로(오퍼 역할과 같은 함수)
         my_role, my_position = my_role_in_team(c, team_id, me)
+        if _actual_pos:
+            my_position = _actual_pos
+        else:
+            _ss = c.execute("SELECT matches FROM my_player_season_stats WHERE year=?", (year,)).fetchone()
+            if _ss is not None and not _ss[0]:
+                my_position = me["position"] or my_position   # 한 경기도 안 뛴 시즌 — 안 뛴 예상 자리 대신 주포
         # [2026-10] 실제 리그 출전 비율로 보정(my_role_from_play 주석). 그 해 시즌 기록이 없으면
         # (게임 시작 시점 스냅샷 등) OVR 판정 그대로.
         my_role = my_role_from_play(conn, year, my_role)
@@ -15322,8 +15410,10 @@ QUOTA_SALE_STATS = {"teams_over": 0, "excess": 0, "sold": 0, "loaned": 0, "held"
 QUOTA_SALE_MY_PLAYER = True
 
 
-def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False):
+def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False, join=None):
     """정원 초과 팀의 외국인을 매각 → 임대 → 보류 순으로 정리한다(QUOTA_SALE_MODE 주석 참고). 난수 없음.
+    join: [2026-12-26] 내 선수 입단 때만 — {"tid", "pids"(내보내도 되는 비주전 외국인), "mid"(이동 기록 값), "loan_ret"(임대
+    복귀 해)}. 그 팀·그 선수만 다루고 결과를 join["moved"]에 [(종류, 선수 id, 받는 팀)]로 남긴다. None(시즌말)이면 예전 그대로.
     allow_me: 내 선수 차례에 판매추진 제안을 만들지(오프시즌 첫 정리에서만 True).
     protect_d1: [2026-11-23 수정 D] 보충 패스 뒤 2차 정리에서만 True — QUOTA_SALE_PROTECT_D1 주석 참고."""
     import bisect
@@ -15391,6 +15481,8 @@ def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False):
         m = meta[t]
         if m["qhi"] is None:
             continue
+        if join is not None and t != join["tid"]:
+            continue
         ex = cur_f.get(t, 0) - m["qhi"]
         if ex > 0:
             pending.append((ex, t))
@@ -15455,6 +15547,8 @@ def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False):
         prot = {}
         fl = [r for r in by_team[t] if is_roster_foreign(r["nationality"], m["cname"])
               and not r["on_loan_from_team_id"]]
+        if join is not None:
+            fl = [r for r in fl if r["id"] in join["pids"]]
         cand = []
         for r in sorted(fl, key=lambda r: -(r["ovr"] or 0)):
             _k = (t, r["position"], r["nationality"])
@@ -15538,6 +15632,8 @@ def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False):
             if need_slot:
                 cur_f[bt] = cur_f.get(bt, 0) + 1
             left -= 1
+            if join is not None:
+                join["moved"].append((kind, p["id"], bt))
             QUOTA_SALE_STATS["fit_gap_sum"] += (p["ovr"] or 0) - b11
             QUOTA_SALE_STATS["fit_n"] += 1
             if kind == "sale":
@@ -15549,14 +15645,16 @@ def _quota_sale_cleanup(c, year, allow_me=True, protect_d1=False):
                 moves.append(("UPDATE ai_players SET team_id=?, salary=?, contract_end_year=?, last_transfer_year=? "
                               "WHERE id=?", (bt, _sal, _cend, year, p["id"])))
                 logs.append((_season, year, p["id"], p["name"] or "", p["position"], p["age"] or 0, p["ovr"],
-                             t, bt, 0, 0, 0.0, 0.0, "정원 정리 매각", 0, "", _fee, 0, 0, _sal, _cend))
+                             t, bt, 0, 0, 0.0, 0.0, "정원 정리 매각", join["mid"] if join is not None else 0, "", _fee, 0, 0,
+                             _sal, _cend))
             else:
                 QUOTA_SALE_STATS["loaned"] += 1
-                _ret = year + AI_LOAN_DURATION_YEARS[0]
+                _ret = join["loan_ret"] if join is not None else year + AI_LOAN_DURATION_YEARS[0]
                 moves.append(("UPDATE ai_players SET team_id=?, on_loan_from_team_id=?, loan_return_year=?, "
                               "last_transfer_year=? WHERE id=?", (bt, t, _ret, year, p["id"])))
                 logs.append((_season, year, p["id"], p["name"] or "", p["position"], p["age"] or 0, p["ovr"],
-                             t, bt, 0, 0, 0.0, 0.0, "정원 정리 임대", 0, "", 0, 1, _ret, p["salary"] or 0,
+                             t, bt, 0, 0, 0.0, 0.0, "정원 정리 임대", join["mid"] if join is not None else 0, "", 0, 1, _ret,
+                             p["salary"] or 0,
                              p["contract_end_year"] or 0))
             if _qd_lg is not None:
                 _qd_lg.move(p["id"], t, bt, loan=(kind != "sale"))
@@ -16126,6 +16224,30 @@ def _affiliate_intake(c, year, departed):
     return _n_intake
 
 
+# [2026-12-26] 마지막으로 처리한 "내 선수 입단 쿼터" 결과 — 입단 로그용(game_engine._enforce_foreign_quota_on_join).
+# sold/loaned = 내보낸 수, bench = 시도한 비주전 외국인 수, no_buyer = 받을 구단이 없어 실패했는지, natural = 자국 등록 수
+JOIN_QUOTA_LAST = {}
+
+
+def _join_sale(c, year, fit, tid, movable, mid):
+    """[2026-12-26 신설, 신민용 확정 — JOIN_SALE_ON] 맞교환 상대가 없는 초과분: 비주전 외국인을 약한 순으로 매각 → 임대.
+    받을 구단 판정은 시즌말 정리와 같은 함수. 선발 칸의 유일한 선수·최소 인원 이하의 GK는 뺀다. 반환: 내보낸 id 집합."""
+    from constants import SQUAD_TARGET_MIN_AVAILABLE_GK
+    n_gk = c.execute("SELECT COUNT(*) FROM ai_players WHERE team_id=? AND position='GK'", (tid,)).fetchone()[0]
+    pids = {r["id"] for r in movable if r["id"] not in fit.gone and not fit.is_starter(r["id"])
+            and (r["position"] != "GK" or n_gk > SQUAD_TARGET_MIN_AVAILABLE_GK)}
+    JOIN_QUOTA_LAST["bench"] = len(pids)
+    if not pids:
+        return set()
+    w = c.execute("SELECT current_week FROM season_state WHERE id=1").fetchone()
+    j = {"tid": tid, "pids": pids, "mid": int(bool(mid)), "moved": [],
+         "loan_ret": year if ((w[0] if w else 1) or 1) < 45 else year + 1}   # 시즌 중 임대는 그 시즌 끝에 복귀
+    _quota_sale_cleanup(c, year, allow_me=False, protect_d1=True, join=j)
+    JOIN_QUOTA_LAST["sold"] = sum(1 for k, _p, _b in j["moved"] if k == "sale")
+    JOIN_QUOTA_LAST["loaned"] = sum(1 for k, _p, _b in j["moved"] if k == "loan")
+    return {p for _k, p, _b in j["moved"]}
+
+
 def _enforce_foreign_quota_worldwide(c, year, only_tids=None, mid_season=0):
     """[2026-09 신설 → 2026-09 전면 재설계] 전세계에서 외국인 쿼터
     (database.FOREIGN_QUOTA_RANGE)를 넘긴 팀을 실제로 되돌린다.
@@ -16341,7 +16463,13 @@ def _enforce_foreign_quota_worldwide(c, year, only_tids=None, mid_season=0):
             _pending.append((excess, tid, cname, quota_hi, foreigners))
     _pending.sort(key=lambda t: -t[0])
 
+    from constants import JOIN_SWAP_FIT_ON, JOIN_SALE_ON
+    _join_left = []   # [2026-12-26] (남은 초과, 팀, 나라, 외국인 목록, 옮길 수 있는 외국인, 맞교환 판정기) — 맞교환 반영 뒤 처리
+    if only_tids is not None:
+        JOIN_QUOTA_LAST.clear()
     for excess, tid, cname, quota_hi, foreigners in _pending:
+        # [2026-12-26] 내 선수 입단·임대·복귀로 그 팀만 맞출 때는 비슷한 선수끼리만 바꾼다(_JoinSwapFit)
+        _fit = _JoinSwapFit(c, tid) if (JOIN_SWAP_FIT_ON and only_tids is not None) else None
         # 내보낼 순서: OVR 낮은 외국인부터(에이스 용병 보호). 임대로 와
         # 있는 선수는 이 함수가 옮길 수 없으므로 후보에서 뺀다(위 조회부
         # 주석 참고) — 대신 그 팀의 "자기 소유" 외국인을 한 명 더 정리해서
@@ -16381,6 +16509,24 @@ def _enforce_foreign_quota_worldwide(c, year, only_tids=None, mid_season=0):
             # 2순위: 해외파 자국 선수 중 같은 포지션 그룹
             # (여기까지는 어느 팀의 외국인 수도 늘지 않는다 — docstring 참고)
             _swap_ok = not (QUOTA_SALE_MODE and only_tids is None)   # [2026-10] QUOTA_SALE_MODE — 오프시즌엔 맞교환 없음
+            if _fit is not None:
+                _swap_ok = False              # 아래 예전 방식(OVR 최고부터)은 쓰지 않는다
+                if _fit.is_starter(out_p["id"]):
+                    continue                  # 기존 주전 외국인은 내보내지 않는다
+
+                def _fit_ok(_pid, _ovr, _ptid, _pr, _o=_out_ovr):
+                    if _pid in _taken or not _ceil_ok(_o, _ptid) or not _ceil_ok(_ovr, tid):
+                        return False
+                    if _pr == 0:
+                        return True           # 해외파 자국 선수 — 상대 팀 외국인 수가 늘지 않는다
+                    _pq = team_quota_hi.get(_ptid)
+                    return _pq is not None and cur_foreign.get(_ptid, 0) + 1 <= _pq
+                _got = _fit.pick(out_p, ((0, abroad.get((cname, out_p["position"]))),
+                                         (1, home_grp.get((cname, _grp)))), _fit_ok)
+                if _got is not None:
+                    picked = _got[:2]
+                    if _got[2] == 1:
+                        cur_foreign[_got[1]] = cur_foreign.get(_got[1], 0) + 1
             for _pool in ((abroad.get((cname, out_p["position"])),
                            abroad_grp.get((cname, _grp))) if _swap_ok else ()):
                 while _pool:
@@ -16470,6 +16616,9 @@ def _enforce_foreign_quota_worldwide(c, year, only_tids=None, mid_season=0):
             left -= 1
         if left <= 0:
             continue
+        if _fit is not None and JOIN_SALE_ON:
+            _join_left.append((left, tid, cname, foreigners, _movable, _fit))
+            continue
         # 맞교환 상대가 없어 남은 초과분은 예전 수단(자국 등록 전환)으로
         # 팀당 상한까지만 메운다 — 진짜 국적은 절대 안 건드린다
         # (database.quota_local_country 컬럼 주석 참고).
@@ -16502,6 +16651,16 @@ def _enforce_foreign_quota_worldwide(c, year, only_tids=None, mid_season=0):
                 fee, is_loan, loan_return_year, salary, contract_end_year)
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             _qlog_rows)
+    for left, tid, cname, foreigners, _movable, _fit in _join_left:
+        # [2026-12-26] 맞교환 → 비주전 외국인 매각·임대 → 자국 등록
+        _gone = _join_sale(c, year, _fit, tid, _movable, mid_season) | _fit.gone
+        left -= len(_gone - _fit.gone)
+        JOIN_QUOTA_LAST["no_buyer"] = bool(left > 0 and JOIN_QUOTA_LAST.get("bench"))
+        _already = sum(1 for r in foreigners if (r["quota_local_country"] or "") == cname and r["id"] not in _gone)
+        _budget = min(left, FOREIGN_NATURALIZE_MAX_PER_TEAM - _already)
+        if _budget > 0:
+            naturalize += [(cname, r["id"]) for r in sorted(_movable, key=lambda r: r["ovr"] or 0)
+                           if (r["quota_local_country"] or "") != cname and r["id"] not in _gone][:_budget]
     if naturalize:
         c.executemany("UPDATE ai_players SET quota_local_country=? WHERE id=?", naturalize)
     return n_swap, len(naturalize)
@@ -16669,6 +16828,8 @@ def _explayer_pool(c, year):
     try:
         used = {int(r[0]) for r in c.execute(
             "SELECT from_player_id FROM managers WHERE from_player_id IS NOT NULL")}
+        from youth.virtual_youth import youth_only_retired
+        used |= youth_only_retired(c)[0]   # [2026-12-25] 유스만 하고 끝난 선수는 지도자가 되지 않는다
         rows = c.execute(
             """SELECT id, nationality, age, retirement_year, COALESCE(peak_ovr, ovr, 0) FROM ai_players_retired
                WHERE retirement_year BETWEEN ? AND ? ORDER BY id""",
@@ -17130,6 +17291,8 @@ def _manager_turnover_run(c, year, season=None):
     # 새 감독(status 'reserved')은 아래 mgrs에서 빠져 이직·은퇴·무직 처리 대상이 아니다. 예약이 없으면 예전과 동일.
     from club import owner_manager as _own_mgr
     _own_orders = _own_mgr.pending_orders(c)
+    # [2026-12-26 구단주 감독 계약 만료, 신민용 확정] "이번 시즌까지만"을 고른 소유 구단 {team_id: 그 감독}. 없으면 빈 dict = 예전과 동일.
+    _own_leave = {t: m for t, m in _own_mgr.leaving(c, year).items() if t in _own_tids} if _own_tids else {}
     # [2026-12-23 현직 감독 영입, 신민용 승인] 구단주와 합의한 다른 구단 현직 감독 — 시즌 실적만 받고 떠난다(재계약·경질·은퇴
     # 판정 없음, 다른 구단 후보 아님). 떠난 자리는 아래 공석 채우기가 같은 시장에서 메운다. 없으면 빈 집합 = 예전과 동일.
     _own_hired = _own_mgr.hired_away(orders=_own_orders)
@@ -17274,6 +17437,12 @@ def _manager_turnover_run(c, year, season=None):
             # 구단주 팀: AI 경질 없음, 계약 만료면 자동 재계약(club_owner.OWNER_AUTO_RENEW_YEARS).
             # 팀별 rng를 쓰지 않고 넘어가지만 rng가 팀마다 따로라 다른 팀 판정에는 영향이 없다.
             if not (contract_until and contract_until > year):
+                if _own_leave.get(tid) == link["manager_id"]:      # 구단주가 "이번 시즌까지만"을 골랐다 — 만료로 떠나고 시장이 채운다
+                    ends.append((year, "contract_end", link["link_id"]))
+                    vacancies.append(tid)
+                    stats["contract_end"] += 1
+                    m["_left"] = True
+                    continue
                 renews.append((year + _cowner.OWNER_AUTO_RENEW_YEARS, link["manager_id"]))
                 stats["renewed"] += 1
             continue
@@ -17336,8 +17505,18 @@ def _manager_turnover_run(c, year, season=None):
     _cf_new = set(_cfound.new_teams(c, year))       # 창설 구단이 없으면 빈 집합 = 예전과 같다
     for _ntid in sorted(_cf_new):
         _nlk = cur_mgr.get(_ntid)
-        if _nlk and _ntid not in _own_orders and int((mgrs.get(_nlk["manager_id"]) or {}).get("contract_until") or 0) <= year:
+        if _nlk and _ntid not in _own_orders and _own_leave.get(_ntid) != _nlk["manager_id"] and int((mgrs.get(_nlk["manager_id"]) or {}).get("contract_until") or 0) <= year:
             renews.append((year + _cowner.OWNER_AUTO_RENEW_YEARS, _nlk["manager_id"]))
+
+    # [2026-12-26] 순위 집계에 없던 소유 구단(표본 부족 등)도 "이번 시즌까지만"을 골랐으면 떠난다(위에서 처리했으면 _left라 건너뛴다)
+    for _ltid, _lmid in _own_leave.items():
+        _llk, _lm = cur_mgr.get(_ltid), mgrs.get(_lmid)
+        if (_llk and _llk["manager_id"] == _lmid and _lm and not _lm.get("_left") and _ltid not in _own_orders
+                and int(_lm.get("contract_until") or 0) <= year):
+            ends.append((year, "contract_end", _llk["link_id"]))
+            vacancies.append(_ltid)
+            stats["contract_end"] += 1
+            _lm["_left"] = True
 
     if _own_hired:          # 순위 집계에 없던 팀(표본 부족 등)의 합의 감독도 빠짐없이 떠난다
         for _htid, _hlk in cur_mgr.items():
@@ -18680,7 +18859,7 @@ class _FormCands:
         if _first is not None:
             roster_rows = _first
         from squad import formation_logic as _flogic
-        from squad import sub_positions as _subp
+        from subpos import sub_positions as _subp
         cur, tend = self._meta.get(tid, ("4-4-2", "BALANCED"))
         roster = [{"id": r[0], "position": r[1], "ovr": r[2]} for r in roster_rows]
         if not roster:
@@ -18745,7 +18924,7 @@ def _shuffle_formations(c, forced_teams=None, keep_teams=None):
     style_by_team, family_by_team = _formation_choice_ctx(c)
     # [2026-10 주포·부포] 부포 보유자가 있을 때만 id까지 읽어 부포를 붙인다(sub_positions.attach).
     # 부포가 없으면(스위치 OFF 포함) 예전 SQL·예전 dict 그대로다.
-    from squad import sub_positions as _subp
+    from subpos import sub_positions as _subp
     _sub_on = _subp.active()
     ai_rows = c.execute("SELECT id, team_id, position, ovr FROM ai_players" if _sub_on
                         else "SELECT team_id, position, ovr FROM ai_players").fetchall()
@@ -19012,7 +19191,7 @@ def apply_squad_turnover_after_movement(rescale_jobs, year, turnover_frac=0.25,
         _lg_tb = None
         if _CL.full():
             # [2026-11-21 B2] 물갈이 신인 칸도 공통 수요 장부의 부족 칸으로(GK는 그대로 GK)
-            from squad import sub_positions as _sp_t
+            from subpos import sub_positions as _sp_t
             _fm_t = c.execute("SELECT formation FROM teams WHERE id=?", (team_id,)).fetchone()
             _lg_tb = _CL.TeamBook(team_id, (_fm_t[0] if _fm_t else None),
                                   _CL.target_size(grade, tier, team_id in _youth_aff(c)))

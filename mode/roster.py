@@ -12,10 +12,10 @@
 
 DB는 읽기만 한다. 선수 dict는 경기 엔진(chain_engine)이 읽는 키(능력치 15개·ovr·age·position)를 그대로 갖는다.
 """
-import json
 
 from constants import FORMATION_SLOTS, ai_player_code
 from database import ALL_STATS, calc_ovr
+from records import lineup_pack as _lup   # [2026-12-25] 팀 라인업 기록(압축본·원문 모두) 읽기
 
 # ai_lifecycle.STAT_SNAP_FIELDS / stat_snap_decode와 같은 규칙(그쪽을 바꾸면 여기도) — ai_lifecycle(1.8만 줄)을
 # 화면에서 굳이 불러오지 않으려고 따로 둔다.
@@ -213,8 +213,8 @@ def club_entry(team_id, year, half=2, conn=None):
         if not r:
             return None
         formation = r[0] or "4-4-2"
-        slots = json.loads(r[1] or "[]")
-        bench = json.loads(r[2] or "[]")
+        slots = _lup.loads(r[1], team_id, year, "slots_json", half != 2)
+        bench = _lup.loads(r[2], team_id, year, "bench_json", half != 2)
         info = player_info(conn, [s.get("id") for s in slots] + [b.get("id") for b in bench], year)
         lineup = []
         for s in slots:
@@ -799,7 +799,7 @@ def bench_positions_then(entry, conn=None):
             tbl = "team_season_lineup" if entry.get("half", 2) == 2 else "team_season_lineup_half"
             r = conn.execute(f"SELECT bench_json FROM hist.{tbl} WHERE team_id=? AND year=?",
                              (entry["team_id"], entry["year"])).fetchone()
-            for b in json.loads((r[0] if r else None) or "[]"):
+            for b in _lup.loads(r[0] if r else None, entry["team_id"], entry["year"], "bench_json", tbl.endswith("_half")):
                 if b.get("id") in reg and b.get("position"):
                     reg[b["id"]] = b["position"]
         except Exception:

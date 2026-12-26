@@ -33,7 +33,6 @@ V4_FIT_BAND = 3.0           # 전력 정규화 폭(점)
 V4_STYLE_W = 0.15           # 감독 성향 비중(전력 0.85)
 V4_COVER_FIT_MIN = 0.92     # 백업으로 인정하는 자리 적합도(인접 역할 −8%까지)
 V4_COVER_MISS_PEN = 20.0    # 그 미만으로 배정될 때 감점(점) — 대체 가능한 선수가 있으면 그쪽이 먼저
-V4_GK_TOTAL = 3
 MY_ID = -1
 # [2026-11 v4.1] 포메이션 전용 자리 — 등록 포지션에 LM·RM·LWB·RWB가 없어서(전 세계 선수 0명) 이 자리가 있는
 # 포메이션(4-4-2·4-5-1·3백 계열)은 누가 서도 거리 단계 감점(LW→LM 3%)을 받았다 → 같은 선수로 4-2-4가 4-4-2를
@@ -242,6 +241,8 @@ def build_squad(cands, size, style=None, force_ids=()):
     반환 dict: formation, xi(=[(slot, cand)]), backups(=[(slot, cand)]), squad(cand 목록, size명 이하),
                xi_by(포메이션별 베스트11 평균 가치).
     force_ids: 반드시 넣을 id(이미 발탁된 내 선수) — 빠지면 마지막으로 채운 선수와 바꾼다."""
+    from constants import intl_gk_total
+    gk_total = intl_gk_total(size)
     if not cands:
         return {"formation": "4-4-2", "xi": [], "backups": [], "squad": [], "xi_by": {}}
     ranked = sorted(cands, key=lambda c: (-float(c.get("_score") or 0.0), c.get("id") or 0))
@@ -290,7 +291,7 @@ def build_squad(cands, size, style=None, force_ids=()):
     # GK 총 3명
     n_gk = sum(1 for c in squad if (c.get("position") or "") == "GK")
     for g in gks:
-        if n_gk >= V4_GK_TOTAL or len(squad) >= size:
+        if n_gk >= gk_total or len(squad) >= size:
             break
         if g["id"] not in taken:
             squad.append(g)
@@ -354,21 +355,34 @@ def build_squad(cands, size, style=None, force_ids=()):
             break
         if c["id"] in taken:
             continue
-        if (c.get("position") or "") == "GK" and n_gk >= V4_GK_TOTAL:
+        if (c.get("position") or "") == "GK" and n_gk >= gk_total:
             continue
         squad.append(c)
         taken.add(c["id"])
         if (c.get("position") or "") == "GK":
             n_gk += 1
-    # 꼭 넣어야 할 선수(이미 발탁된 내 선수)
+    # 꼭 넣어야 할 선수(이미 발탁된 내 선수). [2026-12-25 신민용 확정] GK 정원은 유지 — 내가 GK면 AI 후보 GK를,
+    # 필드면 필드 후보를 뺀다: 같은 포지션 → 점수순으로 채운 선수 → 내가 가장 잘 서는 자리의 후보.
+    xi_ids = {c["id"] for _s, c in xi if c is not None}
+    backup_slot = {c["id"]: s for s, c in backups}
     for fid in force_ids:
         if fid in taken:
             continue
         add = next((c for c in ranked if c["id"] == fid), None)
         if add is None:
             continue
-        protect = {c["id"] for _s, c in xi if c is not None} | {c["id"] for _s, c in backups}
-        drop = next((c for c in reversed(squad) if c["id"] not in protect and c["id"] not in force_ids), None)
+        free = [c for c in squad if c["id"] not in xi_ids and c["id"] not in force_ids]
+        field = [c for c in free if (c.get("position") or "") != "GK"]
+        low = lambda c: (float(c.get("_score") or 0.0), c.get("id") or 0)
+        drop = None
+        if (add.get("position") or "") == "GK" and sum((c.get("position") or "") == "GK" for c in squad) >= gk_total:
+            drop = min((c for c in free if (c.get("position") or "") == "GK"), key=low, default=None)
+        if drop is None:
+            drop = min((c for c in field if c.get("position") == add.get("position")), key=low, default=None)
+        if drop is None:
+            drop = next((c for c in reversed(field) if c["id"] not in backup_slot), None)
+        if drop is None and field:
+            drop = min(field, key=lambda c: (-_fit(add, backup_slot.get(c["id"]) or "GK", fits), low(c)))
         if drop is not None and len(squad) >= size:
             squad.remove(drop)
         squad.append(add)

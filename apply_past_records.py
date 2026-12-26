@@ -1,0 +1,101 @@
+# -*- coding: utf-8 -*-
+"""지난 기록 분리 적용기 — 프로젝트 폴더(main.py가 있는 곳)에서 한 번 실행:  py apply_past_records.py
+지금 있는 database.py와 youth/virtual_youth.py에 필요한 줄만 넣고 records/past_records.py를 새로 만든다. 다른 수정은 건드리지 않는다.
+넣을 자리를 하나라도 못 찾으면 아무 파일도 바꾸지 않고 멈춘다. 바꾸기 전 파일은 *.before_past_records로 남긴다."""
+import os
+import sys
+
+EDITS = {'database.py': [('        _repair_future_hist_data(dst_pooled, paired)\n        return True\n',
+                  '        _repair_future_hist_data(dst_pooled, paired)\n'
+                  '        from records import past_records as _past\n'
+                  '        _past.on_load(dst_pooled)      # [2026-12-25] 기록 DB로 옮긴 지난 기록도 본 DB 시점에 맞춘다\n'
+                  '        return True\n'),
+                 ('    # 행" 문제를 다시 불러온다).\n'
+                  '    c.execute("""CREATE TABLE IF NOT EXISTS ai_transfer_log_archive(\n'
+                  '        id INTEGER PRIMARY KEY,\n'
+                  '        season INTEGER, year INTEGER, player_id INTEGER,\n'
+                  '        from_team_id INTEGER, to_team_id INTEGER,\n'
+                  "        player_position TEXT DEFAULT '', player_role TEXT DEFAULT '',\n"
+                  '        is_mid_season INTEGER DEFAULT 0)""")\n'
+                  '    c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_player\n'
+                  '        ON ai_transfer_log_archive(player_id)""")\n'
+                  '    c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_teams\n'
+                  '        ON ai_transfer_log_archive(from_team_id, to_team_id)""")\n',
+                  '    # 행" 문제를 다시 불러온다).\n'
+                  '    # [2026-12-25] 기록 DB로 옮긴 세이브에서는 만들지 않는다 — 본 DB에 빈 표가 생기면 옛 이적 기록이 가려진다(records/past_records.py)\n'
+                  '    from records import past_records as _past\n'
+                  '    if not _past.is_split(c):\n'
+                  '        c.execute("""CREATE TABLE IF NOT EXISTS ai_transfer_log_archive(\n'
+                  '            id INTEGER PRIMARY KEY,\n'
+                  '            season INTEGER, year INTEGER, player_id INTEGER,\n'
+                  '            from_team_id INTEGER, to_team_id INTEGER,\n'
+                  "            player_position TEXT DEFAULT '', player_role TEXT DEFAULT '',\n"
+                  '            is_mid_season INTEGER DEFAULT 0)""")\n'
+                  '        c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_player\n'
+                  '            ON ai_transfer_log_archive(player_id)""")\n'
+                  '        c.execute("""CREATE INDEX IF NOT EXISTS idx_ai_transfer_log_archive_teams\n'
+                  '            ON ai_transfer_log_archive(from_team_id, to_team_id)""")\n'),
+                 ('    _backfill_affiliate_callup_logs_v1()  # [2026-10] 산하팀→모팀 1군 콜업 누락 이적기록 1회 보정\n'
+                  '    # [2026-11-22] 기록 화면 통산 장부 — 무효(장부 없는 세이브·불러오기 복구로 시즌 기록이 지워짐)면 다시 만든다.\n',
+                  '    _backfill_affiliate_callup_logs_v1()  # [2026-10] 산하팀→모팀 1군 콜업 누락 이적기록 1회 보정\n'
+                  '    _past.migrate(get_conn())  # [2026-12-25] 5시즌 지난 이적·지난 해 상반기 추정 → 기록 DB(1회) — 이 표들을 고치는 위 보정 뒤\n'
+                  '    # [2026-11-22] 기록 화면 통산 장부 — 무효(장부 없는 세이브·불러오기 복구로 시즌 기록이 지워짐)면 다시 만든다.\n'),
+                 ('    _cutoff = current_season - AI_TRANSFER_LOG_RETENTION_SEASONS\n    if _cutoff > 0:\n',
+                  '    _cutoff = current_season - AI_TRANSFER_LOG_RETENTION_SEASONS\n'
+                  '    from records import past_records as _past\n'
+                  '    if _past.is_split(c):      # [2026-12-25] 보관표가 기록 DB에 있다 — 디스크에 확정·대조한 뒤에만 본 DB에서 지운다\n'
+                  '        _past.archive_transfers(conn, _cutoff, "id, season, year, player_id, from_team_id, to_team_id, player_position, player_role, "\n'
+                  '                                "is_mid_season, is_loan, salary, transfer_type, fee, contract_end_year, loan_return_year")\n'
+                  '        return time.perf_counter() - _t0\n'
+                  '    if _cutoff > 0:\n'),
+                 ('               # 만들어지는 표라 없을 수 있다.\n               "intl_half_stats"):\n',
+                  '               # 만들어지는 표라 없을 수 있다.\n'
+                  '               "intl_half_stats",\n'
+                  '               "intl_half_stats_past", "ai_transfer_log_archive_undo"):   # [2026-12-25] 기록 DB 쪽(records/past_records.py)\n')],
+ 'youth/virtual_youth.py': [('            pp = ",".join("?" * len(part))\n            for t, col in _DEL_TABLES + _PURGE_EXTRA:\n',
+                             '            pp = ",".join("?" * len(part))\n'
+                             '            from records import past_records as _past\n'
+                             '            _past.stash_delete(cur, part)      # [2026-12-25] 보관표는 기록 DB에 있다 — 저장 전에 꺼지면 되살릴 사본\n'
+                             '            for t, col in _DEL_TABLES + _PURGE_EXTRA:\n')]}
+
+NEW_PATH = "records/past_records.py"
+NEW_FILE = '"""[2026-12-25 신설, 신민용 승인] 다시 바뀌지 않는 지난 기록 두 가지를 본 DB(game.db)에서 기록 DB(game.history.db)로 옮긴다.\n\n본 DB는 실행 중 메모리에 통째로 있고 자동저장 때마다 통째로 복사된다. 해가 쌓일수록 커지는 지난 기록을 빼면 저장 중 메모리와\n디스크 쓰기가 줄어든다. 옮기는 것:\n  · ai_transfer_log_archive  5시즌 지난 이적 보관표 — 이름 그대로 기록 DB로(본 DB에는 이 표가 없다)\n  · intl_half_stats          국가대표 선발용 상반기 추정 기록 — 지난 해 행만 hist.intl_half_stats_past로(게임은 그 해 것만 읽는다)\n\n읽는 쪽 코드는 그대로다. SQLite는 스키마를 안 붙인 표 이름을 본 DB → 붙인 DB 순서로 찾으므로 "FROM ai_transfer_log_archive"가 기록 DB의\n표를 읽는다. 그래서 **본 DB에 같은 이름의 표가 (비어 있어도) 생기면 옛 기록이 전부 가려진다** — 만드는 코드는 is_split을 먼저 보고,\n켤 때마다 _absorb_main_table이 가리는 표가 없는지 확인한다.\n\n두 파일의 시점: 기록 DB는 커밋 즉시 디스크에 남고 본 DB는 자동저장한 시점으로 돌아간다. 그래서\n  · 옮길 때 — 기록 DB에 쓰고, 디스크에 확정하고, 행을 대조한 뒤에만 본 DB에서 지운다(본 저장이 기록보다 앞설 수 없다).\n  · 켤 때 — 본 DB가 옮기기 전 시점이면 같은 행이 양쪽에 있다. 본 DB를 기준으로 기록 DB 쪽을 지운다(on_load).\n  · 지운 행 — 유스 전용 선수 정리는 보관표 행도 지운다. 지운 행을 따로 적어 두고(stash_delete), 켰을 때 그 선수가 본 DB에 아직 있으면\n    (= 지우기 전 시점) 되살린다.\n"""\nimport os\nimport sqlite3\nimport time\n\nFLAG = "past_records_split_v1"\nARCH = "ai_transfer_log_archive"\nUNDO = "ai_transfer_log_archive_undo"\nHALF = "intl_half_stats_past"\nHALF_COLS = ("player_id, year, team_id, matches, goals, assists, clean_sheets, saves, goals_conceded")\n_ARCH_INDEXES = (("idx_ai_transfer_log_archive_player", "player_id"),\n                 ("idx_ai_transfer_log_archive_teams", "from_team_id, to_team_id"))\n_ARCH_COLDEF = ("id INTEGER PRIMARY KEY, season INTEGER, year INTEGER, player_id INTEGER, from_team_id INTEGER, to_team_id INTEGER, "\n                "player_position TEXT DEFAULT \'\', player_role TEXT DEFAULT \'\', is_mid_season INTEGER DEFAULT 0, "\n                "is_loan INTEGER DEFAULT 0, loan_return_year INTEGER DEFAULT 0, salary INTEGER DEFAULT 0, "\n                "transfer_type TEXT DEFAULT \'\', fee INTEGER DEFAULT 0, contract_end_year INTEGER DEFAULT 0")\n\n\ndef is_split(c):\n    """이 세이브가 이미 옮긴 세이브인가(본 DB의 meta 표시)."""\n    try:\n        r = c.execute("SELECT value FROM main.meta WHERE key=?", (FLAG,)).fetchone()\n    except sqlite3.OperationalError:\n        return False\n    return bool(r and r[0] == "1")\n\n\ndef _has(c, schema, name):\n    return c.execute(f"SELECT 1 FROM {schema}.sqlite_master WHERE type=\'table\' AND name=?", (name,)).fetchone() is not None\n\n\ndef _cols(c, schema, name):\n    return [r[1] for r in c.execute(f"PRAGMA {schema}.table_info({name})").fetchall()]\n\n\ndef _coldef(c, schema, name):\n    """표의 열 정의(이름 · 종류 · 기본값 · 기본키)를 그대로 옮겨 적은 문장."""\n    out = []\n    for r in c.execute(f"PRAGMA {schema}.table_info({name})").fetchall():\n        out.append(f"{r[1]} {r[2] or \'\'}".rstrip() + (f" DEFAULT {r[4]}" if r[4] is not None else "")\n                   + (" PRIMARY KEY" if r[5] else ""))\n    return ", ".join(out)\n\n\ndef _make_side_tables(c):\n    """되살리기용 표와 상반기 추정 보관표 — 없을 때만 만든다."""\n    if not _has(c, "hist", UNDO):\n        c.execute(f"CREATE TABLE hist.{UNDO}({_coldef(c, \'hist\', ARCH)})")\n    if not _has(c, "hist", HALF):\n        c.execute(f"CREATE TABLE hist.{HALF}(player_id INTEGER, year INTEGER, team_id INTEGER, matches INTEGER, goals INTEGER, "\n                  "assists INTEGER, clean_sheets INTEGER, saves INTEGER, goals_conceded INTEGER, "\n                  "PRIMARY KEY(year, player_id)) WITHOUT ROWID")\n    if not _has(c, "hist", "past_records_state"):\n        c.execute("CREATE TABLE hist.past_records_state(id INTEGER PRIMARY KEY, synced INTEGER)")\n\n\ndef _sync_to_disk(conn):\n    """지금까지 커밋한 기록 DB 내용을 디스크에 확정한다. 평소(synchronous=NORMAL)에는 커밋해도 정전 때 마지막 몇 건이 사라질 수\n    있어, 본 DB에서 지우기 전에 이 커밋만 FULL로 해서 앞선 기록까지 함께 확정한다."""\n    conn.commit()\n    conn.execute("PRAGMA hist.synchronous=FULL")\n    try:\n        conn.execute("INSERT INTO hist.past_records_state(id, synced) VALUES(1, 1) "\n                     "ON CONFLICT(id) DO UPDATE SET synced=synced+1")\n        conn.commit()\n    finally:\n        conn.execute("PRAGMA hist.synchronous=NORMAL")\n\n\ndef _unlike(c, src, dst, cols, key, where="1", args=()):\n    """src의 행(where) 가운데 dst에 똑같이 들어 있지 않은 행 수. 기본키로 짝지어 모든 열을 비교한다 — 한 번 훑고 끝나 수백만 행도 메모리를\n    거의 안 쓴다(EXCEPT는 두 표를 통째로 정렬해 담는다)."""\n    n = c.execute(f"SELECT COUNT(*) FROM {src} WHERE {where}", args).fetchone()[0]\n    names = [x.strip() for x in cols.split(",")]\n    on = " AND ".join(f"b.{k}=a.{k}" for k in key)\n    eq = " AND ".join(f"a.{x} IS b.{x}" for x in names)\n    ok = c.execute(f"SELECT COUNT(*) FROM (SELECT * FROM {src} WHERE {where}) a CROSS JOIN {dst} b ON {on} WHERE {eq}", args).fetchone()[0]\n    return n - ok\n\n\ndef _wait_history():\n    """기록 저장 스레드가 쓰는 중이면 끝날 때까지 기다린다 — 두 연결이 기록 DB에 동시에 쓰지 않게."""\n    from database import history_sync_for_read\n    history_sync_for_read()\n\n\n# ── 처음 한 번 옮기기 ─────────────────────────────────────────────\ndef _backup_save(n):\n    """옮기기 전 세이브(game.db)의 사본 game.db.before_split.bak을 만들고 보관표 행 수(n)를 대조한다."""\n    import database as _db\n    if not os.path.exists(_db.DB_PATH):\n        return None\n    bak = _db.DB_PATH + ".before_split.bak"\n    tmp = bak + ".tmp"\n    if os.path.exists(tmp):\n        _db._retry_on_windows_lock(os.remove, tmp)\n    src = sqlite3.connect(_db.DB_PATH, timeout=30)\n    dst = sqlite3.connect(tmp, timeout=30)\n    try:\n        src.backup(dst)\n        got = dst.execute(f"SELECT COUNT(*) FROM {ARCH}").fetchone()[0] if _has(dst, "main", ARCH) else 0\n    finally:\n        dst.close()\n        src.close()\n    if got != n:\n        _db._retry_on_windows_lock(os.remove, tmp)\n        raise RuntimeError(f"백업 확인 실패: 보관표 {n}행 / 백업 {got}행")\n    _db._retry_on_windows_lock(os.replace, tmp, bak)\n    return bak\n\n\ndef migrate(conn):\n    """init_db 끝에서 부른다. 아직 안 옮긴 세이브면 옮기고, 이미 옮겼으면 가리는 표가 없는지만 본다.\n    실패하면 본 DB는 옮기기 전 그대로 두고(게임은 예전 방식으로 계속된다) 다음에 켤 때 다시 한다."""\n    c = conn.cursor()\n    if is_split(c):\n        if not _has(c, "hist", ARCH):       # 기록 DB 파일만 다른 것으로 바뀐 경우 — 옛 이적은 없지만 화면이 멈추지 않게\n            print("[PAST] 기록 DB에 이적 보관표가 없습니다 — game.history.db가 이 세이브의 짝인지 확인하세요")\n            c.execute(f"CREATE TABLE hist.{ARCH}({_ARCH_COLDEF})")\n            for name, on in _ARCH_INDEXES:\n                c.execute(f"CREATE INDEX hist.{name} ON {ARCH}({on})")\n            _make_side_tables(c)\n            conn.commit()\n        _absorb_main_table(conn)\n        return\n    if not _has(c, "main", ARCH):\n        return\n    t0 = time.perf_counter()\n    try:\n        _wait_history()\n        n = c.execute(f"SELECT COUNT(*) FROM main.{ARCH}").fetchone()[0]\n        r = c.execute("SELECT current_year FROM main.season_state WHERE id=1").fetchone() if _has(c, "main", "season_state") else None\n        year = r[0] if r and r[0] else None\n        n_half = _old_half_count(c, year)\n        bak = _backup_save(n) if n or n_half else None\n        conn.commit()\n        # 옮기다 꺼졌거나 옛 세이브로 되돌린 경우 기록 DB에 남은 것은 낡은 사본이다 — 본 DB가 원본이므로 새로 만든다\n        for t in (ARCH, UNDO, HALF):\n            c.execute(f"DROP TABLE IF EXISTS hist.{t}")\n        cols = ", ".join(_cols(c, "main", ARCH))\n        c.execute(f"CREATE TABLE hist.{ARCH}({_coldef(c, \'main\', ARCH)})")\n        c.execute(f"INSERT INTO hist.{ARCH}({cols}) SELECT {cols} FROM main.{ARCH} ORDER BY id")\n        for name, on in _ARCH_INDEXES:\n            c.execute(f"CREATE INDEX hist.{name} ON {ARCH}({on})")\n        _make_side_tables(c)\n        miss, m = _unlike(c, f"main.{ARCH}", f"hist.{ARCH}", cols, ("id",)), c.execute(f"SELECT COUNT(*) FROM hist.{ARCH}").fetchone()[0]\n        if miss or m != n:\n            raise RuntimeError(f"이적 보관표 대조 실패: 다른 행 {miss} · {n}행 → {m}행")\n        if n_half:\n            _copy_old_half(c, year)\n        _sync_to_disk(conn)\n        # 여기부터 본 DB(메모리) — 디스크의 game.db는 다음 저장 전까지 옮기기 전 그대로다. 표시를 먼저 적어(트랜잭션 시작) 표 삭제와\n        # 함께 확정되거나 함께 취소되게 한다 — 표만 지워지고 표시가 없으면 다음에 빈 표가 만들어져 옛 기록이 가려진다\n        c.execute("INSERT OR REPLACE INTO main.meta(key, value) VALUES(?, \'1\')", (FLAG,))\n        c.execute(f"DROP TABLE main.{ARCH}")\n        if n_half:\n            c.execute("DELETE FROM main.intl_half_stats WHERE year<?", (year,))\n        conn.commit()\n    except Exception as e:\n        conn.rollback()\n        print(f"[PAST] 지난 기록 옮기기를 미룹니다(세이브는 그대로, 다음에 켤 때 다시): {e!r}")\n        return\n    if n or n_half:\n        try:\n            conn.execute("VACUUM main")      # 뺀 만큼 저장 크기가 실제로 줄게\n            conn.execute("PRAGMA hist.wal_checkpoint(TRUNCATE)")      # 옮기느라 커진 임시 파일(-wal)을 바로 비운다\n        except sqlite3.OperationalError:\n            pass\n        print(f"[PAST] 지난 기록을 기록 DB로 옮김: 이적 {n:,}행 · 상반기 추정 {n_half:,}행 {time.perf_counter() - t0:.1f}초"\n              + (f" · 옮기기 전 세이브 → {os.path.basename(bak)}" if bak else ""))\n\n\ndef _absorb_main_table(conn):\n    """옮긴 세이브인데 본 DB에 보관표가 또 있으면(예전 코드로 켜서 생긴 경우) 그 행을 기록 DB로 합치고 없앤다."""\n    c = conn.cursor()\n    if not _has(c, "main", ARCH):\n        return\n    try:\n        _wait_history()\n        n = c.execute(f"SELECT COUNT(*) FROM main.{ARCH}").fetchone()[0]\n        if n:\n            hc = set(_cols(c, "hist", ARCH))\n            cols = ", ".join(x for x in _cols(c, "main", ARCH) if x in hc)\n            c.execute(f"INSERT OR REPLACE INTO hist.{ARCH}({cols}) SELECT {cols} FROM main.{ARCH}")\n            _sync_to_disk(conn)\n        c.execute(f"DROP TABLE main.{ARCH}")\n        conn.commit()\n        print(f"[PAST] 본 DB에 다시 생긴 이적 보관표 {n:,}행을 기록 DB로 합침")\n    except Exception as e:\n        conn.rollback()\n        print(f"[PAST] 본 DB의 이적 보관표를 합치지 못함(다음에 켤 때 다시): {e!r}")\n\n\n# ── 켤 때 두 파일의 시점 맞추기 ───────────────────────────────────\ndef on_load(conn):\n    """세이브를 읽은 직후 — 본 DB보다 앞선 기록 DB 내용을 본 DB 시점으로 되돌린다. 정상 종료한 세이브면 아무 행도 안 바뀐다."""\n    c = conn.cursor()\n    if not is_split(c) or not _has(c, "hist", ARCH):\n        return\n    _make_side_tables(c)\n    back = c.execute(f"SELECT COUNT(*) FROM hist.{UNDO}").fetchone()[0]\n    if back:            # 지우기 전 시점으로 돌아왔으면(그 선수가 아직 있으면) 지운 행을 되살린다\n        cols = ", ".join(_cols(c, "hist", ARCH))\n        c.execute(f"INSERT OR IGNORE INTO hist.{ARCH}({cols}) SELECT {cols} FROM hist.{UNDO} "\n                  "WHERE player_id IN (SELECT id FROM main.ai_players)")\n        back = max(0, c.rowcount)\n        c.execute(f"DELETE FROM hist.{UNDO}")\n    gone = 0\n    lo = c.execute("SELECT MIN(id) FROM main.ai_transfer_log").fetchone()[0]\n    if lo is not None:  # 본 DB에 아직 있는 행 = 옮기기 전 시점\n        c.execute(f"DELETE FROM hist.{ARCH} WHERE id>=? AND id IN (SELECT id FROM main.ai_transfer_log)", (lo,))\n        gone += max(0, c.rowcount)\n    r = c.execute("SELECT seq FROM main.sqlite_sequence WHERE name=\'ai_transfer_log\'").fetchone()\n    if r and r[0]:      # 본 DB가 아직 만들지 않은 번호 = 미래 기록(옛 game.db로 되돌린 경우)\n        c.execute(f"DELETE FROM hist.{ARCH} WHERE id>?", (r[0],))\n        gone += max(0, c.rowcount)\n    y = [c.execute("SELECT current_year FROM main.season_state WHERE id=1").fetchone()]\n    if _has(c, "main", "intl_half_stats"):\n        y.append(c.execute("SELECT MIN(year) FROM main.intl_half_stats").fetchone())\n    y = [v[0] for v in y if v and v[0] is not None]\n    if y:\n        c.execute(f"DELETE FROM hist.{HALF} WHERE year>=?", (min(y),))\n        gone += max(0, c.rowcount)\n    conn.commit()\n    if back or gone:\n        print(f"[PAST] 저장 시점에 맞춤: 지난 기록 되살림 {back:,}행 · 정리 {gone:,}행")\n\n\n# ── 시즌마다 옮기기 ───────────────────────────────────────────────\ndef _old_half_count(c, year):\n    if not year or not _has(c, "main", "intl_half_stats"):\n        return 0\n    return c.execute("SELECT COUNT(*) FROM main.intl_half_stats WHERE year<?", (year,)).fetchone()[0]\n\n\ndef _copy_old_half(c, year):\n    c.execute(f"INSERT OR REPLACE INTO hist.{HALF}({HALF_COLS}) SELECT {HALF_COLS} FROM main.intl_half_stats WHERE year<?", (year,))\n    left = _unlike(c, "main.intl_half_stats", f"hist.{HALF}", HALF_COLS, ("year", "player_id"), "year<?", (year,))\n    if left:\n        raise RuntimeError(f"상반기 추정 기록 대조 실패: {left}행")\n\n\ndef archive_transfers(conn, cutoff, cols):\n    """연도 전환 때 — season<cutoff인 이적 기록(cols)과 지난 해 상반기 추정 기록을 기록 DB로 옮긴다. 대조에 실패하면 본 DB에서 지우지\n    않는다(행은 그대로 남아 다음 해에 다시 옮겨진다)."""\n    c = conn.cursor()\n    try:\n        _wait_history()\n        r = c.execute("SELECT current_year FROM main.season_state WHERE id=1").fetchone()\n        year = r[0] if r else None\n        n = c.execute("SELECT COUNT(*) FROM main.ai_transfer_log WHERE season<?", (cutoff,)).fetchone()[0] if cutoff > 0 else 0\n        n_half = _old_half_count(c, year)\n        if not n and not n_half:\n            return\n        if n:\n            c.execute(f"INSERT OR REPLACE INTO hist.{ARCH}({cols}) SELECT {cols} FROM main.ai_transfer_log WHERE season<?", (cutoff,))\n            miss = _unlike(c, "main.ai_transfer_log", f"hist.{ARCH}", cols, ("id",), "season<?", (cutoff,))\n            if miss:\n                raise RuntimeError(f"이적 보관 대조 실패: {miss}행")\n        if n_half:\n            _copy_old_half(c, year)\n        _sync_to_disk(conn)\n        if n:\n            c.execute("DELETE FROM main.ai_transfer_log WHERE season<?", (cutoff,))\n        if n_half:\n            c.execute("DELETE FROM main.intl_half_stats WHERE year<?", (year,))\n        conn.commit()\n    except Exception as e:\n        conn.rollback()\n        print(f"[PAST] 지난 기록을 이번에 옮기지 않음(본 DB에 그대로 있음, 다음 해에 다시): {e!r}")\n\n\ndef stash_delete(cur, ids):\n    """보관표에서 이 선수들의 행을 지우기 직전에 부른다 — 저장 전에 꺼졌을 때 되살릴 사본을 남긴다(on_load)."""\n    if not ids or not is_split(cur) or not _has(cur, "hist", UNDO):\n        return\n    cols = ", ".join(_cols(cur, "hist", ARCH))\n    ph = ",".join("?" * len(ids))\n    cur.execute(f"INSERT OR REPLACE INTO hist.{UNDO}({cols}) SELECT {cols} FROM hist.{ARCH} WHERE player_id IN ({ph})", list(ids))\n'
+
+
+def main():
+    root = os.path.dirname(os.path.abspath(__file__))
+    os.chdir(root)
+    if not os.path.exists("main.py") or not os.path.isdir("records"):
+        return "main.py가 있는 프로젝트 폴더에 넣고 실행해 주세요. 바뀐 파일은 없습니다."
+    plan, done = [], 0
+    for path, edits in EDITS.items():
+        raw = open(path, encoding="utf-8", newline="").read()
+        nl = "\r\n" if "\r\n" in raw else "\n"
+        text = raw.replace("\r\n", "\n")
+        for n, (old, new) in enumerate(edits, 1):
+            if new in text:
+                done += 1
+                continue
+            if text.count(old) != 1:
+                return f"{path}의 {n}번째 자리를 찾지 못했습니다({text.count(old)}곳). 바뀐 파일은 없습니다. 이 파일을 보내 주세요."
+            text = text.replace(old, new)
+        compile(text, path, "exec")
+        plan.append((path, raw, text.replace("\n", nl)))
+    if done == sum(map(len, EDITS.values())) and os.path.exists(NEW_PATH):
+        return "이미 적용돼 있습니다. 바뀐 파일은 없습니다."
+    compile(NEW_FILE, NEW_PATH, "exec")
+    with open(NEW_PATH, "w", encoding="utf-8", newline="") as f:
+        f.write(NEW_FILE.replace("\n", "\r\n"))
+    for path, raw, text in plan:
+        if text == raw:
+            continue
+        with open(path + ".before_past_records", "w", encoding="utf-8", newline="") as f:
+            f.write(raw)
+        with open(path + ".tmp", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(path + ".tmp", path)
+    return "적용 완료: records/past_records.py 새로 만듦, database.py와 youth/virtual_youth.py 수정"
+
+
+if __name__ == "__main__":
+    print(main())
